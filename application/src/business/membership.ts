@@ -133,7 +133,7 @@ export async function acceptInvitation(store: Store, session: Session, code: unk
       query(`DELETE FROM branch_grants WHERE business_id=? AND user_id=? AND ${gate.text}`, business, session.userId, ...gate.values),
       ...(branchId ? [query(`INSERT INTO branch_grants SELECT ?,?,?,? WHERE ${gate.text}`,
         business, branchId, session.userId, role, ...gate.values)] : []),
-      ...rotateAfter(gate, session, rotated),
+      ...rotateAfter(gate, session, rotated, true),
     ])
   if (!accepted) throw failure()
   return { businessId: business, issued: rotated }
@@ -168,11 +168,17 @@ export async function changeMember(store: Store, session: Session, business: str
             WHERE business_id=? AND user_id=? AND ${gate.text}`, role, business, target, ...gate.values)
       return [
         update,
+        query(`UPDATE invitations SET revoked_at=${DB_NOW}
+          WHERE business_id=? AND issuer_id=? AND consumed_at IS NULL AND revoked_at IS NULL AND ${gate.text}`,
+          business, target, ...gate.values),
         query(`DELETE FROM branch_grants WHERE business_id=? AND user_id=? AND ${gate.text}`, business, target, ...gate.values),
         ...(assigned?.branchId ? [query(`INSERT INTO branch_grants SELECT ?,?,?,? WHERE ${gate.text}`,
           business, assigned.branchId, target, assigned.role, ...gate.values)] : []),
         ...(rotated ? [
           query(`UPDATE memberships SET role_id='administrator' WHERE business_id=? AND user_id=? AND ${gate.text}`,
+            business, session.userId, ...gate.values),
+          query(`UPDATE invitations SET revoked_at=${DB_NOW}
+            WHERE business_id=? AND issuer_id=? AND consumed_at IS NULL AND revoked_at IS NULL AND ${gate.text}`,
             business, session.userId, ...gate.values),
           ...rotateAfter(gate, session, rotated),
         ] : []),

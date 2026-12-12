@@ -102,10 +102,16 @@ const rolePermissions: Record<Role, readonly string[]> = {
   'branch-member': ['branch:read'],
 }
 
-export function rotateAfter(gate: Query, session: Session, issued: Awaited<ReturnType<typeof sessionIssue>>): Query[] {
+export function rotateAfter(
+  gate: Query, session: Session, issued: Awaited<ReturnType<typeof sessionIssue>>, revokeOtherSessions = false,
+): Query[] {
+  const revoke = revokeOtherSessions
+    ? query(`UPDATE sessions SET revoked_at=${DB_NOW} WHERE user_id=? AND revoked_at IS NULL AND ${gate.text}`,
+      session.userId, ...gate.values)
+    : query(`UPDATE sessions SET revoked_at=${DB_NOW} WHERE token_digest=? AND ${gate.text}`, session.digest, ...gate.values)
   return [
+    revoke,
     issued.statement(gate),
-    query(`UPDATE sessions SET revoked_at=${DB_NOW} WHERE token_digest=? AND ${gate.text}`, session.digest, ...gate.values),
   ]
 }
 
@@ -144,7 +150,7 @@ export async function onboard(store: Store, session: Session, input: Record<stri
     query(`SELECT business_id AS businessId,slug,command_id AS command,request_hash AS hash
       FROM onboarding_receipts WHERE user_id=? AND request_key=? AND expires_at>${DB_NOW} AND ${authority.text}`,
       session.userId, key, ...authority.values),
-    ...rotateAfter(afterEvent(command), session, rotated),
+    ...rotateAfter(afterEvent(command), session, rotated, true),
   ]
   let results: Awaited<ReturnType<Store['batch']>>
   try { results = await store.batch(statements) }
@@ -166,12 +172,12 @@ export async function workspaces(store: Store, session: Session) {
   return store.list<{ businessId: string; slug: string; name: string; role: Role | null }>(query(`
     SELECT b.id AS businessId,b.slug,json_extract(p.profile_json,'$.name') AS name,m.role_id AS role
     FROM memberships m JOIN businesses b ON b.id=m.business_id JOIN business_profiles p ON p.business_id=b.id
-    WHERE m.user_id=? AND m.status='active' AND b.status='active'
+    WHERE m.user_id=? AND m.authority_since<=? AND m.status='active' AND b.status='active'
       AND (m.role_id IS NOT NULL OR EXISTS(
         SELECT 1 FROM branch_grants g WHERE g.business_id=m.business_id AND g.user_id=m.user_id
       )) AND ${guard.text}
     ORDER BY name,b.id LIMIT 50
-  `, session.userId, ...guard.values))
+  `, session.userId, session.authAt, ...guard.values))
 }
 
 export async function readWorkspace(store: Store, session: Session, business: string) {

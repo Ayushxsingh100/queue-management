@@ -1,0 +1,58 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+
+const parent = resolve(tmpdir())
+const temporary = mkdtempSync(join(parent, 'queue-foundation-upgrade-'))
+assert.equal(resolve(temporary, '..'), parent)
+const config = join(temporary, 'wrangler.json')
+const migrations = join(temporary, 'migrations')
+const persist = join(temporary, 'state')
+const bin = 'node_modules/wrangler/bin/wrangler.js'
+const env = { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false', WRANGLER_HIDE_BANNER: 'true' }
+
+function run(args) {
+  const result = spawnSync(process.execPath, [
+    bin, 'd1', ...args, '--config', config, '--persist-to', persist, '--local',
+  ], { encoding: 'utf8', env })
+  if (result.error) throw result.error
+  if (result.status !== 0) throw new Error(result.stderr || result.stdout)
+  return result.stdout
+}
+
+function select(sql) {
+  const output = run(['execute','DB','--command',sql,'--json'])
+  const [result] = JSON.parse(output)
+  assert.equal(result.success, true)
+  return result.results
+}
+
+try {
+  mkdirSync(migrations)
+  writeFileSync(config, JSON.stringify({
+    name: 'queue-foundation-upgrade-test',
+    compatibility_date: '2026-12-10',
+    d1_databases: [{ binding: 'DB', database_name: 'upgrade-local', database_id: '00000000-0000-4000-8000-000000000014', migrations_dir: 'migrations' }],
+  }))
+  const first = '0001_identity_and_tenancy.sql'
+  const second = '0002_audit_receipts_and_outbox.sql'
+  copyFileSync(join('migrations', first), join(migrations, first))
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 1)
+  run(['execute','DB','--command', [
+    "INSERT INTO businesses VALUES ('upgrade-tenant','upgrade-fixture','active')",
+    "INSERT INTO branches (business_id,id,display_name) VALUES ('upgrade-tenant','main','Retained Fixture')",
+  ].join('; ')])
+  copyFileSync(join('migrations', second), join(migrations, second))
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 2)
+  assert.deepEqual(select("SELECT display_name, version FROM branches WHERE business_id='upgrade-tenant'"),
+    [{ display_name: 'Retained Fixture', version: 1 }])
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  assert.equal(select("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('command_receipts','audit_records','outbox')")[0].n, 3)
+  console.log('Local D1 v1 to v2 upgrade preserved records and passed foreign_key_check.')
+} finally {
+  rmSync(temporary, { recursive: true, force: true })
+}

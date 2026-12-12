@@ -8,3 +8,5 @@ playwright-report/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+/QUEUE_MANAGEMENT_PHASE_00_REVIEW.zip
+/QUEUE_MANAGEMENT_PHASE_01_REVIEW.zip

@@ -1,0 +1,22 @@
+{
+  "name": "queue-foundation-harness",
+  "main": "tests/harness/worker.ts",
+  "compatibility_date": "2026-12-10",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": false
+  },
+  "vars": {
+    "APP_MODE": "test",
+    "APP_ORIGIN": "http://127.0.0.1:8792"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "queue-foundation-harness",
+      "database_id": "00000000-0000-4000-8000-000000000013",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "name": "queue-phase0-local",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-12-10",
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": { "directory": "./dist", "binding": "ASSETS", "run_worker_first": true },
+  "observability": { "enabled": false },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "queue-phase0-local", "database_id": "00000000-0000-4000-8000-000000000001", "migrations_dir": "migrations" }
+  ],
+  "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "QueueRoom" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["QueueRoom"] }]
+}

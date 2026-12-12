@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+dist/
+test-results/
+playwright-report/
+.env*
+.dev.vars*
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

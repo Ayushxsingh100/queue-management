@@ -8,7 +8,7 @@ INSERT OR IGNORE INTO roles VALUES ('alpha', 'owner', 'Owner'), ('alpha', 'recep
   ('beta', 'owner', 'Owner'), ('beta', 'beta-only', 'Beta Only');
 INSERT OR IGNORE INTO role_permissions VALUES ('alpha', 'owner', 'branch:read'), ('alpha', 'owner', 'branch:manage'),
   ('alpha', 'reception', 'branch:read'), ('beta', 'owner', 'branch:read'), ('beta', 'owner', 'branch:manage');
-INSERT OR IGNORE INTO memberships VALUES ('alpha', 'fixture-owner', 'owner', 'active'),
+INSERT OR IGNORE INTO memberships (business_id,user_id,role_id,status) VALUES ('alpha', 'fixture-owner', 'owner', 'active'),
   ('alpha', 'fixture-reception', NULL, 'active'), ('alpha', 'fixture-revoked', 'owner', 'revoked'),
   ('beta', 'fixture-beta', 'owner', 'active');
 INSERT OR IGNORE INTO branch_grants VALUES ('alpha', 'north', 'fixture-reception', 'reception');

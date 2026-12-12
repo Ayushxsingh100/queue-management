@@ -6,7 +6,7 @@ export function parseConfig(mode: unknown, value: unknown): RuntimeConfig {
   if (typeof value !== 'string' || value.length > 255) throw new Error('Invalid origin')
   const url = new URL(value)
   if (url.origin !== value || url.username || url.password ||
-      (mode === 'production' ? url.protocol !== 'https:' : url.protocol !== 'http:' || url.hostname !== '127.0.0.1')) {
+      (mode === 'production' ? url.protocol !== 'https:' : url.protocol !== 'http:' || !['127.0.0.1','localhost'].includes(url.hostname))) {
     throw new Error('Invalid origin')
   }
   return Object.freeze({ mode, origin: url.origin })

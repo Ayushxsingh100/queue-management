@@ -2,6 +2,7 @@ import { Activity, ArrowUpRight, CalendarDays, CircleHelp, LayoutGrid, Palette }
 import { Component, StrictMode, useEffect, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Button, Input, PreferencesDialog } from './components'
+import { LocalWorkspaceLink, PhaseTwo } from './phase2'
 import './style.css'
 
 type Theme = 'system' | 'light' | 'dark'
@@ -97,6 +98,7 @@ function Shell() {
           <nav aria-label="Main navigation">
             <a href="/" aria-current={!about ? 'page' : undefined}><LayoutGrid size={18} aria-hidden /> Overview</a>
             <a href="/about" aria-current={about ? 'page' : undefined}><CircleHelp size={18} aria-hidden /> About</a>
+            <LocalWorkspaceLink />
           </nav>
           <PreferencesDialog trigger={<Button className="preferences"><Palette size={18} aria-hidden /> Appearance</Button>}>
             <fieldset className="mt-6 grid gap-2">
@@ -142,4 +144,5 @@ function Shell() {
 
 const root = document.getElementById('root')
 if (!root) throw new Error('Application root missing')
-createRoot(root).render(<StrictMode><ShellBoundary><Shell /></ShellBoundary></StrictMode>)
+const phaseTwoPath = /^\/(auth|workspace|profile)(\/|$)/.test(location.pathname)
+createRoot(root).render(<StrictMode><ShellBoundary>{phaseTwoPath ? <PhaseTwo brand={brand} /> : <Shell />}</ShellBoundary></StrictMode>)

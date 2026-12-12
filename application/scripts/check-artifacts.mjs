@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-const forbidden = /fixture-owner|X-Foundation-Test-Actor|_harness\/counts|demo\/session|fixture-internal-do-not-expose|-----BEGIN [A-Z ]*PRIVATE KEY-----/
+const forbidden = /fixture-owner|X-Foundation-Test-Actor|_harness\/counts|_phase2-controls|demo\/session|fixture-internal-do-not-expose|synthetic_onboarding_rollback_probe|-----BEGIN [A-Z ]*PRIVATE KEY-----/
 let inspected = 0
 for (const folder of ['dist', '.wrangler/dry-run']) {
   assert.ok(existsSync(folder), 'Run both build commands before checking artifacts')

@@ -1,0 +1,200 @@
+import { Hono, type Context } from 'hono'
+import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
+import { bodyLimit } from 'hono/body-limit'
+import { accountView, deactivateAccount, revokePasskey, revokeSessions } from '../identity/account'
+import { abuseBudget, readSession, type Session } from '../identity/authority'
+import { Passkeys } from '../identity/passkeys'
+import { LOCAL_COOKIE, Rejected, type LocalIdentityConfig } from '../identity/protocol'
+import { acceptInvitation, changeMember, invitation, memberRoster, revokeInvitation } from '../business/membership'
+import { mediaSlot, readMedia, storeMedia } from '../business/media'
+import { onboard, publicSlug, readPublic, readWorkspace, saveProfile, workspaces } from '../business/profile'
+import { Store } from '../persistence/d1/store'
+import { type DiagnosticSink } from '../observability/events'
+import { isResourceId, securityHeaders } from './security'
+
+type ApiEnv = { Variables: { requestId: string } }
+type RequestContext = Context<ApiEnv>
+
+async function input(c: RequestContext): Promise<Record<string, unknown>> {
+  if (c.req.header('Content-Type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+    throw new Rejected(415, 'json_required')
+  }
+  const payload: unknown = await c.req.json().catch(() => undefined)
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) throw new Rejected(400, 'invalid_request')
+  return payload as Record<string, unknown>
+}
+
+function identifier(value: string | undefined): string {
+  if (!value || !isResourceId(value)) throw new Rejected(404, 'resource_unavailable')
+  return value
+}
+
+export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | undefined, diagnostic: DiagnosticSink) {
+  const app = new Hono<ApiEnv>().basePath('/api/v2')
+  // This composition is created per request. No tenant or principal is shared between requests.
+  const store = new Store(db)
+  const attrs = { httpOnly: true, sameSite: 'Strict', path: '/', secure: config?.origin.startsWith('https:') ?? false } as const
+  const service = config ? new Passkeys(store, config, 'local-loopback') : undefined
+  const errorResponse = (c: RequestContext, error: Rejected) =>
+    c.json({ error: { code: error.code, requestId: c.var.requestId } }, error.status)
+  const getSession = (c: RequestContext, touch = false) => readSession(store, getCookie(c, LOCAL_COOKIE), touch)
+
+  async function requireSession(c: RequestContext, touch = false): Promise<Session> {
+    const session = await getSession(c, touch)
+    if (!session) throw new Rejected(401, 'authentication_required')
+    return session
+  }
+
+  function cookie(c: RequestContext, issued: { token: string; maxAge: number } | undefined) {
+    if (issued) setCookie(c, LOCAL_COOKIE, issued.token, { ...attrs, maxAge: issued.maxAge })
+  }
+
+  app.use('*', async (c, next) => {
+    c.set('requestId', crypto.randomUUID())
+    for (const [name, value] of Object.entries(securityHeaders)) c.header(name, value)
+    c.header('X-Request-Id', c.var.requestId)
+    if (c.req.path === '/api/v2/capabilities' && c.req.method === 'GET') return c.json({ identity: Boolean(config) })
+    if (!config || !service || new URL(c.req.url).origin !== config.origin) {
+      return errorResponse(c, new Rejected(404, 'local_identity_unavailable'))
+    }
+    if (c.req.method !== 'GET' && c.req.method !== 'HEAD' &&
+        (c.req.header('Origin') !== config.origin || c.req.header('Sec-Fetch-Site') === 'cross-site')) {
+      return errorResponse(c, new Rejected(403, 'origin_rejected'))
+    }
+    await next()
+    if (store.usage.statements) {
+      const rows = store.usage
+      c.res.headers.set('X-Local-D1-Usage', [rows.statements,rows.metadataStatements,rows.rowsRead,rows.rowsWritten].join(','))
+    }
+  })
+
+  app.use('*', bodyLimit({ maxSize: 32768, onError: c => errorResponse(c, new Rejected(413, 'request_too_large')) }))
+  if (!service) return app
+
+  app.post('/auth/signup/options', async c => {
+    if (await getSession(c)) throw new Rejected(403, 'sign_out_first')
+    return c.json(await service.signupOptions((await input(c)).loginName))
+  })
+  app.post('/auth/signup/verify', async c => {
+    if (await getSession(c)) throw new Rejected(403, 'sign_out_first')
+    const data = await input(c)
+    cookie(c, await service.register('signup', data.id, data.response))
+    return c.json({ ok: true }, 201)
+  })
+  app.post('/auth/signin/options', async c => c.json(await service.signInOptions(await getSession(c))))
+  app.post('/auth/signin/verify', async c => {
+    const data = await input(c)
+    cookie(c, await service.authenticate(data.id, data.response, await getSession(c)))
+    return c.json({ ok: true })
+  })
+  app.post('/auth/recover/options', async c => {
+    if (await getSession(c)) throw new Rejected(403, 'sign_out_first')
+    const data = await input(c)
+    return c.json(await service.recoveryOptions(data.loginName, data.code))
+  })
+  app.post('/auth/recover/verify', async c => {
+    if (await getSession(c)) throw new Rejected(403, 'sign_out_first')
+    const data = await input(c)
+    await service.register('recover', data.id, data.response)
+    return c.json({ ok: true })
+  })
+  app.get('/account', async c => c.json(await accountView(store, await requireSession(c, true))))
+  app.get('/session', async c => c.json({ loginName: (await requireSession(c, true)).loginName }))
+  app.post('/account/passkeys/options', async c => c.json(await service.addOptions(await requireSession(c))))
+  app.post('/account/passkeys/verify', async c => {
+    const data = await input(c)
+    await service.register('add', data.id, data.response, await requireSession(c))
+    return c.json({ ok: true }, 201)
+  })
+  app.delete('/account/passkeys/:id', async c => {
+    const id = c.req.param('id')
+    if (!/^[A-Za-z0-9_-]{1,2048}$/.test(id)) throw new Rejected(404, 'credential_unavailable')
+    await revokePasskey(store, await requireSession(c), id)
+    deleteCookie(c, LOCAL_COOKIE, attrs)
+    return c.body(null, 204)
+  })
+  app.post('/account/recovery-codes', async c => c.json({ codes: await service.issueRecoveryCodes(await requireSession(c)) }))
+  app.post('/account/logout', async c => {
+    const session = await getSession(c)
+    if (session) await revokeSessions(store, session, 'current')
+    deleteCookie(c, LOCAL_COOKIE, attrs)
+    return c.body(null, 204)
+  })
+  app.post('/account/logout-all', async c => {
+    await revokeSessions(store, await requireSession(c), 'all')
+    deleteCookie(c, LOCAL_COOKIE, attrs)
+    return c.body(null, 204)
+  })
+  app.delete('/account/sessions/:id', async c => {
+    const session = await requireSession(c)
+    const id = identifier(c.req.param('id'))
+    if (!/^[a-f0-9-]{36}$/.test(id)) throw new Rejected(404, 'session_unavailable')
+    await revokeSessions(store, session, id)
+    if (id === session.id) deleteCookie(c, LOCAL_COOKIE, attrs)
+    return c.body(null, 204)
+  })
+  app.post('/account/deactivate', async c => {
+    await deactivateAccount(store, await requireSession(c))
+    deleteCookie(c, LOCAL_COOKIE, attrs)
+    return c.body(null, 204)
+  })
+  app.get('/workspaces', async c => c.json(await workspaces(store, await requireSession(c, true))))
+  app.post('/workspaces', async c => {
+    const session = await requireSession(c)
+    await abuseBudget(store, 'onboard', session.userId, 10)
+    const result = await onboard(store, session, await input(c), c.req.header('Idempotency-Key') ?? '')
+    cookie(c, result.issued)
+    return c.json({ businessId: result.businessId, slug: result.slug, replayed: result.replayed }, result.replayed ? 200 : 201)
+  })
+  app.get('/workspaces/:id', async c => c.json(await readWorkspace(store, await requireSession(c, true), identifier(c.req.param('id')))))
+  app.put('/workspaces/:id/profile', async c => {
+    await saveProfile(store, await requireSession(c), identifier(c.req.param('id')), await input(c))
+    return c.body(null, 204)
+  })
+  app.get('/workspaces/:id/roster', async c => c.json(await memberRoster(store, await requireSession(c), identifier(c.req.param('id')))))
+  app.post('/workspaces/:id/invitations', async c => {
+    const session = await requireSession(c)
+    await abuseBudget(store, 'invite', session.userId, 30)
+    return c.json(await invitation(store, session, identifier(c.req.param('id')), await input(c)), 201)
+  })
+  app.delete('/workspaces/:id/invitations/:inviteId', async c => {
+    await revokeInvitation(store, await requireSession(c), identifier(c.req.param('id')), identifier(c.req.param('inviteId')))
+    return c.body(null, 204)
+  })
+  app.post('/invitations/accept', async c => {
+    const session = await requireSession(c)
+    await abuseBudget(store, 'accept', session.userId, 12)
+    const data = await input(c)
+    const result = await acceptInvitation(store, session, data.code, data.confirmed)
+    cookie(c, result.issued)
+    return c.json({ businessId: result.businessId })
+  })
+  app.post('/workspaces/:id/members/:user', async c => {
+    const issued = await changeMember(store, await requireSession(c), identifier(c.req.param('id')),
+      identifier(c.req.param('user')), await input(c))
+    cookie(c, issued)
+    return c.body(null, 204)
+  })
+  app.put('/workspaces/:id/media/:slot', async c => {
+    const session = await requireSession(c)
+    if (c.req.header('Content-Type') !== 'image/png') throw new Rejected(415, 'png_required')
+    await abuseBudget(store, 'upload', session.userId, 12)
+    await storeMedia(store, session, identifier(c.req.param('id')), mediaSlot(c.req.param('slot')), await c.req.arrayBuffer())
+    return c.body(null, 204)
+  })
+  app.delete('/workspaces/:id/media/:slot', async c => {
+    await storeMedia(store, await requireSession(c), identifier(c.req.param('id')), mediaSlot(c.req.param('slot')), null)
+    return c.body(null, 204)
+  })
+  app.get('/workspaces/:id/media/:slot', async c =>
+    readMedia(store, identifier(c.req.param('id')), mediaSlot(c.req.param('slot')), await requireSession(c)))
+  app.get('/public/:slug', async c => c.json(await readPublic(store, publicSlug(c.req.param('slug')))))
+  app.get('/public/:slug/media/:slot', async c => readMedia(store, publicSlug(c.req.param('slug')), mediaSlot(c.req.param('slot'))))
+  app.notFound(c => errorResponse(c, new Rejected(404, 'route_unavailable')))
+  app.onError((error, c) => {
+    if (error instanceof Rejected) return errorResponse(c, error)
+    diagnostic({ event: 'phase2_request_failed', requestId: c.var.requestId })
+    return c.json({ error: { code: 'service_unavailable', requestId: c.var.requestId } }, 503)
+  })
+  return app
+}

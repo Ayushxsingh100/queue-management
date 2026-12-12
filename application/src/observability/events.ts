@@ -1,5 +1,5 @@
 export type Diagnostic = Readonly<{
-  event: 'foundation_request_failed' | 'foundation_config_invalid'
+  event: 'foundation_request_failed' | 'foundation_config_invalid' | 'phase2_request_failed'
   requestId: string
 }>
 

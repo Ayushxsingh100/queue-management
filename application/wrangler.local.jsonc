@@ -20,7 +20,8 @@
   },
   "vars": {
     "APP_MODE": "local",
-    "APP_ORIGIN": "http://127.0.0.1:8791"
+    "APP_ORIGIN": "http://localhost:8791",
+    "WEBAUTHN_RP_ID": "localhost"
   },
   "d1_databases": [
     {

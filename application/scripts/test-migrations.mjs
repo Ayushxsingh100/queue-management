@@ -53,6 +53,15 @@ try {
   assert.deepEqual(select('PRAGMA foreign_key_check'), [])
   assert.equal(select("SELECT count(*) AS n FROM sqlite_schema WHERE name IN ('command_receipts','audit_records','outbox')")[0].n, 3)
   console.log('Local D1 v1 to v2 upgrade preserved records and passed foreign_key_check.')
+  for (const migration of ['0003_identity_lifecycle.sql', '0004_business_and_branding.sql']) {
+    copyFileSync(join('migrations', migration), join(migrations, migration))
+  }
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 4)
+  assert.deepEqual(select("SELECT display_name, version FROM branches WHERE business_id='upgrade-tenant'"),
+    [{ display_name: 'Retained Fixture', version: 1 }])
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  console.log('Local D1 v2 to v4 upgrade preserved records and passed foreign_key_check.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

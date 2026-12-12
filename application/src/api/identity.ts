@@ -8,6 +8,8 @@ import { LOCAL_COOKIE, Rejected, type LocalIdentityConfig } from '../identity/pr
 import { acceptInvitation, changeMember, invitation, memberRoster, revokeInvitation } from '../business/membership'
 import { mediaSlot, readMedia, storeMedia } from '../business/media'
 import { onboard, publicSlug, readPublic, readWorkspace, saveProfile, workspaces } from '../business/profile'
+import { availability } from '../business/availability'
+import { changeOperations, listOperations } from '../business/operations'
 import { Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
 import { isResourceId, securityHeaders } from './security'
@@ -152,6 +154,12 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     return c.body(null, 204)
   })
   app.get('/workspaces/:id/roster', async c => c.json(await memberRoster(store, await requireSession(c), identifier(c.req.param('id')))))
+  app.get('/workspaces/:id/operations', async c =>
+    c.json(await listOperations(store,await requireSession(c),identifier(c.req.param('id')))))
+  app.post('/workspaces/:id/operations', async c =>
+    c.json(await changeOperations(store,await requireSession(c),identifier(c.req.param('id')),await input(c),c.req.header('Idempotency-Key'))))
+  app.get('/workspaces/:id/operations/availability', async c =>
+    c.json(await availability(store,await requireSession(c),identifier(c.req.param('id')),new URL(c.req.url).searchParams)))
   app.post('/workspaces/:id/invitations', async c => {
     const session = await requireSession(c)
     await abuseBudget(store, 'invite', session.userId, 30)

@@ -62,6 +62,14 @@ try {
     [{ display_name: 'Retained Fixture', version: 1 }])
   assert.deepEqual(select('PRAGMA foreign_key_check'), [])
   console.log('Local D1 v2 to v4 upgrade preserved records and passed foreign_key_check.')
+  run(['execute','DB','--command',"INSERT INTO business_profiles(business_id,profile_json,updated_at) VALUES('upgrade-tenant','{}',0)"])
+  const operations = '0005_business_operations.sql'
+  copyFileSync(join('migrations', operations), join(migrations, operations))
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 5)
+  assert.deepEqual(select("SELECT branch_id FROM operation_defaults WHERE business_id='upgrade-tenant'"), [{branch_id:'main'}])
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  console.log('Local D1 v4 to v5 upgrade backfilled the default branch and passed foreign_key_check.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

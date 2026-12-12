@@ -71,7 +71,7 @@ export async function invitation(store: Store, session: Session, business: strin
   const id = crypto.randomUUID()
   const code = randomSecret()
   const codeDigest = await digest(code)
-  const branch = branchId === null ? query('1') : query('EXISTS(SELECT 1 FROM branches WHERE business_id=? AND id=?)', business, branchId)
+  const branch = branchId === null ? query('1') : query('EXISTS(SELECT 1 FROM operation_branches WHERE business_id=? AND id=? AND active=1)', business, branchId)
   const cap = query(`20>(SELECT count(*) FROM invitations WHERE business_id=? AND consumed_at IS NULL AND revoked_at IS NULL
     AND expires_at>${DB_NOW})`, business)
   const issued = await guardedWrite(store, { type: 'invitation.created', actor: session.userId, business, subject: recipient ?? undefined },
@@ -119,6 +119,8 @@ export async function acceptInvitation(store: Store, session: Session, code: unk
       AND i.consumed_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>${DB_NOW}
       AND b.status='active' AND m.status='active' AND u.status='active'
       AND (m.role_id='owner' OR (m.role_id='administrator' AND i.role_id<>'administrator'))
+      AND (i.branch_id IS NULL OR EXISTS(SELECT 1 FROM operation_branches ob
+        WHERE ob.business_id=i.business_id AND ob.id=i.branch_id AND ob.active=1))
   ) AND NOT EXISTS(SELECT 1 FROM memberships WHERE business_id=? AND user_id=? AND status='active')
     AND 80>(SELECT count(*) FROM memberships WHERE business_id=? AND status='active')`,
   invite.id, business, session.userId, business, session.userId, business)
@@ -153,7 +155,7 @@ export async function changeMember(store: Store, session: Session, business: str
       AND (actor.role_id='owner' OR m.role_id IS NULL OR m.role_id NOT IN ('owner','administrator'))
       AND (m.role_id IS NOT 'owner' OR ?='revoke')
   )`, session.userId, business, target, operation)
-  const branch = assigned?.branchId ? query('EXISTS(SELECT 1 FROM branches WHERE business_id=? AND id=?)', business, assigned.branchId) : query('1')
+  const branch = assigned?.branchId ? query('EXISTS(SELECT 1 FROM operation_branches WHERE business_id=? AND id=? AND active=1)', business, assigned.branchId) : query('1')
   const rotated = operation === 'transfer' ? await sessionIssue(session.userId, session.authAt, session.expiresAt) : undefined
 
   let done: boolean

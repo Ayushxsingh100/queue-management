@@ -188,7 +188,9 @@ export async function readWorkspace(store: Store, session: Session, business: st
     WHERE b.id=? AND m.user_id=? AND ${guard.text}`, business, session.userId, ...guard.values))
   if (!row) throw new Rejected(404, 'workspace_unavailable')
   const branches = await store.list<{ id: string; name: string }>(query(`
-    SELECT b.id,b.display_name AS name FROM branches b WHERE b.business_id=? AND ${guard.text}
+    SELECT b.id,b.display_name AS name FROM branches b
+    JOIN operation_branches ob ON ob.business_id=b.business_id AND ob.id=b.id
+    WHERE b.business_id=? AND ob.active=1 AND ${guard.text}
       AND EXISTS (SELECT 1 FROM memberships m WHERE m.business_id=b.business_id AND m.user_id=?
         AND (m.role_id IS NOT NULL OR EXISTS(SELECT 1 FROM branch_grants g
           WHERE g.business_id=b.business_id AND g.branch_id=b.id AND g.user_id=m.user_id)))

@@ -70,6 +70,12 @@ try {
   assert.deepEqual(select("SELECT branch_id FROM operation_defaults WHERE business_id='upgrade-tenant'"), [{branch_id:'main'}])
   assert.deepEqual(select('PRAGMA foreign_key_check'), [])
   console.log('Local D1 v4 to v5 upgrade backfilled the default branch and passed foreign_key_check.')
+  const appointments = '0006_appointments.sql'
+  copyFileSync(join('migrations',appointments),join(migrations,appointments))
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 6)
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  console.log('Local D1 v5 to v6 upgrade passed foreign_key_check.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

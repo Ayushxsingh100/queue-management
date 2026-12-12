@@ -4,6 +4,7 @@ import { Button, Input } from './components'
 import { AccountScreen, AuthScreen } from './workspace-access'
 import { Members } from './workspace-members'
 import { Operations } from './operations'
+import { Appointments, BookingForm, GuestAppointment } from './appointment'
 import { ProfileCard, ProfileEditor, ProfileFields, profileValues, isAuthenticationFailure, type ProfileSettings, type PublicProfile } from './workspace-profile'
 import { call, describeError, write } from './identity-client'
 
@@ -34,7 +35,7 @@ function WorkspaceScreen() {
   const [active, setActive] = useState('')
   const [detail, setDetail] = useState<WorkspaceDetail>()
   const [branch, setBranch] = useState('')
-  const [tab, setTab] = useState<'workspace' | 'account' | 'members' | 'create' | 'accept' | 'operations'>('workspace')
+  const [tab, setTab] = useState<'workspace' | 'account' | 'members' | 'create' | 'accept' | 'operations' | 'appointments'>('workspace')
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const [revision, setRevision] = useState(0)
@@ -115,6 +116,7 @@ function WorkspaceScreen() {
         <Button aria-pressed={tab === 'workspace'} onClick={() => setTab('workspace')}>Profile</Button>
         {manager && <Button aria-pressed={tab === 'members'} onClick={() => setTab('members')}>Members</Button>}
         {manager && <Button aria-pressed={tab === 'operations'} onClick={() => setTab('operations')}>Operations</Button>}
+        {manager && <Button aria-pressed={tab === 'appointments'} onClick={() => setTab('appointments')}>Appointments</Button>}
         <Button aria-pressed={tab === 'account'} onClick={() => setTab('account')}>Account security</Button>
         <Button aria-pressed={tab === 'create'} onClick={() => setTab('create')}>New business</Button>
         <Button aria-pressed={tab === 'accept'} onClick={() => setTab('accept')}>Accept invitation</Button>
@@ -138,6 +140,7 @@ function WorkspaceScreen() {
       {tab === 'members' && detail && manager && <Members key={active} id={active} owner={detail.role === 'owner'}
         loginName={identity.loginName} branches={detail.branches} refreshWorkspace={refresh} />}
       {tab === 'operations' && active && manager && <Operations key={active} id={active} />}
+      {tab === 'appointments' && active && manager && <Appointments key={active} id={active} canCreate />}
       {tab === 'workspace' && !active &&
         <section className="panel"><h2 className="phase-section-heading">No businesses yet</h2><p className="muted mt-2">Create a business or accept an invitation to get started.</p></section>}
       {tab === 'workspace' && active && !detail && !status && <p role="status">Loading business…</p>}
@@ -160,6 +163,7 @@ function WorkspaceScreen() {
 export function PhaseTwo({ brand }: { brand: string }) {
   const path = location.pathname
   const slug = path.startsWith('/profile/') ? path.slice('/profile/'.length).replace(/\/$/,'') : undefined
+  const guestId = /^\/appointment\/([a-z0-9-]+)\/?$/.exec(path)?.[1]
   const available = useCapability()
   const [profile, setProfile] = useState<PublicProfile>()
   const [error, setError] = useState('')
@@ -190,7 +194,10 @@ export function PhaseTwo({ brand }: { brand: string }) {
         {available === undefined && <p role="status">Loading…</p>}
         {available === false && <section className="panel"><h1 className="phase-title">Workspace unavailable</h1>
           <p className="muted mt-3">Identity and business profiles are available only at the configured local address.</p></section>}
-        {available && (slug ? profile ? <ProfileCard profile={profile} mediaBase={'/api/v2/public/' + slug + '/media/'} />
+        {available && (guestId ? <GuestAppointment id={guestId} /> : slug ? profile ? <>
+          <ProfileCard profile={profile} mediaBase={'/api/v2/public/' + slug + '/media/'} />
+          <BookingForm slug={slug} />
+        </>
           : <p role="status">{error || 'Loading business profile…'}</p>
           : path.startsWith('/auth') ? <AuthScreen /> : <WorkspaceScreen />)}
       </main>

@@ -7,10 +7,12 @@ import { Passkeys } from '../identity/passkeys'
 import { LOCAL_COOKIE, Rejected, type LocalIdentityConfig } from '../identity/protocol'
 import { acceptInvitation, changeMember, invitation, memberRoster, revokeInvitation } from '../business/membership'
 import { mediaSlot, readMedia, storeMedia } from '../business/media'
-import { onboard, publicSlug, readPublic, readWorkspace, saveProfile, workspaces } from '../business/profile'
+import { onboard, publicSlug, readPublic, readWorkspace, saveProfile, workspaceGuard, workspaces } from '../business/profile'
+import { bookingDetails, catalog, changeBooking, createBooking, guestScope, listBookings, publishedBusiness, publicSlots, rescheduleBooking } from '../business/booking'
+import { and } from '../identity/authority'
 import { availability } from '../business/availability'
 import { changeOperations, listOperations } from '../business/operations'
-import { Store } from '../persistence/d1/store'
+import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
 import { isResourceId, securityHeaders } from './security'
 
@@ -198,6 +200,32 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     readMedia(store, identifier(c.req.param('id')), mediaSlot(c.req.param('slot')), await requireSession(c)))
   app.get('/public/:slug', async c => c.json(await readPublic(store, publicSlug(c.req.param('slug')))))
   app.get('/public/:slug/media/:slot', async c => readMedia(store, publicSlug(c.req.param('slug')), mediaSlot(c.req.param('slot'))))
+  app.get('/public/:slug/booking/catalog', async c =>
+    c.json(await catalog(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))))))
+  app.get('/public/:slug/booking/slots', async c =>
+    c.json(await publicSlots(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))),new URL(c.req.url).searchParams)))
+  app.post('/public/:slug/booking/appointments', async c => {
+    const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
+    await abuseBudget(store,'public-booking',business,80)
+    return c.json(await createBooking(store,business,await input(c),c.req.header('Idempotency-Key') ?? ''),201)
+  })
+  app.get('/guest/appointments/:id', async c =>
+    c.json(await bookingDetails(store,await guestScope(identifier(c.req.param('id')),c.req.header('X-Booking-Key')))))
+  app.post('/guest/appointments/:id', async c => {
+    const scope=await guestScope(identifier(c.req.param('id')),c.req.header('X-Booking-Key'))
+    const data=await input(c)
+    return c.json(data.operation==='reschedule' ? await rescheduleBooking(store,scope,data) : await changeBooking(store,scope,data.operation))
+  })
+  app.get('/workspaces/:id/appointments', async c =>
+    c.json(await listBookings(store,identifier(c.req.param('id')),await requireSession(c))))
+  app.post('/workspaces/:id/appointments', async c =>
+    c.json(await createBooking(store,identifier(c.req.param('id')),await input(c),c.req.header('Idempotency-Key') ?? '',await requireSession(c)),201))
+  app.post('/workspaces/:id/appointments/:appointmentId', async c => {
+    const session=await requireSession(c), business=identifier(c.req.param('id'))
+    const scope=and(query('a.business_id=? AND a.id=?',business,identifier(c.req.param('appointmentId'))),workspaceGuard(session,business,'manager'))
+    const data=await input(c)
+    return c.json(data.operation==='reschedule' ? await rescheduleBooking(store,scope,data,session) : await changeBooking(store,scope,data.operation,session))
+  })
   app.notFound(c => errorResponse(c, new Rejected(404, 'route_unavailable')))
   app.onError((error, c) => {
     if (error instanceof Rejected) return errorResponse(c, error)

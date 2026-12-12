@@ -76,6 +76,14 @@ try {
   assert.equal(select('SELECT version FROM foundation_config')[0].version, 6)
   assert.deepEqual(select('PRAGMA foreign_key_check'), [])
   console.log('Local D1 v5 to v6 upgrade passed foreign_key_check.')
+  for (const migration of ['0007_hybrid_queue.sql', '0008_queue_dispatch_audit.sql']) {
+    copyFileSync(join('migrations', migration), join(migrations, migration))
+  }
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 8)
+  assert.deepEqual(select("SELECT branch_id FROM operation_defaults WHERE business_id='upgrade-tenant'"), [{branch_id:'main'}])
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  console.log('Local D1 v6 to v8 upgrade retained the default branch and passed foreign_key_check.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

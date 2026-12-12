@@ -153,8 +153,10 @@ export async function bookingDetails(store: Store, scope: Query) {
   const row=await read(store,scope)
   if (!row) throw unavailable()
   const {businessId: _businessId,...safe} = row
-  void _businessId
-  return safe
+  const pass=await store.first<{id:string}>(query(`SELECT e.id FROM queue_entries e
+    JOIN appointments a ON a.business_id=e.business_id AND a.id=e.appointment_id
+    WHERE e.business_id=? AND e.appointment_id=? AND ${scope.text}`,String(_businessId),String(row.id),...scope.values))
+  return {...safe,queuePassId:pass?.id}
 }
 
 export async function changeBooking(store: Store, scope: Query, operation: unknown, session?: Session) {

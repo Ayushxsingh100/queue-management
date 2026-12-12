@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict'
+import { fork } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+
+const directory = new URL('../../migrations/', import.meta.url)
+const migrations = readdirSync(directory).filter(name => /^000[1-7]_.*\.sql$/.test(name)).sort()
+const guestDigest = 'x'.repeat(43)
+const queueInsert = `
+  INSERT INTO queue_entries(business_id,id,lane_id,branch_id,service_id,source,status,token,local_day,customer_name,guest_digest,joined_at)
+  SELECT business_id,?,id,branch_id,'service','walk-in','waiting',
+    1+coalesce((SELECT last_token FROM queue_counters WHERE business_id=l.business_id AND lane_id=l.id AND local_day=?),0),
+    ?,'Synthetic guest',?,0 FROM queue_lanes AS l WHERE business_id=? AND id=?
+  RETURNING id,token`
+const entry = (id, business = 'alpha', lane = 'front', day = '2027-01-04') => [id,day,day,guestDigest,business,lane]
+
+function fresh(t) {
+  const parent = resolve(tmpdir())
+  const path = mkdtempSync(join(parent, 'queue-hybrid-native-'))
+  assert.equal(resolve(path, '..'), parent)
+  const file = join(path, 'test.sqlite')
+  const db = new DatabaseSync(file)
+  db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=10000')
+  t.after(() => { db.close(); rmSync(path, { recursive: true, force: true }) })
+  db.exec('BEGIN; ' + migrations.map(name => readFileSync(new URL(name, directory),'utf8')).join('\n') + '\nCOMMIT;')
+  db.exec(`
+    INSERT INTO businesses VALUES('alpha','alpha-native','active'),('beta','beta-native','active');
+    INSERT INTO business_profiles VALUES('alpha','{}',1,1,0),('beta','{}',1,1,0);
+    INSERT INTO branches(business_id,id,display_name) VALUES ('alpha','main','Main'),('beta','main','Main');
+    INSERT INTO operation_staff(business_id,id,name,designation,bio,skills,specialisations,active) VALUES
+      ('alpha','shared','Shared staff','','','[]','[]',1),('beta','shared','Tenant staff','','','[]','[]',1);
+    INSERT INTO operation_services (business_id,id,name,description,mode,duration_minutes,before_minutes,after_minutes,
+      price_minor,currency,notice_minutes,advance_minutes,instructions,questions,active) VALUES
+      ('alpha','service','Synthetic service','','hybrid',30,0,0,0,'USD',0,1440,'','[]',1),
+      ('beta','service','Synthetic service','','hybrid',30,0,0,0,'USD',0,1440,'','[]',1);
+    INSERT INTO operation_staff_branches VALUES ('alpha','shared','main'),('beta','shared','main');
+    INSERT INTO operation_service_staff VALUES ('alpha','service','shared'),('beta','service','shared');
+    INSERT INTO operation_service_branches VALUES ('alpha','service','main'),('beta','service','main');
+    INSERT INTO queue_lanes(business_id,id,branch_id,name,status,mode,epoch) VALUES
+      ('alpha','front','main','Front desk','open','balanced','epoch-alpha-front'),
+      ('alpha','other','main','Other lane','open','fcfs','epoch-alpha-other'),
+      ('beta','front','main','Front desk','open','fcfs','epoch-beta-front');
+  `)
+  return { db, file }
+}
+
+async function concurrent(file, statements) {
+  const workers = statements.map(statement => {
+    const child = fork(new URL('./connection-worker.mjs', import.meta.url), [file], { silent: true })
+    child.stderr.resume()
+    child.stdout.resume()
+    const exit = once(child,'exit')
+    const message = () => Promise.race([once(child,'message').then(([data]) => data),
+      exit.then(([code]) => { throw new Error('SQLite child exited early with ' + code) })])
+    return { child, exit, ready: message(), message, statement }
+  })
+  try {
+    await Promise.all(workers.map(worker => worker.ready))
+    return await Promise.all(workers.map(worker => {
+      const result = worker.message()
+      worker.child.send(worker.statement)
+      return result
+    }))
+  } finally {
+    for (const { child } of workers) if (child.connected) child.disconnect()
+    await Promise.all(workers.map(worker => worker.exit))
+  }
+}
+
+test('independent connections allocate consecutive per-lane tokens and atomically emit the outbox', { timeout: 30_000 }, async t => {
+  const { db, file } = fresh(t)
+  const result = await concurrent(file, Array.from({ length: 8 }, (_, i) => ({ query: queueInsert, params: entry('visit-' + i) })))
+  assert.equal(result.filter(value => value.ok).length, 8)
+  assert.deepEqual(result.map(value => value.rows[0].token).sort((a,b)=>a-b),[1,2,3,4,5,6,7,8])
+  assert.equal(db.prepare(queueInsert).get(...entry('new-day','alpha','front','2027-01-05')).token,1)
+  assert.equal(db.prepare(queueInsert).get(...entry('other-tenant','beta','front')).token,1)
+  assert.deepEqual(db.prepare("SELECT event_version AS version FROM queue_lanes WHERE business_id='alpha' AND id='front'").get().version,9)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM queue_events WHERE business_id='alpha' AND lane_id='front'").get().n,9)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM queue_outbox WHERE business_id='alpha' AND lane_id='front'").get().n,9)
+  db.exec("CREATE TRIGGER deny_queue_outbox BEFORE INSERT ON queue_outbox BEGIN SELECT RAISE(ABORT,'synthetic_outbox_failure'); END")
+  assert.throws(() => db.prepare(queueInsert).get(...entry('blocked')), /synthetic_outbox_failure/)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM queue_entries WHERE id='blocked'").get().n,0)
+  assert.equal(db.prepare("SELECT last_token FROM queue_counters WHERE business_id='alpha' AND lane_id='front' AND local_day='2027-01-04'").get().last_token,8)
+})
+
+test('staff allocation, transition and transfer invariants hold across lanes', { timeout: 30_000 }, async t => {
+  const { db, file } = fresh(t)
+  db.prepare(queueInsert).get(...entry('one'))
+  db.prepare(queueInsert).get(...entry('two','alpha','other'))
+  const call = `UPDATE queue_entries SET status='called',staff_id='shared',version=version+1
+    WHERE business_id='alpha' AND id=? AND version=1 RETURNING id`
+  const outcomes = await concurrent(file,['one','two'].map(id => ({ query: call, params: [id] })))
+  assert.equal(outcomes.filter(value => value.ok).length,1)
+  assert.match(outcomes.find(value => !value.ok).message,/UNIQUE constraint failed/)
+  const called = outcomes.find(value => value.ok).rows[0].id
+  const waiting = called === 'one' ? 'two' : 'one'
+  assert.throws(() => db.prepare("UPDATE queue_entries SET status='completed',version=version+1 WHERE id=?").run(called), /queue_entry_transition_invalid/)
+  assert.throws(() => db.prepare("UPDATE queue_entries SET priority=1 WHERE id=?").run(waiting), /queue_entry_transition_invalid/)
+  const target = called === 'one' ? 'front' : 'other'
+  db.prepare("UPDATE queue_entries SET lane_id=?,token=2,version=version+1 WHERE id=? AND business_id='alpha'").run(target,waiting)
+  const transfer = db.prepare("SELECT kind FROM queue_events WHERE entry_id=? AND kind LIKE 'entry.transferred%' ORDER BY kind").all(waiting)
+  assert.deepEqual(transfer.map(row => row.kind),['entry.transferred-in','entry.transferred-out'])
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+})
+
+test('confirmed appointments enter the queue once through coordinated state updates', t => {
+  const { db } = fresh(t)
+  db.prepare(`INSERT INTO appointments VALUES('alpha','booking','main','service','shared',0,1800000,0,1800000,
+    '1970-01-01','confirmed','Synthetic visitor','','','{}',?,0,1)`).run(guestDigest)
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const checkin = db.prepare(`INSERT INTO queue_entries (business_id,id,lane_id,branch_id,service_id,staff_id,appointment_id,
+      source,status,token,local_day,customer_name,guest_digest,joined_at)
+      VALUES('alpha',?,'front','main','service','shared','booking','appointment','waiting',?,
+      '1970-01-01','Synthetic visitor',?,0)`)
+    checkin.run('entry',1,guestDigest)
+    db.exec("UPDATE appointments SET status='checked-in',version=2 WHERE business_id='alpha' AND id='booking'")
+    db.exec("UPDATE appointments SET status='waiting',version=3 WHERE business_id='alpha' AND id='booking'")
+    db.exec('COMMIT')
+    assert.throws(() => checkin.run('duplicate',2,guestDigest), /queue_appointment_unavailable|UNIQUE constraint failed/)
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK')
+    throw error
+  }
+  assert.equal(db.prepare("SELECT status FROM appointments WHERE id='booking'").get().status,'waiting')
+  assert.equal(db.prepare("SELECT count(*) AS n FROM queue_entries WHERE appointment_id='booking'").get().n,1)
+  db.exec(`BEGIN IMMEDIATE;
+    UPDATE queue_entries SET status='called',version=2 WHERE business_id='alpha' AND id='entry';
+    UPDATE queue_entries SET status='serving',started_at=1,version=3 WHERE business_id='alpha' AND id='entry';
+    UPDATE appointments SET status='serving',version=4 WHERE business_id='alpha' AND id='booking';
+    UPDATE queue_entries SET status='completed',completed_at=2,version=4 WHERE business_id='alpha' AND id='entry';
+    UPDATE appointments SET status='completed',version=5 WHERE business_id='alpha' AND id='booking';
+    COMMIT;`)
+  assert.equal(db.prepare("SELECT status FROM queue_entries WHERE id='entry'").get().status,'completed')
+  assert.equal(db.prepare("SELECT status FROM appointments WHERE id='booking'").get().status,'completed')
+})
+
+test('concurrent completion applies the versioned service transition once', { timeout: 30_000 }, async t => {
+  const { db, file } = fresh(t)
+  db.prepare(queueInsert).get(...entry('service'))
+  db.exec(`UPDATE queue_entries SET status='called',staff_id='shared',version=2 WHERE business_id='alpha' AND id='service';
+    UPDATE queue_entries SET status='serving',started_at=1,version=3 WHERE business_id='alpha' AND id='service';`)
+  const command = { query: `UPDATE queue_entries SET status='completed',completed_at=2,version=4
+    WHERE business_id='alpha' AND id='service' AND version=3 AND status='serving' RETURNING id`, params: [] }
+  const outcomes = await concurrent(file,[command, command])
+  assert.ok(outcomes.every(result => result.ok))
+  assert.equal(outcomes.flatMap(result => result.rows).length,1)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM queue_outbox WHERE entry_id='service' AND kind='entry.completed'").get().n,1)
+})

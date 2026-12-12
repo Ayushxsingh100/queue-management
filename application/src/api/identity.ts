@@ -11,6 +11,7 @@ import { onboard, publicSlug, readPublic, readWorkspace, saveProfile, workspaceG
 import { bookingDetails, catalog, changeBooking, createBooking, guestScope, listBookings, publishedBusiness, publicSlots, rescheduleBooking } from '../business/booking'
 import { and } from '../identity/authority'
 import { availability } from '../business/availability'
+import { changeQueue, checkIn, queuePass, queueSnapshot, walkIn, walkInCatalog } from '../business/queue'
 import { changeOperations, listOperations } from '../business/operations'
 import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
@@ -212,8 +213,11 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.get('/guest/appointments/:id', async c =>
     c.json(await bookingDetails(store,await guestScope(identifier(c.req.param('id')),c.req.header('X-Booking-Key')))))
   app.post('/guest/appointments/:id', async c => {
-    const scope=await guestScope(identifier(c.req.param('id')),c.req.header('X-Booking-Key'))
+    const appointmentId=identifier(c.req.param('id')), key=c.req.header('X-Booking-Key')
     const data=await input(c)
+    if(data.operation==='check-in') return c.json(await checkIn(store,{appointmentId},
+      c.req.header('Idempotency-Key') ?? '',key))
+    const scope=await guestScope(appointmentId,key)
     return c.json(data.operation==='reschedule' ? await rescheduleBooking(store,scope,data) : await changeBooking(store,scope,data.operation))
   })
   app.get('/workspaces/:id/appointments', async c =>
@@ -226,6 +230,20 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     const data=await input(c)
     return c.json(data.operation==='reschedule' ? await rescheduleBooking(store,scope,data,session) : await changeBooking(store,scope,data.operation,session))
   })
+  app.get('/workspaces/:id/queue', async c =>
+    c.json(await queueSnapshot(store,identifier(c.req.param('id')),await requireSession(c),c.req.query('lane'))))
+  app.post('/workspaces/:id/queue', async c =>
+    c.json(await changeQueue(store,identifier(c.req.param('id')),await requireSession(c),
+      await input(c),c.req.header('Idempotency-Key') ?? '')))
+  app.get('/public/:slug/walk-in', async c =>
+    c.json(await walkInCatalog(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))))))
+  app.post('/public/:slug/walk-in', async c => {
+    const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
+    await abuseBudget(store,'public-walk-in',business,80)
+    return c.json(await walkIn(store,business,await input(c),c.req.header('Idempotency-Key') ?? ''),201)
+  })
+  app.get('/guest/queue/:id', async c =>
+    c.json(await queuePass(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key'))))
   app.notFound(c => errorResponse(c, new Rejected(404, 'route_unavailable')))
   app.onError((error, c) => {
     if (error instanceof Rejected) return errorResponse(c, error)

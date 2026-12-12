@@ -1,0 +1,18 @@
+.queue-ui { margin-top:1rem; }
+.queue-heading { font-size:clamp(1.3rem,3vw,1.8rem); font-weight:650; letter-spacing:-.02em; }
+.queue-form { display:grid; gap:.8rem; }
+.queue-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.8rem; }
+.queue-field { display:grid; gap:.35rem; align-content:start; min-width:0; font-size:.875rem; font-weight:550; }
+.queue-field .ui-input { width:100%; min-width:0; }
+.queue-actions { display:flex; align-items:center; flex-wrap:wrap; gap:.5rem; }
+.queue-message { padding:.7rem .85rem; background:var(--soft); border-radius:.55rem; overflow-wrap:anywhere; }
+.queue-lane-title, .queue-entry-info { display:flex; align-items:center; gap:.7rem; min-width:0; }
+.queue-lane-title { padding-bottom:.2rem; }
+.queue-entry-info > div { flex:1; min-width:0; overflow-wrap:anywhere; }
+.queue-state { text-transform:capitalize; color:var(--secondary); font-size:.875rem; }
+.queue-token { box-sizing:border-box; display:grid; place-items:center; min-width:2.35rem; min-height:2.35rem; padding:.3rem;
+  border-radius:.4rem; background:var(--soft); color:var(--accent); font-weight:700; font-variant-numeric:tabular-nums; }
+.queue-list { display:grid; gap:.6rem; }
+.queue-entry { display:grid; gap:.6rem; padding:.75rem; border:1px solid var(--border); border-radius:.55rem; }
+.queue-events { padding:.6rem 1rem; list-style:disc; font-size:.875rem; color:var(--secondary); }
+@media(max-width:620px) { .queue-fields { grid-template-columns:1fr; } }

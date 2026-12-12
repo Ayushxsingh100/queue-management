@@ -12,6 +12,7 @@ interface Appointment {
   id: string; branchId: string; branchName?: string; staffId: string; staffName?: string; serviceId: string
   serviceName?: string; timeZone?: string; start: number; end: number; customerName?: string; contact?: string
   notes?: string; status: string; version?: number; answers?: string[]
+  queuePassId?: string
 }
 const dayRange = 86_400_000
 
@@ -345,6 +346,7 @@ export function GuestAppointment({ id }: { id: string }) {
   const [busy, setBusy] = useState(false)
   const [confirm, setConfirm] = useState<'cancel' | 'reschedule'>()
   const path = '/guest/appointments/' + encodeURIComponent(id)
+  const checkInKey = useRef<string | undefined>(undefined)
   useEffect(() => {
     function updateKey() {
       setKey(new URLSearchParams(location.hash.slice(1)).get('key') ?? '')
@@ -374,6 +376,21 @@ export function GuestAppointment({ id }: { id: string }) {
     } catch (error) { setFeedback(bookingError(error)) }
     finally { setBusy(false) }
   }
+  async function checkIn() {
+    if (!detail || busy) return
+    setBusy(true)
+    setFeedback('')
+    checkInKey.current ??= crypto.randomUUID()
+    try {
+      const result = await write<{ id: string }>(path, { operation: 'check-in' }, 'POST', {
+        'X-Booking-Key': key, 'Idempotency-Key': checkInKey.current,
+      })
+      setDetail({ ...detail, status: 'waiting', queuePassId: result.id })
+    } catch (error) {
+      setFeedback(error instanceof ApiFailure && error.status === 409 ?
+        'Check-in is available within 30 minutes of your appointment if a queue is accepting arrivals.' : bookingError(error))
+    } finally { setBusy(false) }
+  }
   return <section className="booking" aria-labelledby="guest-details-heading">
     <div className="panel">
       <h1 id="guest-details-heading" className="booking-heading">Manage appointment</h1>
@@ -383,6 +400,10 @@ export function GuestAppointment({ id }: { id: string }) {
       {detail && <>
         <div className="mt-3"><AppointmentDetail appointment={detail} /></div>
         <div className="booking-actions mt-4">
+          {detail.status === 'confirmed' && Math.abs(detail.start - Date.now()) <= 30 * 60_000 &&
+            <Button type="button" disabled={busy} onClick={() => void checkIn()}>Check in to queue</Button>}
+          {detail.queuePassId && <a className="text-link" href={'/queue-pass/' + encodeURIComponent(detail.queuePassId) +
+            '#key=' + encodeURIComponent(key)}>Open private queue pass</a>}
           {canCancel(detail) && <Button type="button" disabled={busy} onClick={() => exportCalendar(detail)}>Download calendar file</Button>}
           {canCancel(detail) && !confirm && <Button type="button" disabled={busy} onClick={() => setConfirm('cancel')}>Cancel appointment</Button>}
           {canCancel(detail) && detail.start > Date.now() && !confirm && <Button type="button" disabled={busy}

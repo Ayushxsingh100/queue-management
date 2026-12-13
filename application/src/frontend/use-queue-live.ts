@@ -8,7 +8,7 @@ interface View<T> {
 }
 const SECOND = 1000
 const DEBOUNCE = 240
-const RECONCILE = 90 * SECOND
+const RECONCILE = 120 * SECOND
 const POLL = 25 * SECOND
 const SOCKET_TIMEOUT = 8 * SECOND
 const MAX_RETRIES = 8

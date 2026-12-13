@@ -10,6 +10,7 @@ export function AssignmentFields({ owner, branches, prefix }: RoleOptions) {
       <select className="ui-input" name="role" id={prefix + '-role'}>
         <option value="staff">Staff member</option><option value="receptionist">Receptionist</option>
         <option value="branch-member">Branch member</option>
+        {prefix!=='invite' && <option value="branch-administrator">Branch administrator (choose a branch)</option>}
         {owner && <option value="administrator">Business administrator</option>}
       </select>
     </label>

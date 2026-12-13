@@ -75,9 +75,12 @@ test('additive native upgrade preserves Phase 1 foreign keys and isolates replay
   assert.throws(() => db.exec('DELETE FROM command_receipts'), /FOREIGN KEY/i)
   assert.throws(() => db.exec('DELETE FROM memberships'), /FOREIGN KEY/i)
   db.exec(`INSERT INTO onboarding_receipts VALUES('legacy-user','native-key','native-hash','native-id','legacy','legacy-native',0);
-    INSERT INTO security_events VALUES('event-native','legacy-user','legacy',NULL,'native.audit',${now});`)
+    INSERT INTO security_events VALUES('event-native','legacy-user','legacy',NULL,'native.audit',0);`)
   db.exec(read('../../operations/cleanup.sql'))
-  assert.equal(db.prepare('SELECT count(*) AS n FROM onboarding_receipts').get().n, 0)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM onboarding_receipts WHERE expires_at>?').get(now).n, 0)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM onboarding_receipts').get().n, 1)
+  assert.throws(()=>db.exec("INSERT INTO onboarding_receipts VALUES('legacy-user','native-key','different','retry','legacy','legacy-native',0)"),
+    /UNIQUE constraint failed/)
   assert.equal(db.prepare('SELECT count(*) AS n FROM security_events').get().n, 1)
   assert.equal(db.prepare('SELECT count(*) AS n FROM audit_records').get().n, 1)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])

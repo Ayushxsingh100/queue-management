@@ -25,13 +25,28 @@ export async function listCustomers(store:Store,business:string,session:Session,
   const tag=text(params.get('tag') ?? undefined,30)
   const after=params.get('after') ? id(params.get('after')) : ''
   const archived=Number(params.get('archived')==='1')
+  const segment=params.get('segment') ?? ''
+  if(!['','new','returning','frequent','inactive','unvisited'].includes(segment))return invalid()
+  const segmentSql=`CASE WHEN visit_total=0 THEN 'unvisited' WHEN last_visit<? THEN 'inactive'
+    WHEN visit_total>=5 THEN 'frequent' WHEN visit_total>=2 THEN 'returning' ELSE 'new' END`
   const exporting=params.get('export')==='1'
   const limit=exporting ? 500 : 40
   const columns=exporting ? profileColumns.replace('c.notes','\'\' AS notes') : profileColumns
-  const rows=await store.list<Profile>(query(
-    'SELECT '+columns+' FROM crm_customers c WHERE c.business_id=? AND c.archived=? AND c.id>? AND '+scope.text+
-    " AND (?='' OR instr(lower(c.name),lower(?))>0) AND (?='' OR EXISTS(SELECT 1 FROM json_each(c.tags) WHERE lower(value)=lower(?)))"+
-    ' ORDER BY c.id LIMIT ?',business,archived,after,...scope.values,name,name,tag,tag,limit+1))
+  const rows=await store.list<Profile & {segment:string}>(query(`
+    WITH profiles AS (
+      SELECT ${columns},(SELECT count(*) FROM crm_visit_links l JOIN crm_operational_visits v
+        ON v.business_id=l.business_id AND v.kind=l.kind AND v.visit_id=l.visit_id
+        WHERE l.business_id=c.business_id AND l.customer_id=c.id AND v.status='completed') AS visit_total,
+      (SELECT max(v.happened_at) FROM crm_visit_links l JOIN crm_operational_visits v
+        ON v.business_id=l.business_id AND v.kind=l.kind AND v.visit_id=l.visit_id
+        WHERE l.business_id=c.business_id AND l.customer_id=c.id AND v.status='completed') AS last_visit
+      FROM crm_customers c WHERE c.business_id=? AND c.archived=? AND c.id>? AND ${scope.text}
+      AND (?='' OR instr(lower(c.name),lower(?))>0 OR instr(lower(c.contact),lower(?))>0)
+      AND (?='' OR EXISTS(SELECT 1 FROM json_each(c.tags) WHERE lower(value)=lower(?)))
+    ), classified AS (SELECT *,${segmentSql} AS segment FROM profiles)
+    SELECT id,name,contact,notes,tags,preference,archived,version,segment FROM classified
+    WHERE (?='' OR segment=?) ORDER BY id LIMIT ?`,
+    business,archived,after,...scope.values,name,name,name,tag,tag,Date.now()-90*day,segment,segment,limit+1))
   return {customers:rows.slice(0,limit).map(customerProjection),next:rows.length>limit ? rows[limit-1]?.id : undefined}
 }
 

@@ -6,6 +6,7 @@ import { publicWaitingTarget } from '../../business/waiting-display'
 import type { LocalIdentityConfig } from '../../identity/protocol'
 import { query, Store } from '../../persistence/d1/store'
 import type { QueueInvalidationRoom } from './queue-room'
+import { localAdmission } from '../../api/public-admission'
 
 type Rooms = DurableObjectNamespace<QueueInvalidationRoom>
 type DeliveryTarget = { businessId: string; laneId: string }
@@ -34,6 +35,7 @@ export async function openQueueLive(request: Request, options: {
       request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return unavailable()
   const offered = (request.headers.get('Sec-WebSocket-Protocol') ?? '').split(',').map(value => value.trim())
   if (offered[0] !== 'queue-v1') return unavailable()
+  if (!await localAdmission.allows('socket',request)) return unavailable(429)
   const guest = guestPath.exec(url.pathname)
   const display = publicPath.exec(url.pathname)
   const store = new Store(options.db)
@@ -67,18 +69,19 @@ async function publishLane(db: D1Database, rooms: Rooms, target: DeliveryTarget)
   const store = new Store(db)
   const cursor = await store.first<{ restoreEpoch: string; eventVersion: number }>(query(
     'SELECT q.epoch AS restoreEpoch,q.event_version AS eventVersion FROM queue_lanes q' +
-    ' WHERE q.business_id=? AND q.id=? AND EXISTS(SELECT 1 FROM queue_outbox e WHERE' +
-    ' e.business_id=q.business_id AND e.lane_id=q.id AND e.epoch=q.epoch AND e.delivered_at IS NULL)',
+    ' LEFT JOIN queue_publication_watermarks w ON w.business_id=q.business_id AND w.lane_id=q.id AND w.epoch=q.epoch'+
+    ' WHERE q.business_id=? AND q.id=? AND q.event_version>coalesce(w.sent_version,0)',
     businessId, laneId))
   if (!cursor) return
   const result = await stub(rooms, target).fetch('https://queue.internal/publish', {
     method: 'POST', body: JSON.stringify(cursor),
   })
-  if (!result.ok) return
-  // One hint covers the committed cursor. Limit maintenance writes and preserve later events.
+  if (!result.ok || Number(result.headers.get('X-Queue-Recipients'))<1) return
+  // A monotone lane watermark acknowledges the whole prefix with one upsert.
   await store.batch([query(
-    'UPDATE queue_outbox SET delivered_at=? WHERE business_id=? AND lane_id=? AND epoch=? AND delivered_at IS NULL' +
-    ' AND event_version IN (SELECT event_version FROM queue_outbox WHERE business_id=? AND lane_id=? AND epoch=?' +
-    ' AND event_version<=? AND delivered_at IS NULL ORDER BY event_version DESC LIMIT 32)',
-    Date.now(), businessId, laneId, cursor.restoreEpoch, businessId, laneId, cursor.restoreEpoch, cursor.eventVersion)])
+    'INSERT INTO queue_publication_watermarks SELECT business_id,id,epoch,?,? FROM queue_lanes'+
+    ' WHERE business_id=? AND id=? AND epoch=? AND event_version>=?'+
+    ' ON CONFLICT(business_id,lane_id) DO UPDATE SET epoch=excluded.epoch,sent_version=excluded.sent_version,'+
+    ' acknowledged_at=excluded.acknowledged_at WHERE epoch<>excluded.epoch OR sent_version<excluded.sent_version',
+    cursor.eventVersion,Date.now(),businessId,laneId,cursor.restoreEpoch,cursor.eventVersion)])
 }

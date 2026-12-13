@@ -225,7 +225,7 @@ export class Passkeys {
     const slots = query(`12>(SELECT count(*) FROM sessions WHERE user_id=? AND public_id IS NOT NULL
       AND revoked_at IS NULL AND expires_at>${DB_NOW} AND idle_until>${DB_NOW} AND token_digest<>?)`,
       user, session?.digest ?? '')
-    const issued = await sessionIssue(user)
+    const issued = await sessionIssue(user,Date.now(),session?.expiresAt)
     const done = await guardedWrite(this.store, { type: 'passkey.authenticated', actor: user },
       session ? and(eligible, slots, sessionGuard(session)) : and(eligible, slots), gate => [
       query(`UPDATE credentials SET signature_counter=? WHERE id=? AND ${gate.text} AND signature_counter<>?`,

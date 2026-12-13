@@ -4,23 +4,28 @@ import { bodyLimit } from 'hono/body-limit'
 import { accountView, deactivateAccount, revokePasskey, revokeSessions } from '../identity/account'
 import { abuseBudget, readSession, type Session } from '../identity/authority'
 import { Passkeys } from '../identity/passkeys'
-import { LOCAL_COOKIE, Rejected, type LocalIdentityConfig } from '../identity/protocol'
+import { LOCAL_COOKIE, Rejected, validSecret, type LocalIdentityConfig } from '../identity/protocol'
 import { acceptInvitation, changeMember, invitation, memberRoster, revokeInvitation } from '../business/membership'
 import { mediaSlot, readMedia, storeMedia } from '../business/media'
-import { onboard, publicSlug, readPublic, readWorkspace, saveProfile, workspaceGuard, workspaces } from '../business/profile'
-import { bookingDetails, catalog, changeBooking, createBooking, guestScope, listBookings, publishedBusiness, publicSlots, rescheduleBooking } from '../business/booking'
+import { onboard, publicSlug, readPublic, readWorkspace, saveProfile, workspaces } from '../business/profile'
+import { authorizedBookingCatalog, authorizedBookingSlots, bookingDetails, bookingPolicy, cancelBookingSeries, catalog, changeBooking, createBooking, guestScope, listBookings, publishedBusiness,
+  publicSlots, recurringBooking, rescheduleBooking, seriesDetails, updateBookingPolicy } from '../business/booking'
 import { and } from '../identity/authority'
 import { availability } from '../business/availability'
-import { cancelWalkIn, changeQueue, checkIn, queuePass, queueSnapshot, walkIn, walkInCatalog, type QueueNotifier } from '../business/queue'
+import { cancelWalkIn, changeQueue, checkIn, queuePass, queueSnapshot, repairQueuePublication, walkIn, walkInCatalog,
+  type QueueNotifier } from '../business/queue'
 import { publicWaiting, setDisplay } from '../business/waiting-display'
 import { changeCommunicationPreference, communicationNotificationAccess, communicationsDesk, guestCommunications,
   processLocalCommunications } from '../business/communications'
 import { changeCustomerVisit, customerDetails, listCustomers, saveCustomer, visitCandidates } from '../business/crm'
 import { operationalReport } from '../business/reporting'
+import { appointmentGuard } from '../business/operational-permissions'
+import { admit } from './public-admission'
+import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, waitlistDesk } from '../business/waitlist'
 import { changeOperations, listOperations } from '../business/operations'
 import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
-import { isResourceId, securityHeaders } from './security'
+import { identifierKey, isResourceId, securityHeaders } from './security'
 
 type ApiEnv = { Variables: { requestId: string } }
 type RequestContext = Context<ApiEnv>
@@ -209,12 +214,31 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.get('/public/:slug/media/:slot', async c => readMedia(store, publicSlug(c.req.param('slug')), mediaSlot(c.req.param('slot'))))
   app.get('/public/:slug/booking/catalog', async c =>
     c.json(await catalog(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))))))
-  app.get('/public/:slug/booking/slots', async c =>
-    c.json(await publicSlots(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))),new URL(c.req.url).searchParams)))
+  app.get('/public/:slug/booking/slots', async c => {
+    await admit('slots',c.req.raw)
+    return c.json(await publicSlots(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))),new URL(c.req.url).searchParams))
+  })
   app.post('/public/:slug/booking/appointments', async c => {
+    await admit('reserve',c.req.raw)
+    const key=c.req.header('Idempotency-Key') ?? '',data=await input(c)
+    if(!identifierKey(key) || !validSecret(data.guestKey)) throw new Rejected(400,'invalid_operation_details')
     const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
     await abuseBudget(store,'public-booking',business,80)
-    return c.json(await createBooking(store,business,await input(c),c.req.header('Idempotency-Key') ?? ''),201)
+    return c.json(await createBooking(store,business,data,key),201)
+  })
+  app.post('/public/:slug/booking/waitlist',async c=>{
+    await admit('waitlist',c.req.raw)
+    const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
+    return c.json(await enrolWaitlist(store,business,await input(c),c.req.header('Idempotency-Key') ?? ''),201)
+  })
+  app.get('/guest/waitlist/:id',async c=>{
+    await admit('track',c.req.raw)
+    return c.json(await privateOffers(store,identifier(c.req.param('id')),c.req.header('X-Booking-Key')))
+  })
+  app.post('/guest/waitlist/:id',async c=>{
+    await admit('waitlist',c.req.raw)
+    return c.json(await acceptOffer(store,identifier(c.req.param('id')),c.req.header('X-Booking-Key'),
+      await input(c),c.req.header('Idempotency-Key') ?? ''),201)
   })
   app.get('/guest/appointments/:id', async c =>
     c.json(await bookingDetails(store,await guestScope(identifier(c.req.param('id')),c.req.header('X-Booking-Key')))))
@@ -227,19 +251,39 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     return c.json(data.operation==='reschedule' ? await rescheduleBooking(store,scope,data) : await changeBooking(store,scope,data.operation))
   })
   app.get('/workspaces/:id/appointments', async c =>
-    c.json(await listBookings(store,identifier(c.req.param('id')),await requireSession(c))))
+    c.json(await listBookings(store,identifier(c.req.param('id')),await requireSession(c,true))))
   app.post('/workspaces/:id/appointments', async c =>
-    c.json(await createBooking(store,identifier(c.req.param('id')),await input(c),c.req.header('Idempotency-Key') ?? '',await requireSession(c)),201))
+    c.json(await createBooking(store,identifier(c.req.param('id')),await input(c),c.req.header('Idempotency-Key') ?? '',await requireSession(c,true)),201))
+  app.get('/workspaces/:id/booking/catalog',async c=>c.json(await authorizedBookingCatalog(store,identifier(c.req.param('id')),await requireSession(c,true))))
+  app.get('/workspaces/:id/booking/slots',async c=>c.json(await authorizedBookingSlots(store,identifier(c.req.param('id')),
+    await requireSession(c,true),new URL(c.req.url).searchParams)))
+  app.post('/workspaces/:id/booking-policy',async c=>c.json(await updateBookingPolicy(store,identifier(c.req.param('id')),
+    await requireSession(c,true),await input(c))))
+  app.get('/workspaces/:id/booking-policy/:branch',async c=>c.json(await bookingPolicy(store,identifier(c.req.param('id')),
+    await requireSession(c,true),identifier(c.req.param('branch')))))
+  app.post('/workspaces/:id/booking-series',async c=>c.json(await recurringBooking(store,identifier(c.req.param('id')),
+    await requireSession(c,true),await input(c),c.req.header('Idempotency-Key') ?? '')))
+  app.get('/workspaces/:id/booking-series/:series',async c=>c.json(await seriesDetails(store,identifier(c.req.param('id')),
+    await requireSession(c,true),identifier(c.req.param('series')))))
+  app.delete('/workspaces/:id/booking-series/:series',async c=>c.json(await cancelBookingSeries(store,identifier(c.req.param('id')),
+    await requireSession(c,true),identifier(c.req.param('series')))))
+  app.get('/workspaces/:id/waitlist/:appointment',async c=>c.json(await waitlistDesk(store,identifier(c.req.param('id')),
+    await requireSession(c,true),identifier(c.req.param('appointment')))))
+  app.post('/workspaces/:id/waitlist',async c=>c.json(await offerCancelledSlot(store,identifier(c.req.param('id')),
+    await requireSession(c,true),await input(c))))
   app.post('/workspaces/:id/appointments/:appointmentId', async c => {
-    const session=await requireSession(c), business=identifier(c.req.param('id'))
-    const scope=and(query('a.business_id=? AND a.id=?',business,identifier(c.req.param('appointmentId'))),workspaceGuard(session,business,'manager'))
+    const session=await requireSession(c,true), business=identifier(c.req.param('id'))
     const data=await input(c)
+    const permission=data.operation==='reschedule'?'appointment.reschedule':data.operation==='confirm'?'appointment.confirm':'appointment.cancel'
+    const scope=and(query('a.business_id=? AND a.id=?',business,identifier(c.req.param('appointmentId'))),appointmentGuard(session,business,permission))
     return c.json(data.operation==='reschedule' ? await rescheduleBooking(store,scope,data,session) : await changeBooking(store,scope,data.operation,session))
   })
   app.get('/workspaces/:id/queue', async c =>
-    c.json(await queueSnapshot(store,identifier(c.req.param('id')),await requireSession(c),c.req.query('lane'))))
+    c.json(await queueSnapshot(store,identifier(c.req.param('id')),await requireSession(c,true),c.req.query('lane'))))
   app.post('/workspaces/:id/queue', async c => {
-    const session=await requireSession(c), business=identifier(c.req.param('id')), data=await input(c)
+    const session=await requireSession(c,true), business=identifier(c.req.param('id')), data=await input(c)
+    if(data.operation==='repair-live') return c.json(await repairQueuePublication(store,business,session,
+      identifier(typeof data.laneId==='string'?data.laneId:undefined),notifyQueue),202)
     if(data.operation==='display') {
       const lane=identifier(typeof data.laneId==='string' ? data.laneId : undefined)
       await setDisplay(store,business,session,data)
@@ -251,12 +295,17 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.get('/public/:slug/walk-in', async c =>
     c.json(await walkInCatalog(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))))))
   app.post('/public/:slug/walk-in', async c => {
+    await admit('walk-in',c.req.raw)
+    const key=c.req.header('Idempotency-Key') ?? '',data=await input(c)
+    if(!identifierKey(key) || !validSecret(data.guestKey)) throw new Rejected(400,'invalid_operation_details')
     const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
     await abuseBudget(store,'public-walk-in',business,80)
-    return c.json(await walkIn(store,business,await input(c),c.req.header('Idempotency-Key') ?? '',undefined,notifyQueue),201)
+    return c.json(await walkIn(store,business,data,key,undefined,notifyQueue),201)
   })
-  app.get('/guest/queue/:id', async c =>
-    c.json(await queuePass(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key'))))
+  app.get('/guest/queue/:id', async c => {
+    await admit('track',c.req.raw)
+    return c.json(await queuePass(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key')))
+  })
   app.post('/guest/queue/:id', async c => {
     if((await input(c)).operation!=='cancel') throw new Rejected(400,'invalid_operation_details')
     return c.json(await cancelWalkIn(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key'),notifyQueue))

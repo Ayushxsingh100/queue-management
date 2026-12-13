@@ -4,17 +4,18 @@ import { Button, Input } from './components'
 import { AccountScreen, AuthScreen } from './workspace-access'
 import { Members } from './workspace-members'
 import { Operations } from './operations'
-import { Appointments, BookingForm, GuestAppointment } from './appointment'
+import { Appointments, BookingForm, GuestAppointment, WaitlistPass } from './appointment'
 import { QueueDashboard, QueuePass, WaitingDisplay, WalkIn } from './queue-ui'
 import { CommunicationsDesk } from './communications'
 import { CustomerScreen, OperationsReport } from './customer-ops'
 import { ProfileCard, ProfileEditor, ProfileFields, profileValues, isAuthenticationFailure, type ProfileSettings, type PublicProfile } from './workspace-profile'
-import { call, describeError, write } from './identity-client'
+import { call, describeError, signInWithPasskey, write } from './identity-client'
 
 interface Workspace { businessId: string; slug: string; name: string; role: string | null }
 interface WorkspaceDetail {
   slug: string; role: string | null; published: boolean; preview: PublicProfile
   settings?: ProfileSettings; branches: { id: string; name: string }[]
+  delegated?: string[]
 }
 
 function useCapability() {
@@ -105,6 +106,9 @@ function WorkspaceScreen() {
 
   if (!identity) return <p role="status" className="phase-feedback">{status || 'Loading workspace…'}</p>
   const manager = detail?.role === 'owner' || detail?.role === 'administrator'
+  const receptionist=detail?.delegated?.some(role=>role==='receptionist' || role==='branch-administrator') ?? false
+  const branchAdmin=detail?.delegated?.includes('branch-administrator') ?? false
+  const queueAccess=manager || receptionist || detail?.delegated?.includes('staff')
   return (
     <>
       <header className="hero phase-hero">
@@ -120,8 +124,8 @@ function WorkspaceScreen() {
         <Button aria-pressed={tab === 'workspace'} onClick={() => setTab('workspace')}>Profile</Button>
         {manager && <Button aria-pressed={tab === 'members'} onClick={() => setTab('members')}>Members</Button>}
         {manager && <Button aria-pressed={tab === 'operations'} onClick={() => setTab('operations')}>Operations</Button>}
-        {manager && <Button aria-pressed={tab === 'appointments'} onClick={() => setTab('appointments')}>Appointments</Button>}
-        {manager && <Button aria-pressed={tab === 'queue'} onClick={() => setTab('queue')}>Queue</Button>}
+        {(manager || receptionist) && <Button aria-pressed={tab === 'appointments'} onClick={() => setTab('appointments')}>Appointments</Button>}
+        {queueAccess && <Button aria-pressed={tab === 'queue'} onClick={() => setTab('queue')}>Queue</Button>}
         {manager && <Button aria-pressed={tab === 'communications'} onClick={() => setTab('communications')}>Notifications</Button>}
         {manager && <Button aria-pressed={tab === 'customers'} onClick={() => setTab('customers')}>Customers</Button>}
         {manager && <Button aria-pressed={tab === 'reports'} onClick={() => setTab('reports')}>Reports</Button>}
@@ -130,6 +134,10 @@ function WorkspaceScreen() {
         <Button aria-pressed={tab === 'accept'} onClick={() => setTab('accept')}>Accept invitation</Button>
         <Button className="sign-out" onClick={() => void perform(async () => { await write('/account/logout'); signOut() })}>Sign out</Button>
       </nav>
+      <div className="phase-actions"><Button disabled={busy} onClick={()=>void perform(async()=>{
+        await signInWithPasskey()
+        setStatus('Passkey verified. Continue with your current task.')
+      })}>Verify passkey again</Button></div>
       <p role="status" className="phase-feedback">{status}</p>
       {tab === 'account' && <AccountScreen onSignOut={signOut} />}
       {tab === 'create' && <section className="panel">
@@ -148,9 +156,11 @@ function WorkspaceScreen() {
       {tab === 'members' && detail && manager && <Members key={active} id={active} owner={detail.role === 'owner'}
         loginName={identity.loginName} branches={detail.branches} refreshWorkspace={refresh} />}
       {tab === 'operations' && active && manager && <Operations key={active} id={active} />}
-      {tab === 'appointments' && active && manager && <Appointments key={active} id={active} canCreate />}
-      {tab === 'queue' && active && manager && <QueueDashboard key={active} id={active}
-        slug={detail?.published ? detail.slug : undefined} businessName={detail?.preview.name} />}
+      {tab === 'appointments' && active && (manager || receptionist) && <Appointments key={active} id={active} canCreate
+        policyBranches={manager ? detail?.branches : undefined} />}
+      {tab === 'queue' && active && queueAccess && <QueueDashboard key={active} id={active}
+        access={manager?'manager':branchAdmin?'branch-administrator':receptionist?'receptionist':'employee'}
+        slug={manager && detail?.published ? detail.slug : undefined} businessName={detail?.preview.name} />}
       {tab === 'communications' && active && manager && <CommunicationsDesk key={active} business={active} />}
       {tab === 'customers' && active && manager && <CustomerScreen key={active} business={active} />}
       {tab === 'reports' && active && manager && <OperationsReport key={active} business={active} />}
@@ -179,6 +189,7 @@ export function PhaseTwo({ brand }: { brand: string }) {
   const guestId = /^\/appointment\/([a-z0-9-]+)\/?$/.exec(path)?.[1]
   const queueId = /^\/queue-pass\/([a-z0-9-]+)\/?$/.exec(path)?.[1]
   const waiting = /^\/waiting\/([a-z0-9-]+)\/([a-z0-9-]+)\/?$/.exec(path)
+  const waitlistId=/^\/waitlist-pass\/([a-z0-9-]+)\/?$/.exec(path)?.[1]
   const query = new URLSearchParams(location.search)
   const mode = query.get('mode')
   const bookingTarget = { branch: query.get('branch') ?? undefined, service: query.get('service') ?? undefined }
@@ -213,7 +224,7 @@ export function PhaseTwo({ brand }: { brand: string }) {
         {available === false && <section className="panel"><h1 className="phase-title">Workspace unavailable</h1>
           <p className="muted mt-3">Identity and business profiles are available only at the configured local address.</p></section>}
         {available && (queueId ? <QueuePass key={queueId} id={queueId} /> : guestId ? <GuestAppointment key={guestId} id={guestId} /> :
-          waiting ? <WaitingDisplay slug={waiting[1]!} laneId={waiting[2]!} /> : slug ? profile ? <>
+          waitlistId ? <WaitlistPass key={waitlistId} id={waitlistId} /> : waiting ? <WaitingDisplay slug={waiting[1]!} laneId={waiting[2]!} /> : slug ? profile ? <>
           <ProfileCard profile={profile} mediaBase={'/api/v2/public/' + slug + '/media/'} />
           {mode !== 'walk-in' && <BookingForm slug={slug} {...bookingTarget} />}
           {mode !== 'booking' && <WalkIn slug={slug} {...bookingTarget} />}

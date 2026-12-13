@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { body, device, get, onboard, post, signup, uniqueSlug } from './helpers'
+import { body, device, get, onboard, post, profile, put, signin, signup, uniqueSlug } from './helpers'
 
 type OperationsView = {
   branches: { id: string; name: string; version: number }[]
@@ -16,7 +16,8 @@ test('owner configures local operations and previews availability; a branch memb
   try {
     await signup(owner)
     await signup(member)
-    const { businessId } = await onboard(owner, 'Operations workspace', uniqueSlug())
+    const slug=uniqueSlug()
+    const { businessId } = await onboard(owner, 'Operations workspace',slug)
     const workspace = '/workspaces/' + businessId
     const path = workspace + '/operations'
     const page = owner.page
@@ -121,6 +122,32 @@ test('owner configures local operations and previews availability; a branch memb
     await expect(member.page.getByLabel('Authorised branch').getByRole('option', { name: 'East location' })).toBeAttached()
     await expect(member.page.getByRole('button', { name: 'Operations', exact: true })).toHaveCount(0)
     expect(await member.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+
+    expect((await put(owner.request,workspace+'/profile',{...profile('Operations workspace',slug),published:true})).status()).toBe(204)
+    const roster=await body<{members:{userId:string;loginName:string}[]}>(await get(owner.request,workspace+'/roster'))
+    const worker=roster.members.find(item=>item.loginName===member.handle)
+    if(!worker)throw new Error('Synthetic branch member missing')
+    const grant=workspace+'/members/'+worker.userId
+    expect((await post(owner.request,grant,{operation:'assign',role:'receptionist',branchId:branch.id})).status()).toBe(204)
+    expect((await get(member.request,workspace+'/appointments')).status()).toBe(404)
+    await signin(member)
+    expect((await get(member.request,workspace+'/appointments')).status()).toBe(200)
+    const scopedCatalog=await body<{branches:{id:string}[]}>(await get(member.request,workspace+'/booking/catalog'))
+    expect(scopedCatalog.branches.map(item=>item.id)).toEqual([branch.id])
+    const payload={branchId:branch.id,serviceId:service.id,staffId:person.id,start:Date.parse(date+'T10:00Z'),
+      customerName:'Synthetic delegated booking',guestKey:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url'),
+      notes:'',contact:'',answers:[]}
+    const denied=await post(member.request,workspace+'/appointments',{...payload,branchId:'main'},{'Idempotency-Key':crypto.randomUUID()})
+    expect([403,404,409]).toContain(denied.status())
+    const booking=await body<{id:string}>(await post(member.request,workspace+'/appointments',payload,
+      {'Idempotency-Key':crypto.randomUUID()}),201)
+    expect((await post(member.request,workspace+'/appointments/'+booking.id,{operation:'confirm'})).status()).toBe(200)
+    const attempt=await post(member.request,workspace+'/queue',{operation:'lane',branchId:branch.id,name:'Denied settings',mode:'fcfs'},
+      {'Idempotency-Key':crypto.randomUUID()})
+    expect([403,404,409]).toContain(attempt.status())
+    expect((await get(member.request,workspace+'/customers')).status()).toBe(404)
+    expect((await post(owner.request,grant,{operation:'revoke'})).status()).toBe(204)
+    expect((await get(member.request,workspace+'/appointments')).status()).toBe(404)
   } finally {
     await Promise.all([owner.context.close(), member.context.close()])
   }

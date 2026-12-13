@@ -7,6 +7,7 @@ import './customer-ops.css'
 interface Customer {
   id:string; name:string; contact:string; notes:string; tags:string[]; archived:boolean; version:number
   preference:'none'|'in-app'
+  segment?:string
 }
 interface Visit { id:string; kind:'walk-in'|'appointment'; name?:string; service?:string; happenedAt:number; status:string }
 interface Detail { customer:Customer; history:Visit[]; completed:number; lastVisit:number|null }
@@ -104,7 +105,7 @@ export function CustomerScreen({business}:{business:string}) {
   const path='/workspaces/'+encodeURIComponent(business)+'/customers'
   const [page,setPage]=useState<CustomerList>()
   const [cursor,setCursor]=useState('')
-  const [criteria,setCriteria]=useState({q:'',tag:'',archived:'0'})
+  const [criteria,setCriteria]=useState({q:'',tag:'',archived:'0',segment:''})
   const [selected,setSelected]=useState('')
   const [detail,setDetail]=useState<Detail>()
   const [adding,setAdding]=useState(false)
@@ -135,7 +136,7 @@ export function CustomerScreen({business}:{business:string}) {
     setCursor('')
     setPage(undefined)
     setMessage('')
-    setCriteria({q:String(form.get('q') ?? ''),tag:String(form.get('tag') ?? ''),archived:form.has('archived')?'1':'0'})
+    setCriteria({q:String(form.get('q') ?? ''),tag:String(form.get('tag') ?? ''),archived:form.has('archived')?'1':'0',segment:String(form.get('segment') ?? '')})
   }
 
   async function save(payload:Record<string,unknown>) {
@@ -172,6 +173,8 @@ export function CustomerScreen({business}:{business:string}) {
       <form className="customer-actions mt-3" onSubmit={filter}>
         <Field name="Customer search"><input name="q" maxLength={70} className="ui-input" /></Field>
         <Field name="Tag filter"><input name="tag" maxLength={30} className="ui-input" /></Field>
+        <Field name="Visit segment"><select name="segment" className="ui-input"><option value="">All</option>
+          {['new','returning','frequent','inactive','unvisited'].map(item=><option key={item}>{item}</option>)}</select></Field>
         <label className="check"><input type="checkbox" name="archived" /> Archived profiles</label>
         <Button>Filter customers</Button>
       </form>
@@ -183,7 +186,7 @@ export function CustomerScreen({business}:{business:string}) {
       {!page && !message && <p className="muted mt-3" role="status">Loading customers…</p>}
       {page?.customers.length===0 && <p className="muted mt-3">No customer profiles match.</p>}
       {Boolean(page?.customers.length) && <ul className="customer-list mt-3">{page?.customers.map(item=>
-        <li key={item.id}><span><strong>{item.name}</strong>{item.tags.length ? ' · '+item.tags.join(', ') : ''}</span>
+        <li key={item.id}><span><strong>{item.name}</strong>{item.segment && ' · '+item.segment}{item.tags.length ? ' · '+item.tags.join(', ') : ''}</span>
           <Button type="button" onClick={()=>{setSelected(item.id);setAdding(false);setMessage('')}}>Open profile</Button></li>)}</ul>}
       {page?.next && <Button type="button" className="mt-3" onClick={()=>{setPage(undefined);setCursor(page.next ?? '')}}>Next page</Button>}
       {cursor && <Button type="button" className="mt-3" onClick={()=>{setPage(undefined);setCursor('')}}>First page</Button>}
@@ -203,6 +206,7 @@ interface Report {
   appointments:{day:string;status:string;total:number}[]
   queue:{total:number;walkIns:number;abandoned:number;waitMinutes:number|null;serviceMinutes:number|null}
   staff:Breakdown[];services:Breakdown[];hours:{hour:string;total:number}[]
+  hourlyUnavailable?:boolean
   customers:{linked:number;repeat:number}
   filters:{branches:Named[];services:Named[];staff:Named[]}
 }
@@ -275,7 +279,7 @@ export function OperationsReport({business}:{business:string}) {
     const rows:Parameters<typeof csvDocument>[0]=[
       ['Report from',criteria.from],['Report through',criteria.to],['Metric','Value'],...stats,
       ['Appointment day','Current status','Count'],...report.appointments.map(row=>[row.day,row.status,row.total]),
-      ['Queue arrival hour (UTC)','Count'],...report.hours.map(row=>[row.hour,row.total]),
+      ['Queue arrival hour (branch local)','Count'],...report.hours.map(row=>[row.hour,row.total]),
       ['Service','Queue visits','Completed','Mean service minutes'],...report.services.map(row=>[row.name,row.total,row.completed,row.serviceMs!=null?row.serviceMs/60_000:null]),
       ['Employee','Queue visits','Completed','Mean service minutes'],...report.staff.map(row=>[row.name,row.total,row.completed,row.serviceMs!=null?row.serviceMs/60_000:null]),
     ]
@@ -304,7 +308,8 @@ export function OperationsReport({business}:{business:string}) {
       </section>}
       <BreakdownTable title="Most used services" items={report.services} />
       <BreakdownTable title="Staff activity" items={report.staff} />
-      {report.hours[0] && <p className="mt-3">Busiest queue hour (UTC) <strong>{report.hours[0].hour}:00</strong> · {report.hours[0].total} arrivals</p>}
+      {report.hours[0] && <p className="mt-3">Busiest queue hour (branch local time) <strong>{report.hours[0].hour}:00</strong> · {report.hours[0].total} arrivals</p>}
+      {report.hourlyUnavailable && <p className="muted mt-3">Narrow the date or branch filter to see the hourly breakdown.</p>}
       <p className="muted mt-3">Wait is measured from registration to service start. Service duration uses completed visits. Revenue reporting is pending.</p>
       <Button type="button" className="mt-3" onClick={exportReport}>Export report CSV</Button>
     </>}

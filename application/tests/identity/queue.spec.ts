@@ -42,6 +42,13 @@ test('hybrid queue, private tracking, local notices and tenant operational repor
     }
 
     const staffPage = owner.page
+    staffPage.on('response',response=>{
+      if(!response.ok() || response.request().method()!=='POST')return
+      if(response.url().endsWith('/queue') || response.url().endsWith('/communications') || response.url().endsWith('/visits')) {
+        const operation=(response.request().postDataJSON() as {operation?:string}).operation
+        if(operation && ['next','serve','complete','process-local','link'].includes(operation))measure('local '+operation,response)
+      }
+    })
     staffPage.setDefaultTimeout(10_000)
     await staffPage.goto('/workspace')
     await staffPage.getByRole('button', { name: /^(Queue|Hybrid queue)$/i }).click()
@@ -60,6 +67,13 @@ test('hybrid queue, private tracking, local notices and tenant operational repor
     const laneSelect = dashboard.getByRole('combobox', { name: 'Queue lane', exact: true })
     await expect(laneSelect).toBeVisible()
     const laneId = await laneSelect.inputValue()
+    await dashboard.getByText('Queue policy',{exact:true}).click()
+    await dashboard.getByRole('spinbutton',{name:'Walk-in fairness threshold (minutes)'}).fill('35')
+    const [lanePolicy]=await Promise.all([
+      staffPage.waitForResponse(response=>response.request().method()==='POST' && response.url().endsWith('/queue')),
+      dashboard.getByRole('button',{name:'Save queue policy'}).click(),
+    ])
+    expect(lanePolicy.status()).toBe(200)
     const displayPath = '/public/' + slug + '/waiting/' + laneId
     expect((await get(stranger.request, displayPath)).status()).toBe(404)
     await dashboard.getByText('Waiting room display', { exact: true }).click()
@@ -140,6 +154,14 @@ test('hybrid queue, private tracking, local notices and tenant operational repor
     await dashboard.getByRole('button', { name: 'Refresh queue', exact: true }).click()
     const entry = dashboard.getByRole('listitem').filter({ hasText: visitorName })
     await expect(entry.getByText('waiting', { exact: true })).toBeVisible()
+    await entry.getByText('Priority and assignment',{exact:true}).click()
+    await entry.getByRole('spinbutton',{name:'Manual priority'}).fill('10')
+    await entry.getByRole('textbox',{name:'Reason'}).fill('Synthetic desk adjustment')
+    const [priority]=await Promise.all([
+      staffPage.waitForResponse(response=>response.request().method()==='POST' && response.url().endsWith('/queue')),
+      entry.getByRole('button',{name:'Save priority'}).click(),
+    ])
+    expect(priority.status()).toBe(200)
     const dashboardSample = await get(owner.request,queue)
     measure('local manager queue snapshot', dashboardSample)
     const snapshot = await body<{ lanes: { id: string; version: number }[] }>(dashboardSample)
@@ -156,6 +178,7 @@ test('hybrid queue, private tracking, local notices and tenant operational repor
         { operation: 'next', laneId, staffId, version }, { 'Idempotency-Key': crypto.randomUUID() },
       )))
       const statuses = results.map(response => response.status()).sort()
+      for(const winner of results.filter(response=>response.ok())) measure('local dispatch race winner',winner)
       expect(statuses.filter(status => status >= 200 && status < 300)).toHaveLength(1)
       expect(statuses).toContain(409)
     } finally { await secondManager.close() }
@@ -216,9 +239,11 @@ test('hybrid queue, private tracking, local notices and tenant operational repor
     await privateBooking.getByRole('button', { name: 'Show private check-in QR' }).click()
     await expect(privateBooking.getByRole('img', { name: 'Appointment check-in QR code' })).toBeVisible()
     const checkInHeaders = { 'X-Booking-Key': guestKey, 'Idempotency-Key': crypto.randomUUID() }
-    const checkIns = await Promise.all([visitor.request, stranger.request].map(async request => body<{ id: string; token: number }>(
-      await post(request, checkIn, { operation: 'check-in' }, checkInHeaders),
-    )))
+    const checkIns = await Promise.all([visitor.request, stranger.request].map(async request => {
+      const response=await post(request,checkIn,{operation:'check-in'},checkInHeaders)
+      measure('local check-in or replay',response)
+      return body<{id:string;token:number}>(response)
+    }))
     expect(checkIns[0]?.id).toBe(checkIns[1]?.id)
     expect(checkIns[0]?.token).toBe(checkIns[1]?.token)
     const duplicate = await body<{ id: string; token: number }>(await post(visitor.request, checkIn, { operation: 'check-in' }, {

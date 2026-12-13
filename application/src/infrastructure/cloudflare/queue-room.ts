@@ -27,11 +27,12 @@ export class QueueInvalidationRoom extends DurableObject {
     const cursor: unknown = await request.json().catch(() => undefined)
     if (!isCursor(cursor)) return new Response(null, { status: 400 })
     const message = JSON.stringify({ kind: 'invalidate', cursor })
+    let recipients=0
     for (const socket of this.activeSockets()) {
-      try { socket.send(message) }
+      try { socket.send(message);recipients++ }
       catch { socket.close(1011, 'Reconnect') }
     }
-    return new Response(null, { status: 204 })
+    return new Response(null, { status: 204,headers:{'X-Queue-Recipients':String(recipients)} })
   }
 
   private activeSockets() {

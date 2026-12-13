@@ -99,7 +99,9 @@ export async function processLocalCommunications(store:Store,business:string,ses
   if(!due.length) return communicationsDesk(store,business,session)
   const consent="EXISTS(SELECT 1 FROM communication_preferences p WHERE p.business_id=o.business_id AND p.kind=o.kind AND p.visit_id=o.visit_id AND p.enabled=1)"
   const eligible='('+consent+" AND (o.event<>'appointment_reminder' OR "+currentReminder+'))'
-  const applied=await guardedWrite(store,{type:'communications.local.processed',actor:session.userId,business},scope,gate=>
+  const applicable=and(scope,query("EXISTS(SELECT 1 FROM communication_outbox WHERE business_id=? AND state='pending'"+
+    ' AND due_at<='+DB_NOW+')',business))
+  const applied=await guardedWrite(store,{type:'communications.local.processed',actor:session.userId,business},applicable,gate=>
     due.map(job=>{
       const delivery=deliveryUpdate(transport.evaluate({event:job.event,deliveryKey:JSON.stringify([business,job.kind,job.visitId,job.origin,job.event])}),
         job.attempts,Date.now())
@@ -112,7 +114,7 @@ export async function processLocalCommunications(store:Store,business:string,ses
         delivery.state,Number(delivery.state==='recorded'),delivery.attempts,delivery.dueAt,
         business,job.kind,job.visitId,job.origin,job.event,job.attempts,...gate.values)
     }))
-  if(!applied) throw unavailable()
+  if(!applied && !await store.first(query('SELECT 1 WHERE '+scope.text,...scope.values))) throw unavailable()
   return communicationsDesk(store,business,session)
 }
 

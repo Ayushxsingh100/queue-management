@@ -86,7 +86,7 @@ export async function state(request: APIRequestContext, action: string, value: s
 }
 
 export async function properties(actor: Actor) {
-  return body<{ currentSessionId: string; credentials: { id: string }[]; sessions: { id: string }[] }>(
+  return body<{ currentSessionId: string; credentials: { id: string }[]; sessions: { id: string; expiresAt:number }[] }>(
     await get(actor.request, '/account'))
 }
 

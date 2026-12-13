@@ -23,6 +23,7 @@ export interface QueueCandidate {
   readonly manualPriority: number
   readonly assignedStaffId?: string
   readonly durationMinutes: number
+  readonly durationRange?: Readonly<{lower:number;upper:number}>
 }
 
 export interface QueueStaff {
@@ -84,7 +85,9 @@ function compatible(entry: QueueCandidate, staff: QueueStaff): boolean {
 }
 
 function duration(entry: QueueCandidate, factor: number) {
-  return Math.max(1, Math.ceil(entry.durationMinutes * factor)) * MINUTE
+  const value=factor===1 ? entry.durationMinutes : factor<1 && entry.durationRange ? entry.durationRange.lower :
+    factor>1 && entry.durationRange ? entry.durationRange.upper : entry.durationMinutes*factor
+  return Math.max(1, Math.ceil(value)) * MINUTE
 }
 
 function ordered(ranges: readonly InstantRange[]) {
@@ -127,7 +130,10 @@ function validate(input: QueueInput) {
       entries.some(entry => !Number.isSafeInteger(entry.joinedAt) || !Number.isSafeInteger(entry.eligibleAt) ||
         (entry.appointmentAt !== undefined && !Number.isSafeInteger(entry.appointmentAt)) ||
         !Number.isInteger(entry.manualPriority) || entry.manualPriority < 0 || entry.manualPriority > 100 ||
-        !Number.isInteger(entry.durationMinutes) || entry.durationMinutes < 1 || entry.durationMinutes > 720) ||
+        !Number.isInteger(entry.durationMinutes) || entry.durationMinutes < 1 || entry.durationMinutes > 720 ||
+        (entry.durationRange!==undefined && (!Number.isInteger(entry.durationRange.lower) || !Number.isInteger(entry.durationRange.upper) ||
+          entry.durationRange.lower<1 || entry.durationRange.upper>720 ||
+          entry.durationRange.lower>entry.durationMinutes || entry.durationRange.upper<entry.durationMinutes))) ||
       staff.some(member => !validSpans(member.working) || !validSpans(member.blocked ?? [])) ||
       new Set(entries.map(entry => entry.id)).size !== entries.length ||
       new Set(staff.map(member => member.id)).size !== staff.length) {

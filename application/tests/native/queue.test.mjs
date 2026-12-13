@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { fork } from 'node:child_process'
+import { fork, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -18,7 +18,7 @@ const queueInsert = `
   RETURNING id,token`
 const entry = (id, business = 'alpha', lane = 'front', day = '2027-01-04') => [id,day,day,guestDigest,business,lane]
 
-function fresh(t) {
+function fresh(t,maximum=Infinity) {
   const parent = resolve(tmpdir())
   const path = mkdtempSync(join(parent, 'queue-hybrid-native-'))
   assert.equal(resolve(path, '..'), parent)
@@ -26,7 +26,8 @@ function fresh(t) {
   const db = new DatabaseSync(file)
   db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=10000')
   t.after(() => { db.close(); rmSync(path, { recursive: true, force: true }) })
-  db.exec('BEGIN; ' + migrations.map(name => readFileSync(new URL(name, directory),'utf8')).join('\n') + '\nCOMMIT;')
+  db.exec('BEGIN; ' + migrations.filter(name=>Number(name.slice(0,4))<=maximum)
+    .map(name => readFileSync(new URL(name, directory),'utf8')).join('\n') + '\nCOMMIT;')
   db.exec(`
     INSERT INTO businesses VALUES('alpha','alpha-native','active'),('beta','beta-native','active');
     INSERT INTO business_profiles VALUES('alpha','{}',1,1,0),('beta','{}',1,1,0);
@@ -193,4 +194,89 @@ test('CRM links enforce tenant ownership and one profile per canonical visit', t
   assert.deepEqual(db.prepare('SELECT customer_id FROM crm_visit_links').all().map(row=>row.customer_id),['first'])
   assert.equal(db.prepare('SELECT count(*) AS n FROM crm_customers').get().n,3)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+})
+
+test('called and serving claims fence overlapping bookings and service start rechecks active staff', async t => {
+  const {db,file}=fresh(t)
+  const now=Date.now()
+  db.prepare(queueInsert).get(...entry('claimed'))
+  db.prepare("UPDATE queue_entries SET status='called',staff_id='shared',reserved_until=?,version=2 WHERE id='claimed'").run(now+45*60_000)
+  const booking={query:`INSERT INTO appointments VALUES('alpha','new','main','service','shared',?,?,?,?,?,
+    'confirmed','Synthetic appointment','','','{}',?,0,1) RETURNING id`,
+    params:[now+60_000,now+31*60_000,now+60_000,now+31*60_000,'2027-01-04',guestDigest]}
+  const serve={query:`UPDATE queue_entries SET status='serving',started_at=?,reserved_until=?,version=3
+    WHERE business_id='alpha' AND id='claimed' AND status='called' RETURNING id`,params:[now,now+45*60_000]}
+  const results=await concurrent(file,[booking,serve])
+  assert.match(results[0].message,/appointment_queue_claim/)
+  assert.equal(results[1].rows[0].id,'claimed')
+  db.prepare("UPDATE queue_entries SET status='completed',completed_at=?,version=4 WHERE id='claimed'").run(now+5)
+  db.prepare(queueInsert).get(...entry('blocked'))
+  db.prepare("UPDATE queue_entries SET status='called',staff_id='shared',reserved_until=?,version=2 WHERE id='blocked'").run(now+45*60_000)
+  db.exec("UPDATE operation_staff SET active=0 WHERE business_id='alpha' AND id='shared'")
+  assert.throws(()=>db.prepare(serve.query.replace('claimed','blocked')).get(...serve.params),/queue_staff_unavailable/)
+  assert.equal(db.prepare("SELECT status FROM queue_entries WHERE id='blocked'").get().status,'called')
+})
+
+test('synthetic backup verifies an isolated restore, history preservation, upgrade and epoch rotation', t => {
+  const {db,file}=fresh(t,11)
+  db.exec(`UPDATE businesses SET slug='synthetic-'||id;
+    INSERT INTO users VALUES('synthetic-account','active');
+    INSERT INTO account_profiles(user_id,login_name,user_handle,created_at) VALUES
+      ('synthetic-account','synthetic-restore','synthetic-handle',0);
+    INSERT INTO credentials(id,user_id,public_key,created_at) VALUES('synthetic-credential','synthetic-account',x'00',0);
+    INSERT INTO sessions(token_digest,user_id,created_at,expires_at) VALUES
+      ('synthetic-test-digest','synthetic-account',0,1);
+    INSERT INTO security_events VALUES('restore-event','synthetic-account','alpha',NULL,'synthetic.restore',0);`)
+  db.prepare(queueInsert).get(...entry('restore-visitor'))
+  db.prepare(`INSERT INTO appointments VALUES('alpha','backup-booking','main','service','shared',0,1800000,0,1800000,
+    '1970-01-01','confirmed','Synthetic backup appointment','','','{}',?,0,1)`).run(guestDigest)
+  const backup=resolve(file,'..','backup.sqlite'),restored=resolve(file,'..','restore.sqlite')
+  const script=resolve('scripts/backup-restore.mjs')
+  const result=spawnSync(process.execPath,[script,file,backup,restored],{encoding:'utf8'})
+  assert.equal(result.status,0,result.stderr)
+  const proof=JSON.parse(result.stdout)
+  assert.equal(proof.integrity,'ok')
+  assert.ok(proof.appliedMigrations>=4)
+  assert.equal(proof.tables.sessions,1)
+  assert.equal(proof.tables.credentials,1)
+  assert.equal(proof.tables.appointments,1)
+  assert.equal(proof.tables.security_events,1)
+  const replica=new DatabaseSync(restored,{readOnly:true})
+  try {
+    assert.notEqual(replica.prepare("SELECT epoch FROM queue_lanes WHERE business_id='alpha' AND id='front'").get().epoch,'epoch-alpha-front')
+    assert.equal(replica.prepare("SELECT status FROM queue_entries WHERE id='restore-visitor'").get().status,'waiting')
+  } finally {replica.close()}
+})
+
+test('publication watermark acknowledges a committed prefix without rewriting event rows', t=>{
+  const {db}=fresh(t)
+  for(let i=0;i<16;i++)db.prepare(queueInsert).get(...entry('publication-'+i))
+  db.exec('SAVEPOINT prior')
+  const previous=db.prepare("UPDATE queue_outbox SET delivered_at=1 WHERE business_id='alpha' AND lane_id='front' AND delivered_at IS NULL").run()
+  db.exec('ROLLBACK TO prior; RELEASE prior')
+  const write=db.prepare(`INSERT INTO queue_publication_watermarks VALUES('alpha','front','epoch-alpha-front',?,1)
+    ON CONFLICT(business_id,lane_id) DO UPDATE SET sent_version=excluded.sent_version
+    WHERE sent_version<excluded.sent_version`)
+  const current=write.run(16)
+  assert.equal(previous.changes,16)
+  assert.equal(current.changes,1)
+  assert.equal(write.run(15).changes,0)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM queue_outbox WHERE business_id='alpha' AND lane_id='front'").get().n,16)
+})
+
+test('concurrent transfer and cancellation, and priority and call, reject stale mutations',async t=>{
+  const {db,file}=fresh(t)
+  db.prepare(queueInsert).get(...entry('movable'))
+  const races=await concurrent(file,[
+    {query:"UPDATE queue_entries SET lane_id='other',token=1,version=2 WHERE id='movable' AND version=1 RETURNING status",params:[]},
+    {query:"UPDATE queue_entries SET status='cancelled',version=2 WHERE id='movable' AND version=1 RETURNING status",params:[]},
+  ])
+  assert.equal(races.flatMap(result=>result.rows).length,1)
+  db.prepare(queueInsert).get(...entry('priority-race'))
+  const outcome=await concurrent(file,[
+    {query:"UPDATE queue_entries SET priority=30,version=2 WHERE id='priority-race' AND version=1 RETURNING status",params:[]},
+    {query:"UPDATE queue_entries SET status='called',staff_id='shared',version=2 WHERE id='priority-race' AND version=1 RETURNING status",params:[]},
+  ])
+  assert.equal(outcome.flatMap(result=>result.rows).length,1)
+  assert.equal(db.prepare("SELECT version FROM queue_entries WHERE id='priority-race'").get().version,2)
 })

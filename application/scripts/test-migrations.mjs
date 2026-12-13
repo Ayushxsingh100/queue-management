@@ -105,6 +105,14 @@ try {
   assert.equal(select('SELECT count(*) AS count FROM crm_customers')[0].count,0)
   assert.deepEqual(select('PRAGMA foreign_key_check'), [])
   console.log('Local D1 v10 to v11 upgrade enabled an empty CRM while retaining existing tenant records.')
+  const phase81 = ['0012_queue_service_claims.sql','0013_queue_publication_watermark.sql','0014_lane_policy.sql','0015_booking_policy_and_series.sql',
+    '0016_waitlist_offers.sql','0017_lane_hours.sql','0018_queue_priority_audit.sql']
+  for(const migration of phase81) copyFileSync(join('migrations',migration),join(migrations,migration))
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version,18)
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  assert.deepEqual(select("SELECT branch_id FROM operation_defaults WHERE business_id='upgrade-tenant'"), [{branch_id:'main'}])
+  console.log('Local D1 v11 to v18 upgrade preserved the tenant and passed foreign_key_check.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

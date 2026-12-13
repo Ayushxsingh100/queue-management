@@ -196,10 +196,13 @@ export async function readWorkspace(store: Store, session: Session, business: st
           WHERE g.business_id=b.business_id AND g.branch_id=b.id AND g.user_id=m.user_id)))
     ORDER BY b.id LIMIT 50`, business, ...guard.values, session.userId))
   const profile = JSON.parse(row.profile_json) as BusinessProfile
+  const delegated = row.role==='receptionist' || row.role==='staff' ? [row.role] : await store.list<{role:string}>(query(
+    "SELECT DISTINCT role_id AS role FROM branch_grants WHERE business_id=? AND user_id=? AND role_id IN('receptionist','staff','branch-administrator') AND "+guard.text,
+    business,session.userId,...guard.values)).then(rows=>rows.map(item=>item.role))
   const preview = publicProjection(row.slug, profile)
   return {
     slug: row.slug, role: row.role, status: 'active', published: Boolean(row.published), branches,
-    preview,
+    preview,delegated,
     ...(['owner','administrator'].some(role => role === row.role) ? {
       settings: profile, contactVerification: { email: 'unverified', phone: 'unverified' },
     } : {}),

@@ -1,14 +1,15 @@
 import { bookingDay } from './availability'
 import { guestScope } from './booking'
-import { id, integer, nullableId, text, invalid } from './operations-input'
+import { id, integer, nullableId, schedule, text, invalid } from './operations-input'
 import { workspaceGuard, workspaceReadGuard } from './profile'
 import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
 import { digest, Rejected, validSecret } from '../identity/protocol'
 import { isConstraint } from '../identity/passkeys'
 import { query, type Query, type Store } from '../persistence/d1/store'
 import { chooseQueueDispatch, estimateQueue, type QueueCandidate, type QueuePolicy, type QueueStaff } from '../domain/queue'
-import { findAvailability, type Calendar, type InstantRange } from '../domain/availability'
+import { findAvailability, type Calendar, type InstantRange, type WeeklyWindow } from '../domain/availability'
 import { displayPreferences } from './waiting-display'
+import { appointmentGuard, operationalGuard, permissionIsSensitive, type OperationalPermission } from './operational-permissions'
 
 const minute=60_000
 const inaccessible=()=>new Rejected(404,'queue_unavailable')
@@ -18,24 +19,39 @@ const publicAuthority=(business:string)=>query(`EXISTS(SELECT 1 FROM businesses 
 const activeBusiness=(business:string)=>query("EXISTS(SELECT 1 FROM businesses WHERE id=? AND status='active')",business)
 
 type Lane={id:string;branchId:string;serviceId:string|null;staffId:string|null;name:string;status:string;
-  mode:QueuePolicy['mode'];dailyLimit:number|null;epoch:string;eventVersion:number;version:number;appointmentStreak:number;timeZone:string}
+  mode:QueuePolicy['mode'];dailyLimit:number|null;epoch:string;eventVersion:number;version:number;appointmentStreak:number;timeZone:string;
+  arrivalMinutes:number;earlyMinutes:number;lateMinutes:number;fairnessMinutes:number;burstLimit:number;weeklyHours:string|null}
 type Entry={id:string;laneId:string;branchId:string;serviceId:string;staffId:string|null;appointmentId:string|null;
   source:QueueCandidate['source'];status:string;token:number;day:string;joinedAt:number;priority:number;version:number;
-  startedAt:number|null;durationMinutes:number;appointmentAt:number|null;customerName:string}
+  startedAt:number|null;durationMinutes:number;bufferMinutes:number;appointmentAt:number|null;customerName:string}
 
 const laneSelect=`SELECT q.id,q.branch_id AS branchId,q.service_id AS serviceId,q.staff_id AS staffId,q.name,q.status,q.mode,
   q.daily_limit AS dailyLimit,q.epoch,q.event_version AS eventVersion,q.version,q.appointment_streak AS appointmentStreak,
-  b.time_zone AS timeZone FROM queue_lanes q JOIN operation_branches b ON b.business_id=q.business_id AND b.id=q.branch_id`
+  b.time_zone AS timeZone,coalesce(p.arrival_minutes,30) AS arrivalMinutes,coalesce(p.early_minutes,10) AS earlyMinutes,
+  coalesce(p.late_minutes,15) AS lateMinutes,coalesce(p.fairness_minutes,40) AS fairnessMinutes,coalesce(p.burst_limit,2) AS burstLimit,
+  p.weekly_hours AS weeklyHours
+  FROM queue_lanes q JOIN operation_branches b ON b.business_id=q.business_id AND b.id=q.branch_id
+  LEFT JOIN queue_lane_policies p ON p.business_id=q.business_id AND p.lane_id=q.id`
 const entrySelect=`SELECT e.id,e.lane_id AS laneId,e.branch_id AS branchId,e.service_id AS serviceId,e.staff_id AS staffId,
   e.appointment_id AS appointmentId,e.source,e.status,e.token,e.local_day AS day,e.joined_at AS joinedAt,e.started_at AS startedAt,e.priority,
   e.version,e.customer_name AS customerName,
-  s.duration_minutes+s.before_minutes+s.after_minutes AS durationMinutes,a.starts_at AS appointmentAt
+  s.duration_minutes+s.before_minutes+s.after_minutes AS durationMinutes,s.before_minutes+s.after_minutes AS bufferMinutes,a.starts_at AS appointmentAt
   FROM queue_entries e JOIN operation_services s ON s.business_id=e.business_id AND s.id=e.service_id
   LEFT JOIN appointments a ON a.business_id=e.business_id AND a.id=e.appointment_id`
-const policy=(lane:Lane):QueuePolicy=>({mode:lane.mode,maxWalkInWaitMinutes:40,appointmentGraceMinutes:15,appointmentBurstLimit:2})
-const candidates=(entries:Entry[]):QueueCandidate[]=>entries.filter(e=>e.status==='waiting').map(e=>({
+const policy=(lane:Lane):QueuePolicy=>({mode:lane.mode,maxWalkInWaitMinutes:lane.fairnessMinutes,appointmentGraceMinutes:lane.lateMinutes,appointmentBurstLimit:lane.burstLimit})
+function laneCalendar(lane:Lane):Calendar | undefined {
+  return lane.weeklyHours===null ? undefined : {timeZone:lane.timeZone,weekly:JSON.parse(lane.weeklyHours) as WeeklyWindow[]}
+}
+function laneAdmission(lane:Lane,stamp:number):Query {
+  const calendar=laneCalendar(lane)
+  if(!calendar)return query('1')
+  const from=Math.floor(stamp/minute)*minute
+  return findAvailability({from,to:from+minute,now:from,durationMinutes:1,stepMinutes:1,limit:1,calendars:[calendar]}).length ?
+    query(DB_NOW+'<?',from+minute) : query('0')
+}
+const candidates=(entries:Entry[],lane:Lane):QueueCandidate[]=>entries.filter(e=>e.status==='waiting').map(e=>({
   id:e.id,laneId:e.laneId,serviceId:e.serviceId,source:e.source,joinedAt:e.joinedAt,
-  eligibleAt:e.appointmentAt===null ? e.joinedAt : Math.max(e.joinedAt,e.appointmentAt-10*minute),
+  eligibleAt:e.appointmentAt===null ? e.joinedAt : Math.max(e.joinedAt,e.appointmentAt-lane.earlyMinutes*minute),
   appointmentAt:e.appointmentAt ?? undefined,manualPriority:e.priority,
   assignedStaffId:e.staffId ?? undefined,durationMinutes:e.durationMinutes,
 }))
@@ -56,7 +72,7 @@ async function laneEntries(store:Store,business:string,lane:string,scope:Query) 
 type RawCalendar={scope:string;staffId:string|null;week:string;overrides:string;blocked:string}
 type RawStaff={id:string;services:string;businessZone:string}
 
-async function capacity(store:Store,business:string,lane:Lane,scope:Query, now:number, entries:Entry[]) {
+async function capacity(store:Store,business:string,lane:Lane,scope:Query, now:number, entries:Entry[],starting?:Entry) {
   const round=Math.ceil(now/minute)*minute
   const horizon=round+4*60*minute
   const staff=await store.list<RawStaff>(query(`
@@ -86,11 +102,11 @@ async function capacity(store:Store,business:string,lane:Lane,scope:Query, now:n
     store.list<{staffId:string;startedAt:number|null;durationMinutes:number}>(query(`
       SELECT e.staff_id AS staffId,e.started_at AS startedAt,s.duration_minutes AS durationMinutes FROM queue_entries e
       JOIN operation_services s ON s.business_id=e.business_id AND s.id=e.service_id
-      WHERE e.business_id=? AND e.status IN('called','serving') AND e.staff_id IN(SELECT value FROM json_each(?)) AND ${scope.text}`,
-      business,batchIds,...scope.values)),
+      WHERE e.business_id=? AND e.id<>? AND e.status IN('called','serving') AND e.staff_id IN(SELECT value FROM json_each(?)) AND ${scope.text}`,
+      business,starting?.id ?? '',batchIds,...scope.values)),
   ])
   if (bookings.length>200) return []
-  const queued=new Set(entries.flatMap(e=>e.appointmentId ? [e.appointmentId] : []))
+  const queued=new Set((starting ? [starting] : entries).flatMap(e=>e.appointmentId ? [e.appointmentId] : []))
   // The reservation for an appointment in this lane is already represented by its waiting work item.
   return staff.flatMap(member=>{
     const inputs=rules.filter(rule=>rule.scope!=='staff' || rule.staffId===member.id)
@@ -99,6 +115,8 @@ async function capacity(store:Store,business:string,lane:Lane,scope:Query, now:n
       timeZone:rule.scope==='branch'?lane.timeZone:member.businessZone,weekly:JSON.parse(rule.week),
       overrides:Object.fromEntries((JSON.parse(rule.overrides) as {date:string;windows:unknown}[]).map(x=>[x.date,x.windows])),
     })) as Calendar[]
+    const queueHours=laneCalendar(lane)
+    if(queueHours) calendars.push(queueHours)
     const blocked=inputs.flatMap(rule=>JSON.parse(rule.blocked) as InstantRange[])
     blocked.push(...bookings.filter(b=>b.staffId===member.id && !queued.has(b.id)))
     const operating=busy.find(item=>item.staffId===member.id)
@@ -122,17 +140,54 @@ function waitRange(result: ReturnType<typeof estimateQueue>[number] | undefined,
 
 async function queueEstimates(store:Store,business:string,lane:Lane,scope:Query,now:number,entries:Entry[]) {
   if(lane.status!=='open' || !entries.some(entry=>entry.status==='waiting')) return []
-  return estimateQueue({now,policy:policy(lane),staff:await capacity(store,business,lane,scope,now,entries),
-    entries:candidates(entries),appointmentStreak:lane.appointmentStreak})
+  const [staff,history]=await Promise.all([capacity(store,business,lane,scope,now,entries),
+    store.list<{serviceId:string;staffId:string;minutes:number}>(query(
+      'SELECT e.service_id AS serviceId,e.staff_id AS staffId,(e.completed_at-e.started_at)/60000.0 AS minutes'+
+      " FROM queue_entries e WHERE e.business_id=? AND e.lane_id=? AND e.status='completed' AND e.completed_at>?"+
+      ' AND '+scope.text+' ORDER BY e.completed_at DESC LIMIT 64',business,lane.id,now-30*86_400_000,...scope.values))])
+  const buffers=new Map(entries.map(entry=>[entry.id,entry.bufferMinutes]))
+  const forecast=candidates(entries,lane).map(candidate=>{
+    const own=history.filter(row=>row.serviceId===candidate.serviceId && row.staffId===candidate.assignedStaffId)
+    const service=own.length>=5 ? own : history.filter(row=>row.serviceId===candidate.serviceId)
+    const buffer=buffers.get(candidate.id) ?? 0
+    const usable=service.map(row=>row.minutes).filter(minutes=>minutes>=1 && minutes<=Math.min(480,candidate.durationMinutes*4))
+    if(usable.length<5) return candidate
+    usable.sort((a,b)=>a-b)
+    const quantile=(fraction:number)=>Math.min(720,Math.max(1,Math.round(usable[Math.floor((usable.length-1)*fraction)]!+buffer)))
+    return {...candidate,durationMinutes:quantile(.5),
+      ...(usable.length>=12 ? {durationRange:{lower:quantile(.25),upper:quantile(.75)}} : {})}
+  })
+  return estimateQueue({now,policy:policy(lane),staff,entries:forecast,appointmentStreak:lane.appointmentStreak})
 }
 
 export async function queueSnapshot(store:Store,business:string,session:Session,requested?:string) {
-  const scope=workspaceReadGuard(session,business,true)
-  if(!await store.first(query(`SELECT 1 WHERE ${scope.text}`,...scope.values))) throw inaccessible()
-  const list=(sql:string,limit:number)=>store.list(query(sql+` AND ${scope.text} LIMIT ${limit}`,business,...scope.values))
-  const lanes=await store.list<Lane>(query(laneSelect+' WHERE q.business_id=? AND b.active=1 AND '+scope.text+' ORDER BY q.id LIMIT 32',
-    business,...scope.values))
+  const management=workspaceReadGuard(session,business,true)
+  const manager=Boolean(await store.first(query(`SELECT 1 WHERE ${management.text}`,...management.values)))
+  const lookup=operationalGuard(session,business,'queue.read',{branch:query('q.branch_id'),staff:query('q.staff_id')})
+  const lanes=await store.list<Lane>(query(laneSelect+' WHERE q.business_id=? AND b.active=1 AND '+lookup.text+' ORDER BY q.id LIMIT 32',
+    business,...lookup.values))
+  if(!manager && !lanes.length) throw inaccessible()
   const lane=lanes.find(item=>item.id===requested) ?? lanes[0]
+  const scope=manager ? management : operationalGuard(session,business,'queue.read',
+    {branch:query('?',lane?.branchId ?? null),staff:query('?',lane?.staffId ?? null)})
+  const appointmentScope=operationalGuard(session,business,'appointment.read',{branch:query('?',lane?.branchId ?? null)})
+  const reception=manager || Boolean(lane && await store.first(query('SELECT 1 WHERE '+appointmentScope.text,...appointmentScope.values)))
+  if(!manager && lane) {
+    const entriesScope=and(scope,reception ? query('1') : query('e.staff_id=?',lane.staffId))
+    const entries=await store.list<Entry>(query(entrySelect+' WHERE e.business_id=? AND e.lane_id=? AND '+entriesScope.text+
+      " AND e.status IN('waiting','called','serving','skipped') ORDER BY e.joined_at,e.id LIMIT 64",
+      business,lane.id,...entriesScope.values))
+    const appointments=reception ? await store.list(query(
+      'SELECT id,branch_id AS branchId,service_id AS serviceId,staff_id AS staffId,starts_at AS start,status,customer_name AS customerName'+
+      " FROM appointments WHERE business_id=? AND branch_id=? AND status='confirmed' AND starts_at BETWEEN "+DB_NOW+'-5400000 AND '+
+      DB_NOW+'+86400000 AND '+appointmentScope.text+' LIMIT 50',business,lane.branchId,...appointmentScope.values)) : []
+    const services=reception ? await store.list(query(
+      'SELECT s.id,s.name,s.mode FROM operation_services s JOIN queue_active_service_branch v ON v.business_id=s.business_id AND v.service_id=s.id'+
+      ' WHERE s.business_id=? AND v.branch_id=? AND '+scope.text+' ORDER BY s.name LIMIT 50',business,lane.branchId,...scope.values)) : []
+    return {lanes,entries:reception ? entries : entries.map(item=>({...item,customerName:undefined})),
+      branches:[{id:lane.branchId,name:'',timeZone:lane.timeZone}],staff:[],services,events:[],appointments}
+  }
+  const list=(sql:string,limit:number)=>store.list(query(sql+` AND ${scope.text} LIMIT ${limit}`,business,...scope.values))
   const [entries,branches,staff,services,events,appointments]=await Promise.all([
     lane ? store.list<Entry>(query(entrySelect+" WHERE e.business_id=? AND e.lane_id=? AND "+scope.text+
       " AND (e.status IN('waiting','called','serving','skipped') OR e.joined_at>"+DB_NOW+"-86400000)"+
@@ -162,6 +217,14 @@ export async function queueSnapshot(store:Store,business:string,session:Session,
   return {lanes:lanes.map(item=>item.id===lane?.id ? {...item,display} : item),
     entries:entries.map(entry=>({...entry,estimate:waits.get(entry.id) ?? null})),
     branches,staff:decode(staff),services:decode(services),events,appointments}
+}
+
+export async function repairQueuePublication(store:Store,business:string,session:Session,laneId:string,notify?:QueueNotifier) {
+  requireFresh(session)
+  const lane=await laneById(store,business,laneId,workspaceGuard(session,business,'manager'))
+  if(!notify)throw inaccessible()
+  notify(business,[lane.id])
+  return {accepted:true}
 }
 
 export async function walkInCatalog(store:Store,business:string) {
@@ -197,10 +260,11 @@ async function join(store:Store,business:string,data:Join,requestKey:string,scop
         AND (l.status='open' OR (?=1 AND l.status='paused')))`,
     business,requestKey,business,lane.id,lane.version,lane.timeZone,Number(data.appointmentId!==null)))
   const source=data.appointmentId?'appointment':'walk-in'
-  const gate=and(check, data.appointmentId ? query(`EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=? AND a.id=?
+  const gate=and(check,laneAdmission(lane,stamp),data.appointmentId ? query(`EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=? AND a.id=?
     AND a.branch_id=? AND a.service_id=? AND a.staff_id=? AND a.guest_digest=? AND a.customer_name=?
-    AND a.status='confirmed' AND a.starts_at BETWEEN ${DB_NOW}-1800000 AND ${DB_NOW}+1800000)`,
-    business,data.appointmentId,lane.branchId,data.serviceId,data.staffId,data.keyDigest,data.customerName) : query('1'))
+    AND a.status='confirmed' AND a.starts_at BETWEEN ${DB_NOW}-? AND ${DB_NOW}+?)`,
+    business,data.appointmentId,lane.branchId,data.serviceId,data.staffId,data.keyDigest,data.customerName,
+    lane.arrivalMinutes*minute,lane.arrivalMinutes*minute) : query('1'))
   const inserted=query('EXISTS(SELECT 1 FROM queue_entries WHERE business_id=? AND id=?)',business,entry)
   try {
     await store.batch([
@@ -231,10 +295,11 @@ async function join(store:Store,business:string,data:Join,requestKey:string,scop
 }
 
 export async function walkIn(store:Store,business:string,input:Record<string,unknown>,key:string,session?:Session,notify?:QueueNotifier) {
-  if(session) requireFresh(session)
   if(!validSecret(input.guestKey)) return invalid()
-  const scope=session?workspaceGuard(session,business,'manager'):publicAuthority(business)
-  const lane=await laneById(store,business,id(input.laneId),scope)
+  const laneId=id(input.laneId)
+  const lookup=session?operationalGuard(session,business,'queue.walk-in',{branch:query('q.branch_id')},true):publicAuthority(business)
+  const lane=await laneById(store,business,laneId,lookup)
+  const scope=session?operationalGuard(session,business,'queue.walk-in',{branch:query('?',lane.branchId)},true):lookup
   return join(store,business,{laneId:lane.id,serviceId:id(input.serviceId),staffId:session ? nullableId(input.staffId) ?? lane.staffId : lane.staffId,
     appointmentId:null,customerName:text(input.customerName,120,true),keyDigest:await digest(input.guestKey)},
     key,scope,session?.userId ?? null,notify)
@@ -244,15 +309,14 @@ export async function checkIn(store:Store,input:Record<string,unknown>,key:strin
   owner?:{business:string;session:Session},notify?:QueueNotifier) {
   const appointmentId=id(input.appointmentId)
   const locator=owner ? and(query('a.business_id=? AND a.id=?',owner.business,appointmentId),
-    workspaceGuard(owner.session,owner.business,'manager')) : await guestScope(appointmentId,bookingKey)
-  if(owner) requireFresh(owner.session)
+    appointmentGuard(owner.session,owner.business,'appointment.check-in')) : await guestScope(appointmentId,bookingKey)
   const row=await store.first<{businessId:string;branchId:string;serviceId:string;staffId:string;name:string;secret:string;passId:string|null}>(query(`
     SELECT a.business_id AS businessId,a.branch_id AS branchId,a.service_id AS serviceId,a.staff_id AS staffId,
       a.customer_name AS name,a.guest_digest AS secret,(SELECT e.id FROM queue_entries e
         WHERE e.business_id=a.business_id AND e.appointment_id=a.id) AS passId
     FROM appointments a WHERE ${locator.text}`,...locator.values))
   if(!row) throw inaccessible()
-  const authority=owner ? workspaceGuard(owner.session,row.businessId,'manager') : activeBusiness(row.businessId)
+  const authority=owner ? operationalGuard(owner.session,row.businessId,'appointment.check-in',{branch:query('?',row.branchId)},true) : activeBusiness(row.businessId)
   if(row.passId) {
     const pass=await store.first<{id:string;token:number;day:string;status:string}>(query(`
       SELECT id,token,local_day AS day,status FROM queue_entries WHERE business_id=? AND id=? AND ${authority.text}`,
@@ -279,6 +343,12 @@ const entryTransitions: Readonly<Record<string,readonly [string,string]>> = {
   recall:['skipped','waiting'],cancel:['waiting,called,skipped','cancelled'],
   'no-show':['waiting,called','no-show'],return:['called,no-show','waiting'],
 }
+const queuePermissions:Readonly<Record<string,OperationalPermission>>={
+  lane:'queue.configure',pause:'queue.configure',resume:'queue.configure',close:'queue.configure',reopen:'queue.configure',
+  policy:'queue.configure',
+  call:'queue.call',next:'queue.call',serve:'queue.serve',complete:'queue.complete',skip:'queue.skip',recall:'queue.skip',
+  return:'queue.skip',cancel:'queue.skip','no-show':'queue.skip',transfer:'queue.transfer',reassign:'queue.reassign',priority:'queue.priority',
+}
 
 function queueConstraint(error:unknown): never {
   if(isConstraint(error,'queue_') || isConstraint(error,'appointment_') || isConstraint(error,'UNIQUE constraint failed')) throw conflict()
@@ -286,14 +356,18 @@ function queueConstraint(error:unknown): never {
 }
 
 export async function changeQueue(store:Store,business:string,session:Session,input:Record<string,unknown>,key:string,notify?:QueueNotifier) {
-  requireFresh(session)
   const operation=text(input.operation,22,true)
   if(operation==='join') return walkIn(store,business,input,key,session,notify)
   if(operation==='check-in') return checkIn(store,input,key,undefined,{business,session},notify)
-  const scope=workspaceGuard(session,business,'manager')
+  const permission=Object.hasOwn(queuePermissions,operation) ? queuePermissions[operation] : undefined
+  if(!permission) return invalid()
+  if(permissionIsSensitive(permission)) requireFresh(session)
+  const entryId=operation==='serve' || operation==='complete' ? id(input.entryId) : null
+  const assignedStaff=query('(SELECT staff_id FROM queue_entries WHERE business_id=? AND id=?)',business,entryId)
   const audit={type:'queue.'+operation,actor:session.userId,business}
 
   if(operation==='lane') {
+    const scope=workspaceGuard(session,business,'manager')
     const branch=id(input.branchId), name=text(input.name,100,true)
     const service=nullableId(input.serviceId), staff=nullableId(input.staffId), mode=text(input.mode,24,true)
     const limit=input.dailyLimit==null ? null : integer(input.dailyLimit,1,1000)
@@ -316,8 +390,35 @@ export async function changeQueue(store:Store,business:string,session:Session,in
     return {id:lane}
   }
 
-  const lane=await laneById(store,business,id(input.laneId),scope)
+  const lookup=operationalGuard(session,business,permission,{branch:query('q.branch_id'),staff:assignedStaff},true)
+  const lane=await laneById(store,business,id(input.laneId),lookup)
+  const scope=operationalGuard(session,business,permission,{branch:query('?',lane.branchId),staff:assignedStaff},true)
   const version=integer(input.version,1,Number.MAX_SAFE_INTEGER)
+  if(operation==='policy') {
+    const mode=text(input.mode,24,true)
+    if(!['balanced','fcfs','appointment-priority'].includes(mode)) return invalid()
+    const arrival=integer(input.arrivalMinutes,1,90),early=integer(input.earlyMinutes,0,arrival)
+    const late=integer(input.lateMinutes,0,arrival),fairness=integer(input.fairnessMinutes,5,240),burst=integer(input.burstLimit,1,10)
+    const hours=input.weeklyHours===undefined ? lane.weeklyHours : input.weeklyHours===null ? null :
+      schedule({week:input.weeklyHours,overrides:[],blocked:[]})[0]
+    const limit=input.dailyLimit==null ? null : integer(input.dailyLimit,1,1000)
+    const gate=and(scope,query('EXISTS(SELECT 1 FROM queue_lanes WHERE business_id=? AND id=? AND version=?)',business,lane.id,version))
+    const configurationEvent=mode!==lane.mode || limit!==lane.dailyLimit
+    if(!await guardedWrite(store,audit,gate,approved=>[
+      query('INSERT INTO queue_lane_policies SELECT ?,?,?,?,?,?,?,? WHERE '+approved.text+
+        ' ON CONFLICT(business_id,lane_id) DO UPDATE SET arrival_minutes=excluded.arrival_minutes,early_minutes=excluded.early_minutes,'+
+        ' late_minutes=excluded.late_minutes,fairness_minutes=excluded.fairness_minutes,burst_limit=excluded.burst_limit,weekly_hours=excluded.weekly_hours',
+        business,lane.id,arrival,early,late,fairness,burst,hours,...approved.values),
+      query('UPDATE queue_lanes SET version=version+1,mode=?,daily_limit=? WHERE business_id=? AND id=? AND '+approved.text,
+        mode,limit,business,lane.id,...approved.values),
+      ...(!configurationEvent ? [query('UPDATE queue_lanes SET event_version=event_version+1 WHERE business_id=? AND id=? AND '+approved.text,
+        business,lane.id,...approved.values),
+      query("INSERT INTO queue_events SELECT business_id,id,epoch,event_version,NULL,'lane.policy',"+DB_NOW+
+        ' FROM queue_lanes WHERE business_id=? AND id=? AND '+approved.text,business,lane.id,...approved.values)] : []),
+    ])) throw conflict()
+    notify?.(business,[lane.id])
+    return {id:lane.id}
+  }
   const laneTransition=Object.hasOwn(laneTransitions,operation) ? laneTransitions[operation] : undefined
   if(laneTransition) {
     const [from,to]=laneTransition
@@ -347,7 +448,7 @@ async function callVisitor(store:Store,business:string,lane:Lane,scope:Query,ses
   const entries=await laneEntries(store,business,lane.id,scope)
   const now=Date.now(), planningTime=Math.ceil(now/minute)*minute
   const staff=(await capacity(store,business,lane,scope,now,entries)).filter(item=>!staffId || item.id===staffId)
-  const options=candidates(entries).filter(entry=>!requested || entry.id===requested)
+  const options=candidates(entries,lane).filter(entry=>!requested || entry.id===requested)
   const schedule={now:planningTime,policy:policy(lane),staff,entries:options,appointmentStreak:lane.appointmentStreak}
   const choice=chooseQueueDispatch(schedule)
   const chosen=entries.find(entry=>entry.id===choice?.entry.id)
@@ -365,8 +466,8 @@ async function callVisitor(store:Store,business:string,lane:Lane,scope:Query,ses
     business,choice.staffId,chosen.appointmentId,planningTime+chosen.durationMinutes*minute,now,lane.id))
   try {
     if(!await guardedWrite(store,{type:'queue.'+operation,actor:session.userId,business},gate,approved=>[
-      query("UPDATE queue_entries SET status='called',staff_id=?,version=version+1 WHERE business_id=? AND id=? AND "+approved.text,
-        choice.staffId,business,chosen.id,...approved.values),
+      query("UPDATE queue_entries SET status='called',staff_id=?,reserved_until=?,version=version+1 WHERE business_id=? AND id=? AND "+approved.text,
+        choice.staffId,planningTime+chosen.durationMinutes*minute,business,chosen.id,...approved.values),
       query('UPDATE queue_lanes SET appointment_streak=? WHERE business_id=? AND id=? AND '+approved.text,
         chosen.source==='appointment' ? lane.appointmentStreak+1 : 0,business,lane.id,...approved.values),
       query('INSERT INTO queue_dispatch_decisions SELECT business_id,id,epoch,event_version,?,?,?,?,? FROM queue_lanes'+
@@ -396,14 +497,27 @@ async function changeVisitor(store:Store,business:string,lane:Lane,scope:Query,s
   if(operation==='return' && entry.status==='no-show') gateParts.push(query(
     "(SELECT count(*) FROM queue_entries WHERE business_id=? AND lane_id=? AND status IN('waiting','called','serving','skipped'))<64",
     business,lane.id))
-  if(operation==='serve') gateParts.push(query("EXISTS(SELECT 1 FROM queue_lanes WHERE business_id=? AND id=? AND status='open')",business,lane.id))
+  let reservedUntil:number | undefined
+  if(operation==='serve') {
+    const revision=await store.first<{version:number}>(query('SELECT version FROM business_schedule_revision WHERE business_id=?',business))
+    const now=Date.now(), planningTime=Math.ceil(now/minute)*minute
+    reservedUntil=planningTime+entry.durationMinutes*minute
+    const staff=await capacity(store,business,lane,scope,now,[entry],entry)
+    if(!staff.some(member=>member.id===entry.staffId && member.compatibleServiceIds.includes(entry.serviceId) &&
+      member.working.some(span=>span.start<=planningTime && span.end>=reservedUntil!))) throw conflict()
+    gateParts.push(query("EXISTS(SELECT 1 FROM queue_lanes WHERE business_id=? AND id=? AND version=? AND status='open')"+
+      ' AND coalesce((SELECT version FROM business_schedule_revision WHERE business_id=?),0)=?'+
+      ' AND '+DB_NOW+'<?',business,lane.id,lane.version,business,revision?.version ?? 0,planningTime+minute))
+  }
   if(changedAppointment) gateParts.push(query('EXISTS(SELECT 1 FROM appointments WHERE business_id=? AND id=? AND status=?)',
     business,entry.appointmentId,entry.status==='serving'?'serving':'waiting'))
 
   let updates=query('status=?',transition?.[1] ?? entry.status)
-  if(operation==='serve') updates=query('status=?,started_at=max(joined_at,'+DB_NOW+')','serving')
+  if(operation==='serve') updates=query('status=?,started_at=max(joined_at,'+DB_NOW+'),reserved_until=?','serving',reservedUntil!)
   if(operation==='complete') updates=query('status=?,completed_at=max(started_at,'+DB_NOW+')','completed')
-  if(operation==='priority') updates=query('priority=?',integer(input.priority,0,100))
+  const priority=operation==='priority' ? integer(input.priority,0,100) : null
+  const reason=priority===null ? null : text(input.reason,160,true)
+  if(priority!==null) updates=query('priority=?',priority)
   if(operation==='reassign') {
     if(entry.appointmentId) throw conflict()
     updates=query('staff_id=?',nullableId(input.staffId))
@@ -412,7 +526,9 @@ async function changeVisitor(store:Store,business:string,lane:Lane,scope:Query,s
     const target=await laneById(store,business,id(input.targetLaneId),scope)
     if(target.id===lane.id || target.branchId!==lane.branchId ||
       (entry.appointmentId && target.staffId && target.staffId!==entry.staffId)) throw conflict()
-    const day=bookingDay(target.timeZone,Date.now())
+    const stamp=Date.now(),day=bookingDay(target.timeZone,stamp)
+    gateParts.push(laneAdmission(target,stamp),query('EXISTS(SELECT 1 FROM queue_lanes WHERE business_id=? AND id=? AND version=?)',
+      business,target.id,target.version))
     gateParts.push(query("(SELECT count(*) FROM queue_entries WHERE business_id=? AND lane_id=? AND status IN('waiting','called','serving','skipped'))<64",business,target.id))
     updates=query('lane_id=?,local_day=?,staff_id=?,token=1+coalesce((SELECT last_token FROM queue_counters WHERE business_id=? AND lane_id=? AND local_day=?),0)',
       target.id,day,target.staffId ?? entry.staffId,business,target.id,day)
@@ -421,6 +537,8 @@ async function changeVisitor(store:Store,business:string,lane:Lane,scope:Query,s
     if(!await guardedWrite(store,{type:'queue.'+operation,actor:session.userId,business},and(...gateParts),approved=>[
       query('UPDATE queue_entries SET '+updates.text+',version=version+1 WHERE business_id=? AND id=? AND '+approved.text,
         ...updates.values,business,entry.id,...approved.values),
+      ...(priority!==null ? [query('INSERT INTO queue_priority_history SELECT ?,?,?,?,?,?,?,?,'+DB_NOW+' WHERE '+approved.text,
+        business,lane.id,entry.id,entry.version+1,session.userId,entry.priority,priority,reason,...approved.values)] : []),
       ...(changedAppointment && transition ? [
         query('UPDATE appointments SET status=?,version=version+1 WHERE business_id=? AND id=? AND '+approved.text,
           transition[1],business,entry.appointmentId,...approved.values),

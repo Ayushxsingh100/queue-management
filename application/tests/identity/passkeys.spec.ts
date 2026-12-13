@@ -88,6 +88,8 @@ test('session rotation, stale freshness, individual and global revocation, disab
     await signin(actor)
     const after = await properties(actor)
     expect(after.currentSessionId === before.currentSessionId).toBe(false)
+    expect(after.sessions.find(item=>item.id===after.currentSessionId)?.expiresAt)
+      .toBe(before.sessions.find(item=>item.id===before.currentSessionId)?.expiresAt)
     expect((await get(copied.request, '/account')).status()).toBe(401)
     await state(actor.request, 'staleSession', after.currentSessionId)
     expect((await post(actor.request, '/account/recovery-codes')).status()).toBe(403)

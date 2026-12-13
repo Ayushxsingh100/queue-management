@@ -15,6 +15,7 @@ interface Appointment {
   serviceName?: string; timeZone?: string; start: number; end: number; customerName?: string; contact?: string
   notes?: string; status: string; version?: number; answers?: string[]
   queuePassId?: string
+  checkInWindow?: number|null
 }
 const dayRange = 86_400_000
 
@@ -88,6 +89,8 @@ function BookForm({ endpoint, guest, onBooked, branch: initialBranch, service: i
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState('')
   const [confirmation, setConfirmation] = useState<{ id: string; key?: string; status?: string }>()
+  const [seriesId,setSeriesId]=useState('')
+  const [waitlistLink,setWaitlistLink]=useState('')
   const pending = useRef<{ fingerprint: string; key: string; guestKey?: string }>(undefined)
   const branch = catalog?.branches.find(item => item.id === branchId)
   const services = catalog?.services.filter(item => item.branchIds.includes(branchId)) ?? []
@@ -100,7 +103,7 @@ function BookForm({ endpoint, guest, onBooked, branch: initialBranch, service: i
     const fetchOptions = { signal: controller.signal }
     const catalogue = guest
       ? call<Catalog>(endpoint + '/catalog', fetchOptions)
-      : call<OperationsCatalog>(endpoint + '/operations', fetchOptions).then(eligibleCatalog)
+      : call<Catalog>(endpoint + '/booking/catalog', fetchOptions)
     void catalogue.then(result => {
       if (controller.signal.aborted) return
       setCatalog(result)
@@ -133,7 +136,7 @@ function BookForm({ endpoint, guest, onBooked, branch: initialBranch, service: i
     })
     if (staffId) query.set('staffId', staffId)
     try {
-      const result = await call<{ slots: Slot[] }>(endpoint + (guest ? '/slots?' : '/operations/availability?') + query)
+      const result = await call<{ slots: Slot[] }>(endpoint + (guest ? '/slots?' : '/booking/slots?') + query)
       setSlots(result.slots.filter(slot => localDate(slot.start, branch.timeZone) === date))
     } catch (error) { setStatus(bookingError(error)) }
     finally { setBusy(false) }
@@ -150,13 +153,30 @@ function BookForm({ endpoint, guest, onBooked, branch: initialBranch, service: i
       notes: String(data.get('notes') ?? '').trim(),
       answers: service.questions.map((_, index) => String(data.get('answer-' + index) ?? '').trim()),
     }
-    const fingerprint = JSON.stringify(payload)
+    const fingerprint = JSON.stringify([payload,data.get('repeat'),data.get('count')])
     if (pending.current?.fingerprint !== fingerprint) {
       pending.current = { fingerprint, key: crypto.randomUUID(), guestKey: randomKey() }
     }
     const submission = pending.current
     setBusy(true); setStatus(''); setConfirmation(undefined)
     try {
+      const repeat=String(data.get('repeat') ?? '')
+      if(!guest && repeat) {
+        const seriesPayload={...payload,rule:repeat,count:Number(data.get('count')),guestKey:submission.guestKey}
+        const preview=await write<{occurrences:{available:boolean}[]}>(endpoint+'/booking-series',{...seriesPayload,preview:true})
+        if(preview.occurrences.some(item=>!item.available)) {
+          setStatus('Conflicting occurrence numbers: '+preview.occurrences.flatMap((item,index)=>item.available?[]:[index+1]).join(', ')+'. Choose another start or book sessions individually.')
+          return
+        }
+        if(data.get('confirm-series')!=='on') {setStatus('All occurrences are available. Select the series confirmation and submit to reserve them.');return}
+        const created=await write<{series?:{id:string};created:boolean}>(endpoint+'/booking-series',seriesPayload,'POST',{'Idempotency-Key':submission.key})
+        if(!created.series) {setStatus('An occurrence changed. No appointments in the series were created.');return}
+        setSeriesId(created.series.id)
+        setSlots(undefined)
+        pending.current=undefined
+        onBooked?.()
+        return
+      }
       const result = await write<{ id?: string; appointment?: Appointment; status?: string }>(endpoint + '/appointments',
         { ...payload, ...(submission.guestKey ? { guestKey: submission.guestKey } : {}) },
         'POST', { 'Idempotency-Key': submission.key })
@@ -176,10 +196,41 @@ function BookForm({ endpoint, guest, onBooked, branch: initialBranch, service: i
     } finally { setBusy(false) }
   }
 
+  async function joinWaitlist(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if(!branch || !service || busy)return
+    const data=new FormData(event.currentTarget)
+    const guestKey=randomKey()
+    if(!guestKey)return
+    setBusy(true)
+    try {
+      const result=await write<{id:string}>(endpoint+'/waitlist',{branchId,serviceId,guestKey,
+        customerName:String(data.get('waitlist-name') ?? ''),consent:data.has('waitlist-opt-in')},'POST',{'Idempotency-Key':crypto.randomUUID()})
+      setWaitlistLink('/waitlist-pass/'+encodeURIComponent(result.id)+'#key='+encodeURIComponent(guestKey))
+    } catch(error) {setStatus(bookingError(error))}
+    finally {setBusy(false)}
+  }
+
+  async function cancelSeries() {
+    if(!seriesId || busy)return
+    setBusy(true)
+    try {
+      await call(endpoint+'/booking-series/'+encodeURIComponent(seriesId),{method:'DELETE'})
+      setSeriesId('')
+      setStatus('Future eligible appointments in the series were cancelled.')
+      onBooked?.()
+    } catch(error) {setStatus(bookingError(error))}
+    finally {setBusy(false)}
+  }
+
   return <section className="panel" aria-labelledby={guest ? 'guest-booking-heading' : 'staff-booking-heading'}>
     <h2 className="booking-heading" id={guest ? 'guest-booking-heading' : 'staff-booking-heading'}>{guest ? 'Book an appointment' : 'Create an appointment'}</h2>
     {!catalog && !status && <p role="status">Loading booking options…</p>}
     {status && <p role="alert" className="booking-notice mt-2">{status}</p>}
+    {seriesId && <div className="booking-notice mt-2">
+      <p>Recurring series created.</p><Button type="button" disabled={busy} onClick={()=>void cancelSeries()}>Cancel future series appointments</Button>
+    </div>}
+    {waitlistLink && <p className="booking-notice mt-2"><a className="text-link" href={waitlistLink}>Open private waitlist</a></p>}
     {confirmation && <div className="booking-notice mt-2" role="status">
       <p>{confirmation.status === 'pending' ? 'Appointment requested. The business will confirm it.' : 'Appointment saved.'}</p>
       {confirmation.key && <div className="mt-2 booking-secret">
@@ -207,6 +258,12 @@ function BookForm({ endpoint, guest, onBooked, branch: initialBranch, service: i
       <Button type="submit" className="booking-primary" disabled={busy || !service}>Show available times</Button>
     </form>}
     {slots && slots.length === 0 && <p role="status" className="muted mt-3">No appointments are available for this date and selection.</p>}
+    {guest && branch && service && !waitlistLink && <details className="mt-3"><summary>Join the waitlist for this service</summary>
+      <form className="booking-form" onSubmit={event=>void joinWaitlist(event)}>
+        <Field label="Waitlist name"><input name="waitlist-name" className="ui-input" required maxLength={120} /></Field>
+        <label className="check"><input name="waitlist-opt-in" type="checkbox" required /> Show cancelled-slot offers on my private waitlist page</label>
+        <div><Button disabled={busy}>Join waitlist</Button></div>
+      </form></details>}
     {branch && service && slots && slots.length > 0 && <form className="booking-form" onSubmit={event => void submit(event)} key={branchId + serviceId + date}>
       <fieldset disabled={busy}>
         <legend className="booking-subhead">Available times</legend>
@@ -226,28 +283,20 @@ function BookForm({ endpoint, guest, onBooked, branch: initialBranch, service: i
           <textarea className="ui-input" name="notes" rows={3} maxLength={500} />
         </Field>
       </div>}
+      {!guest && selectedSlot && <details><summary>Recurring appointments</summary>
+        <div className="booking-grid mt-2">
+          <Field label="Repeat"><select name="repeat" className="ui-input">
+            <option value="">Once</option><option value="weekly">Weekly</option><option value="fortnightly">Fortnightly</option><option value="monthly">Monthly</option>
+          </select></Field>
+          <Field label="Number of occurrences"><input name="count" type="number" min="2" max="4" defaultValue="2" className="ui-input" /></Field>
+        </div>
+        <label className="check"><input name="confirm-series" type="checkbox" /> Confirm every available occurrence together</label>
+      </details>}
       <Button type="submit" className="booking-primary" disabled={busy || !selectedSlot}>{busy ? 'Saving appointment…' : 'Confirm booking'}</Button>
     </form>}
   </section>
 }
 
-
-interface OperationsCatalog {
-  branches: (Branch & { active: boolean })[]
-  services: (Service & { active: boolean; mode: string; staffIds: string[]; categoryId: string | null })[]
-  staff: (Omit<Staff, 'serviceIds'> & { active: boolean })[]
-  categories: { id: string; active: boolean }[]
-}
-function eligibleCatalog(data: OperationsCatalog): Catalog {
-  const services = data.services.filter(service => service.active && service.mode !== 'walk-in' &&
-    (!service.categoryId || data.categories.some(category => category.id === service.categoryId && category.active)))
-  return {
-    branches: data.branches.filter(branch => branch.active),
-    services,
-    staff: data.staff.filter(person => person.active)
-      .map(person => ({ ...person, serviceIds: services.filter(service => service.staffIds.includes(person.id)).map(service => service.id) })),
-  }
-}
 
 function escapeCalendar(text: string) {
   return text.replace(/\\/g, '\\\\').replace(/\r\n?|\n/g, '\\n').replace(/([;,])/g, '\\$1')
@@ -401,7 +450,7 @@ export function GuestAppointment({ id }: { id: string }) {
       setDetail({ ...detail, status: 'waiting', queuePassId: result.id })
     } catch (error) {
       setFeedback(error instanceof ApiFailure && error.status === 409 ?
-        'Check-in is available within 30 minutes of your appointment if a queue is accepting arrivals.' : bookingError(error))
+        'Check-in is available within the lane’s arrival window when it is accepting visitors.' : bookingError(error))
     } finally { setBusy(false) }
   }
   return <section className="booking" aria-labelledby="guest-details-heading">
@@ -413,7 +462,7 @@ export function GuestAppointment({ id }: { id: string }) {
       {detail && <>
         <div className="mt-3"><AppointmentDetail appointment={detail} /></div>
         <div className="booking-actions mt-4">
-          {detail.status === 'confirmed' && Math.abs(detail.start - Date.now()) <= 30 * 60_000 &&
+          {detail.status === 'confirmed' && detail.checkInWindow!=null && Math.abs(detail.start - Date.now()) <= detail.checkInWindow * 60_000 &&
             <Button type="button" disabled={busy} onClick={() => void checkIn()}>Check in to queue</Button>}
           {detail.queuePassId && <a className="text-link" href={'/queue-pass/' + encodeURIComponent(detail.queuePassId) +
             '#key=' + encodeURIComponent(key)}>Open private queue pass</a>}
@@ -438,7 +487,9 @@ export function GuestAppointment({ id }: { id: string }) {
   </section>
 }
 
-export function Appointments({ id, canCreate = false }: { id: string; canCreate?: boolean }) {
+export function Appointments({ id, canCreate = false,policyBranches }: {
+  id: string; canCreate?: boolean;policyBranches?:{id:string;name:string}[]
+}) {
   const base = '/workspaces/' + encodeURIComponent(id)
   const path = base + '/appointments'
   const [appointments, setAppointments] = useState<Appointment[]>()
@@ -449,7 +500,7 @@ export function Appointments({ id, canCreate = false }: { id: string; canCreate?
   const [filter, setFilter] = useState('all')
   const [busy, setBusy] = useState(false)
   const [creating, setCreating] = useState(false)
-  const [confirm, setConfirm] = useState<'cancel' | 'confirm' | 'reschedule'>()
+  const [confirm, setConfirm] = useState<'cancel' | 'confirm' | 'reschedule' | 'no-show'>()
   const [feedback, setFeedback] = useState('')
 
   useEffect(() => {
@@ -518,12 +569,15 @@ export function Appointments({ id, canCreate = false }: { id: string; canCreate?
       ))}</ul>}
     </section>
     {creating && canCreate && <BookForm endpoint={base} guest={false} onBooked={() => setRevision(value => value + 1)} />}
+    {!!policyBranches?.length && <BookingPolicyEditor endpoint={base} branches={policyBranches} />}
     {active && <section className="panel" aria-labelledby="staff-appointment-heading">
       <h3 className="booking-heading" id="staff-appointment-heading">Appointment details</h3>
       <div className="mt-3"><AppointmentDetail appointment={active} /></div>
       <div className="booking-actions mt-4">
         {canCancel(active) && <Button type="button" onClick={() => exportCalendar(active)}>Download calendar file</Button>}
         {canCreate && !confirm && active.status === 'pending' && <Button type="button" disabled={busy} onClick={() => setConfirm('confirm')}>Confirm appointment</Button>}
+        {canCreate && !confirm && active.status==='confirmed' && active.start<Date.now() && <Button type="button"
+          disabled={busy} onClick={()=>setConfirm('no-show')}>Mark missed appointment</Button>}
         {canCreate && !confirm && canCancel(active) && <Button type="button" disabled={busy} onClick={() => setConfirm('cancel')}>Cancel appointment</Button>}
         {canCreate && !confirm && canCancel(active) && active.start > Date.now() && <Button type="button" disabled={busy}
           onClick={() => setConfirm('reschedule')}>Reschedule appointment</Button>}
@@ -531,12 +585,140 @@ export function Appointments({ id, canCreate = false }: { id: string; canCreate?
       {confirm === 'reschedule' && <RescheduleForm appointment={active} busy={busy} close={() => setConfirm(undefined)}
         save={start => void update(start)} />}
       {confirm && confirm !== 'reschedule' && <div className="booking-notice mt-2">
-        <p>{confirm === 'cancel' ? 'Cancel this appointment and release its reserved time?' : 'Confirm this pending appointment?'}</p>
+        <p>{confirm === 'cancel' ? 'Cancel this appointment and release its reserved time?' :
+          confirm==='no-show' ? 'Mark the appointment as missed if its grace period has ended?' : 'Confirm this pending appointment?'}</p>
         <div className="booking-actions mt-2">
           <Button type="button" disabled={busy} onClick={() => void update()}>{confirm === 'cancel' ? 'Confirm cancellation' : 'Confirm status change'}</Button>
           <Button type="button" disabled={busy} onClick={() => setConfirm(undefined)}>Go back</Button>
         </div>
       </div>}
+      {active.status==='cancelled' && active.start>Date.now() && <WaitlistDesk key={active.id} endpoint={base} appointment={active} />}
     </section>}
   </div>
+}
+
+
+type SlotOffer={id:string;start:number;expiresAt:number;appointmentId?:string|null}
+export function WaitlistPass({id}:{id:string}) {
+  const key=new URLSearchParams(location.hash.slice(1)).get('key') ?? ''
+  const path='/guest/waitlist/'+encodeURIComponent(id)
+  const [offers,setOffers]=useState<SlotOffer[]>()
+  const [questions,setQuestions]=useState<string[]>([])
+  const [error,setError]=useState('')
+  const [revision,setRevision]=useState(0)
+  const [busy,setBusy]=useState(false)
+  const attempts=useRef(new Map<string,string>())
+  useEffect(()=>{
+    if(!key)return
+    const controller=new AbortController()
+    void call<{offers:SlotOffer[];questions:string[]}>(path,{signal:controller.signal,headers:{'X-Booking-Key':key}})
+      .then(result=>{if(!controller.signal.aborted){setOffers(result.offers);setQuestions(result.questions);setError('')}})
+      .catch((reason:unknown)=>{if(!controller.signal.aborted){setOffers(undefined);setError(bookingError(reason))}})
+    return ()=>controller.abort()
+  },[path,key,revision])
+  async function accept(event:FormEvent<HTMLFormElement>,offer:SlotOffer) {
+    event.preventDefault()
+    if(busy)return
+    const data=new FormData(event.currentTarget)
+    const answers=questions.map((_,index)=>String(data.get('answer-'+index) ?? '').trim())
+    const fingerprint=JSON.stringify([offer.id,answers])
+    const attempt=attempts.current.get(fingerprint) ?? crypto.randomUUID()
+    attempts.current.set(fingerprint,attempt)
+    setBusy(true);setError('')
+    try {
+      await write(path,{offerId:offer.id,answers},'POST',{'X-Booking-Key':key,'Idempotency-Key':attempt})
+      setRevision(value=>value+1)
+    } catch(reason) {setError(bookingError(reason))}
+    finally {setBusy(false)}
+  }
+  return <section className="panel booking" aria-labelledby="private-waitlist">
+    <h1 id="private-waitlist" className="booking-heading">Your waitlist</h1>
+    {!key && <p>Open the complete private waitlist link.</p>}
+    {error && <p role="alert">{error}</p>}
+    {key && <Button type="button" disabled={busy} onClick={()=>setRevision(value=>value+1)}>Check for offers</Button>}
+    {offers?.length===0 && <p>No active offers. Check back later.</p>}
+    {offers?.map(offer=><div key={offer.id} className="booking-notice">
+      <p>Appointment at {formattedDate(offer.start)}</p>
+      {offer.appointmentId ? <a className="text-link" href={guestHref(offer.appointmentId,key)}>Manage accepted appointment</a> :
+        <form className="booking-form" onSubmit={event=>void accept(event,offer)}>
+          <p>Offer expires at {formattedDate(offer.expiresAt)}. Availability is checked when you accept.</p>
+          {questions.map((question,index)=><Field key={index} label={question}>
+            <input className="ui-input" name={'answer-'+index} maxLength={350} />
+          </Field>)}
+          <div><Button disabled={busy || offer.expiresAt<=Date.now()}>Accept this appointment</Button></div>
+        </form>}
+    </div>)}
+  </section>
+}
+
+function WaitlistDesk({endpoint,appointment}:{endpoint:string;appointment:Appointment}) {
+  const [result,setResult]=useState<{id:string;name:string}[]>()
+  const [feedback,setFeedback]=useState('')
+  const [busy,setBusy]=useState(false)
+  async function load() {
+    setBusy(true)
+    try {setResult((await call<{customers:{id:string;name:string}[]}>(endpoint+'/waitlist/'+encodeURIComponent(appointment.id))).customers)}
+    catch(error) {setFeedback(bookingError(error))}
+    finally {setBusy(false)}
+  }
+  async function offer(waitlistId:string) {
+    setBusy(true)
+    try {
+      await write(endpoint+'/waitlist',{cancelledId:appointment.id,waitlistId})
+      setFeedback('Offer posted to the selected visitor’s private waitlist for up to 15 minutes.')
+      setResult(undefined)
+    } catch(error) {setFeedback(bookingError(error))}
+    finally {setBusy(false)}
+  }
+  return <details className="mt-3"><summary>Offer this cancelled slot</summary>
+    <div className="booking-actions mt-2"><Button type="button" disabled={busy} onClick={()=>void load()}>Find opted-in visitors</Button></div>
+    {feedback && <p role="status">{feedback}</p>}
+    {result?.length===0 && <p>No matching waitlist entries.</p>}
+    {result?.length ? <ul className="phase-rows">{result.map(customer=><li key={customer.id}>
+      <span>{customer.name}</span><Button type="button" disabled={busy} onClick={()=>void offer(customer.id)}>Post private offer</Button>
+    </li>)}</ul> : null}
+  </details>
+}
+
+
+type BranchPolicy={approval:'manual'|'automatic';cancellationNotice:number;reschedulingNotice:number}
+function BookingPolicyEditor({endpoint,branches}:{endpoint:string;branches:{id:string;name:string}[]}) {
+  const [branch,setBranch]=useState('')
+  const [settings,setSettings]=useState<BranchPolicy>()
+  const [feedback,setFeedback]=useState('')
+  const [busy,setBusy]=useState(false)
+  useEffect(()=>{
+    if(!branch)return
+    const controller=new AbortController()
+    void call<BranchPolicy>(endpoint+'/booking-policy/'+encodeURIComponent(branch),{signal:controller.signal})
+      .then(data=>{if(!controller.signal.aborted)setSettings(data)})
+      .catch((error:unknown)=>{if(!controller.signal.aborted)setFeedback(bookingError(error))})
+    return ()=>controller.abort()
+  },[endpoint,branch])
+  async function save(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const data=new FormData(event.currentTarget)
+    setBusy(true);setFeedback('')
+    try {
+      setSettings(await write<BranchPolicy>(endpoint+'/booking-policy',{branchId:branch,approval:data.get('approval'),
+        cancellationNotice:Number(data.get('cancellation')),reschedulingNotice:Number(data.get('rescheduling'))}))
+      setFeedback('Booking policy saved.')
+    } catch(error) {setFeedback(bookingError(error))}
+    finally {setBusy(false)}
+  }
+  return <details className="panel"><summary>Booking policy</summary><div className="booking-grid mt-3">
+    <Field label="Policy branch"><select className="ui-input" value={branch} onChange={event=>{
+      setBranch(event.target.value);setSettings(undefined);setFeedback('')
+    }}><option value="">Select a branch</option>{branches.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
+    {feedback && <p role="status">{feedback}</p>}
+  </div>{settings && <form key={branch} className="booking-form" onSubmit={event=>void save(event)}>
+    <Field label="Appointment approval"><select className="ui-input" name="approval" defaultValue={settings.approval}>
+      <option value="manual">Manager or receptionist approval</option><option value="automatic">Automatic when available</option></select></Field>
+    <div className="booking-grid">
+      <Field label="Guest cancellation notice (minutes)"><input className="ui-input" name="cancellation" type="number"
+        min="0" max="10080" defaultValue={settings.cancellationNotice} required /></Field>
+      <Field label="Guest rescheduling notice (minutes)"><input className="ui-input" name="rescheduling" type="number"
+        min="0" max="10080" defaultValue={settings.reschedulingNotice} required /></Field>
+    </div><div><Button disabled={busy}>Save booking policy</Button></div>
+  </form>}</details>
 }

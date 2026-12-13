@@ -29,6 +29,8 @@ export default {
       expireRecovery: `UPDATE recovery_credentials SET expires_at=${now}-1 WHERE user_id=${identity}`,
       expireSession: `UPDATE sessions SET idle_until=${now}-1 WHERE public_id=?`,
       staleSession: `UPDATE sessions SET auth_at=${now}-600000 WHERE public_id=?`,
+      simulateShift: `UPDATE sessions SET auth_at=${now}-21600000,created_at=${now}-21600000,expires_at=${now}+21600000
+        WHERE public_id=? AND idle_until>${now}`,
       disableUser: `UPDATE users SET status='disabled' WHERE id=${identity}`,
       suspendBusiness: "UPDATE businesses SET status='suspended' WHERE id=?",
       enableBusiness: "UPDATE businesses SET status='active' WHERE id=?",

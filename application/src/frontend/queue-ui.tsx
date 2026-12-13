@@ -11,7 +11,10 @@ interface Branch extends Named { timeZone?: string }
 interface Staff extends Named { branchIds?: string[]; availability?: string }
 interface Service extends Named { branchIds?: string[]; staffIds?: string[]; mode?: string }
 interface DisplaySettings { enabled: boolean; announcement?: string; instructions?: string; delayMinutes?: number | null }
+type QueueAccess='manager'|'branch-administrator'|'receptionist'|'employee'
 interface Lane extends Named {
+  arrivalMinutes?:number;earlyMinutes?:number;lateMinutes?:number;fairnessMinutes?:number;burstLimit?:number
+  weeklyHours?:string|null
   branchId: string; status: string; version: number; mode?: string; serviceId?: string; staffId?: string; dailyLimit?: number
   display?: DisplaySettings
 }
@@ -245,14 +248,15 @@ function CheckIn({ lane, branch, appointments, busy, submit }: {
   </form>
 }
 
-function QueueEntry({ entry, lane, data, staffId, busy, submit }: {
-  entry: Entry; lane: Lane; data: Dashboard; staffId: string; busy: boolean; submit: (command: Command) => Promise<boolean>
+function QueueEntry({ entry, lane, data, staffId, busy, submit, access }: {
+  entry: Entry; lane: Lane; data: Dashboard; staffId: string; busy: boolean; submit: (command: Command) => Promise<boolean>;access:QueueAccess
 }) {
   const [pending, setPending] = useState('')
   const [targetLaneId, setTargetLaneId] = useState('')
   const targets = data.lanes.filter(item => item.id !== lane.id && item.branchId === lane.branchId && item.status === 'open' &&
     (!item.serviceId || item.serviceId === entry.serviceId) && (!item.staffId || !entry.staffId || item.staffId === entry.staffId))
   const actions = (entryActions[entry.status] ?? []).filter(action =>
+    (access!=='employee' || ['serve','complete'].includes(action)) &&
     !(action === 'return' && entry.status === 'no-show' && entry.source === 'appointment') &&
     ((action !== 'call' && action !== 'serve') || lane.status === 'open') && (action !== 'transfer' || targets.length > 0))
   const staff = data.staff.find(item => item.id === entry.staffId)
@@ -293,6 +297,31 @@ function QueueEntry({ entry, lane, data, staffId, busy, submit }: {
         <Button type="button" disabled={busy} onClick={() => setPending('')}>Go back</Button>
       </div>
     </div>}
+    {access==='manager' && entry.status==='waiting' && <details className="queue-display-settings">
+      <summary>Priority and assignment</summary>
+      <form className="queue-actions mt-2" onSubmit={event=>{
+        event.preventDefault()
+        const form=new FormData(event.currentTarget)
+        void submit({operation:'priority',laneId:lane.id,entryId:entry.id,version:entry.version,
+          priority:Number(form.get('priority')),reason:form.get('reason')})
+      }}>
+        <Field label="Manual priority"><input name="priority" type="number" min="0" max="100" required className="ui-input" defaultValue={entry.priority ?? 0} /></Field>
+        <Field label="Reason"><input name="reason" maxLength={160} className="ui-input" required /></Field>
+        <Button disabled={busy}>Save priority</Button>
+      </form>
+      {entry.source==='walk-in' && !lane.staffId && <form className="queue-actions mt-2" onSubmit={event=>{
+        event.preventDefault()
+        const selected=new FormData(event.currentTarget).get('assigned')
+        void submit({operation:'reassign',laneId:lane.id,entryId:entry.id,version:entry.version,staffId:selected || null})
+      }}>
+        <Field label="Assign staff"><select name="assigned" className="ui-input" defaultValue={entry.staffId ?? ''}>
+          <option value="">Automatic assignment</option>
+          {data.staff.filter(item=>(!item.branchIds || item.branchIds.includes(lane.branchId)) &&
+            data.services.find(service=>service.id===entry.serviceId)?.staffIds?.includes(item.id)).map(item=>
+            <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select></Field><Button disabled={busy}>Save assignment</Button>
+      </form>}
+    </details>}
   </li>
 }
 
@@ -330,8 +359,52 @@ function DisplayForm({ lane, slug, busy, submit }: {
   </details>
 }
 
-function LanePanel({ data, lane, path, slug, busy, reload, submit }: {
-  data: Dashboard; lane: Lane; path: string; slug?: string; busy: boolean; reload: () => void; submit: (command: Command) => Promise<boolean>
+function QueuePolicyForm({lane,busy,submit}:{lane:Lane;busy:boolean;submit:(command:Command)=>Promise<boolean>}) {
+  const [error,setError]=useState('')
+  const days=['Sun','Mon','Tue','Wed','Thu','Fri','Sat']
+  const toTime=(value:number)=>String(Math.floor(value/60)).padStart(2,'0')+':'+String(value%60).padStart(2,'0')
+  const hours=(lane.weeklyHours ? JSON.parse(lane.weeklyHours) as {weekday:number;startMinute:number;endMinute:number}[] : [])
+    .map(window=>days[window.weekday]+' '+toTime(window.startMinute)+'-'+toTime(window.endMinute)).join('\n')
+  const fields=[
+    ['arrivalMinutes','Check-in window (minutes)',lane.arrivalMinutes ?? 30,1,90],
+    ['earlyMinutes','Early call eligibility (minutes)',lane.earlyMinutes ?? 10,0,90],
+    ['lateMinutes','Late priority grace (minutes)',lane.lateMinutes ?? 15,0,90],
+    ['fairnessMinutes','Walk-in fairness threshold (minutes)',lane.fairnessMinutes ?? 40,5,240],
+    ['burstLimit','Appointment burst limit',lane.burstLimit ?? 2,1,10],
+  ] as const
+  return <details className="queue-display-settings"><summary>Queue policy</summary>
+    <form className="queue-form mt-3" key={lane.version} onSubmit={event=>{
+      event.preventDefault()
+      const form=new FormData(event.currentTarget)
+      const daily=form.get('dailyLimit')
+      const raw=String(form.get('weeklyHours') ?? '').trim()
+      const weekly=raw ? raw.split(/\r?\n/).map(item=>/^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (\d\d):([0-5]\d)-(\d\d):([0-5]\d)$/.exec(item.trim())) : []
+      if(weekly.some(item=>!item)) {setError('Use one interval per line, for example Mon 09:00-17:00.');return}
+      setError('')
+      void submit({operation:'policy',laneId:lane.id,version:lane.version,mode:form.get('mode'),
+        weeklyHours:raw ? weekly.map(item=>({weekday:days.indexOf(item![1]!),startMinute:Number(item![2])*60+Number(item![3]),
+          endMinute:Number(item![4])*60+Number(item![5])})) : null,
+        dailyLimit:daily?Number(daily):null,...Object.fromEntries(fields.map(([key])=>[key,Number(form.get(key))]))})
+    }}>
+      <div className="queue-fields">
+        <Field label="Queue ordering"><select className="ui-input" name="mode" defaultValue={lane.mode ?? 'balanced'}>
+          <option value="balanced">Balanced</option><option value="fcfs">First come, first served</option>
+          <option value="appointment-priority">Appointment priority</option></select></Field>
+        {fields.map(([key,label,initial,min,max])=><Field key={key} label={label}>
+          <input className="ui-input" type="number" name={key} defaultValue={initial} min={min} max={max} required /></Field>)}
+        <Field label="Daily token limit"><input className="ui-input" type="number" name="dailyLimit" min="1" max="1000" defaultValue={lane.dailyLimit ?? ''} /></Field>
+      </div>
+      <Field label="Lane hours in branch time"><textarea name="weeklyHours" className="ui-input" rows={3} maxLength={650}
+        placeholder="Mon 09:00-17:00" defaultValue={hours} /></Field>
+      <p className="muted">Leave empty to use the regular staff and branch calendars.</p>
+      {error && <p role="alert">{error}</p>}
+      <div><Button disabled={busy}>Save queue policy</Button></div>
+    </form>
+  </details>
+}
+
+function LanePanel({ data, lane, path, slug, busy, reload, submit, access }: {
+  data: Dashboard; lane: Lane; path: string; slug?: string; busy: boolean; reload: () => void; submit: (command: Command) => Promise<boolean>;access:QueueAccess
 }) {
   const [staffId, setStaffId] = useState(lane.staffId ?? '')
   const [view, setView] = useState<'active' | 'all'>('active')
@@ -348,31 +421,31 @@ function LanePanel({ data, lane, path, slug, busy, reload, submit }: {
   return <div className="queue-form mt-3">
     <div className="queue-lane-title"><strong>{lane.name}</strong><span className="queue-state">{words(lane.status)}</span></div>
     <div className="queue-actions">
-      {(laneActions[lane.status] ?? []).map(operation => <Button key={operation} type="button" disabled={busy}
+      {(access==='manager' || access==='branch-administrator') && (laneActions[lane.status] ?? []).map(operation => <Button key={operation} type="button" disabled={busy}
         onClick={() => void submit({ operation, laneId: lane.id, version: lane.version })}>{actionLabels[operation]}</Button>)}
-      <Button type="button" disabled={busy || lane.status !== 'open'} aria-expanded={form === 'walk-in'}
+      {access!=='employee' && <><Button type="button" disabled={busy || lane.status !== 'open'} aria-expanded={form === 'walk-in'}
         onClick={() => setForm(value => value === 'walk-in' ? undefined : 'walk-in')}>Register walk-in</Button>
       <Button type="button" disabled={busy || lane.status !== 'open'} aria-expanded={form === 'appointment'}
-        onClick={() => setForm(value => value === 'appointment' ? undefined : 'appointment')}>Appointment check-in</Button>
+        onClick={() => setForm(value => value === 'appointment' ? undefined : 'appointment')}>Appointment check-in</Button></>}
     </div>
     {form === 'walk-in' && <JoinForm path={path} lane={lane} services={data.services} internal onJoined={reload} />}
     {form === 'appointment' && lane.status === 'open' && <CheckIn lane={lane} branch={branch} appointments={data.appointments} busy={busy} submit={submit} />}
     <div className="queue-fields">
-      <Field label="Serving staff member">
+      {access==='manager' && <Field label="Serving staff member">
         <select className="ui-input" value={staffId} disabled={Boolean(lane.staffId) || busy} onChange={event => setStaffId(event.target.value)}>
           <option value="">Automatic assignment</option>{staff.map(item => <option key={item.id} value={item.id}>
             {item.name}{item.availability && ' · ' + words(item.availability)}
           </option>)}
         </select>
-      </Field>
+      </Field>}
       <Field label="Queue entries"><select className="ui-input" value={view} onChange={event => setView(event.target.value as typeof view)}>
         <option value="active">Active entries</option><option value="all">All entries</option>
       </select></Field>
     </div>
-    <div><Button type="button" disabled={busy || lane.status !== 'open' || !entries.some(item => item.status === 'waiting')}
-      onClick={() => void submit({ operation: 'next', laneId: lane.id, staffId: staffId || undefined, version: lane.version })}>Call next visitor</Button></div>
+    {access!=='employee' && <div><Button type="button" disabled={busy || lane.status !== 'open' || !entries.some(item => item.status === 'waiting')}
+      onClick={() => void submit({ operation: 'next', laneId: lane.id, staffId: staffId || undefined, version: lane.version })}>Call next visitor</Button></div>}
     {entries.length ? <ul className="queue-list" aria-label="Queue entries">
-      {entries.map(entry => <QueueEntry key={entry.id} entry={entry} lane={lane} data={data} staffId={staffId} busy={busy} submit={submit} />)}
+      {entries.map(entry => <QueueEntry key={entry.id} entry={entry} lane={lane} data={data} staffId={staffId} busy={busy} submit={submit} access={access} />)}
     </ul> : <p className="muted">No entries in this view.</p>}
     {upcoming && <details>
       <summary>Upcoming appointments ({upcoming.length})</summary>
@@ -392,11 +465,12 @@ function LanePanel({ data, lane, path, slug, busy, reload, submit }: {
         </li>)}
       </ul>
     </details>}
-    <DisplayForm lane={lane} slug={slug} busy={busy} submit={submit} />
+    {(access==='manager' || access==='branch-administrator') && <QueuePolicyForm lane={lane} busy={busy} submit={submit} />}
+    {access==='manager' && <DisplayForm lane={lane} slug={slug} busy={busy} submit={submit} />}
   </div>
 }
 
-export function QueueDashboard({ id, slug, businessName }: { id: string; slug?: string; businessName?: string }) {
+export function QueueDashboard({ id, slug, businessName, access='manager' }: { id: string; slug?: string; businessName?: string;access?:QueueAccess }) {
   const path = '/workspaces/' + encodeURIComponent(id) + '/queue'
   const heading = useId()
   const [data, setData] = useState<Dashboard>()
@@ -443,7 +517,7 @@ export function QueueDashboard({ id, slug, businessName }: { id: string; slug?: 
   return <><section className="panel queue-ui" aria-labelledby={heading}>
     <h2 id={heading} className="queue-heading">Hybrid queue</h2>
     <div className="queue-actions mt-2">
-      {data && <Button type="button" disabled={busy} aria-expanded={creating} onClick={() => setCreating(value => !value)}>
+      {data && access==='manager' && <Button type="button" disabled={busy} aria-expanded={creating} onClick={() => setCreating(value => !value)}>
         {creating ? 'Hide lane form' : 'New queue lane'}
       </Button>}
       <Button type="button" disabled={busy} onClick={() => { setFeedback(''); reload() }}>Refresh queue</Button>
@@ -456,7 +530,7 @@ export function QueueDashboard({ id, slug, businessName }: { id: string; slug?: 
       <Field label="Queue lane"><select className="ui-input" value={lane.id} onChange={event => setLaneId(event.target.value)}>
         {data.lanes.map(item => <option key={item.id} value={item.id}>{data.branches.find(branch => branch.id === item.branchId)?.name} · {item.name}</option>)}
       </select></Field>
-      <LanePanel key={lane.id} data={data} lane={lane} path={path} slug={slug} busy={busy} reload={reload} submit={submit} />
+      <LanePanel key={lane.id} data={data} lane={lane} path={path} slug={slug} busy={busy} reload={reload} submit={submit} access={access} />
     </div>}
   </section>
     {slug && businessName && data && <QueueQr slug={slug} businessName={businessName}

@@ -19,9 +19,4 @@ DELETE FROM invitations WHERE id IN (
   SELECT id FROM invitations WHERE min(expires_at,coalesce(consumed_at,expires_at),coalesce(revoked_at,expires_at))
     < unixepoch('subsec')*1000-604800000 LIMIT 200
 );
-DELETE FROM onboarding_receipts WHERE (user_id,request_key) IN (
-  SELECT user_id,request_key FROM onboarding_receipts WHERE expires_at < unixepoch('subsec')*1000-86400000 LIMIT 200
-);
-DELETE FROM security_events WHERE id IN (
-  SELECT id FROM security_events WHERE happened_at < unixepoch('subsec')*1000-31536000000 LIMIT 200
-);
+-- Preserve durable replay receipts and audit history pending approved retention and restore drills.

@@ -1,0 +1,22 @@
+.customer-ops { display: grid; gap: 1rem; }
+.customer-actions { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .7rem; }
+.customer-fields { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit,minmax(min(100%,15rem),1fr)); }
+.customer-list { display: grid; gap: .5rem; }
+.customer-list li { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .65rem; padding: .75rem; border: 1px solid var(--border); border-radius: .55rem; overflow-wrap: anywhere; }
+.metrics-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,10rem),1fr)); gap: .7rem; }
+.metrics-grid > div { display: grid; gap: .2rem; padding: .8rem; border: 1px solid var(--border); border-radius: .5rem; }
+.metrics-grid dd { font-size: 1.5rem; font-weight: 650; }
+.report-rows { width: 100%; border-collapse: collapse; text-align: left; }
+.report-rows th, .report-rows td { border-bottom: 1px solid var(--border); padding: .45rem .55rem; }
+.report-scroll { max-width: 100%; overflow-x: auto; }
+.report-chart { display: grid; gap: .45rem; list-style: none; }
+.report-chart li { display: grid; grid-template-columns: minmax(3.5rem,6rem) minmax(4rem,1fr) 3rem; align-items: center; gap: .5rem; }
+.report-chart progress { width: 100%; accent-color: var(--accent); }
+@media print {
+  body:has(.operational-report) :not(:has(.operational-report, .operational-report *), .operational-report, .operational-report *) {
+    display: none !important;
+  }
+  .operational-report { border: 0; box-shadow: none; padding: 0; color: black; background: white; }
+  .operational-report button, .operational-report form, .operational-report .report-private-feedback { display: none !important; }
+  .operational-report .report-scroll { overflow: visible; }
+}

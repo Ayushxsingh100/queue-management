@@ -1,0 +1,20 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797083225916,
+      "tag": "0000_blushing_steve_rogers",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797083257801,
+      "tag": "0001_atomic_invariants",
+      "breakpoints": true
+    }
+  ]
+}

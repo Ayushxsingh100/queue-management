@@ -1,0 +1,41 @@
+name: Local application checks
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: ${{ github.event.repository.visibility == 'public' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: application
+    env:
+      CI: 'true'
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.14.0'
+      - run: npm ci
+      - run: npx --no-install playwright install --with-deps chromium
+      - run: npm run typecheck && npm run lint
+      - run: npm test && npm run test:sqlite
+      - run: npm run test:migrations
+      - run: npm run build && npm run build:worker && npm run check:artifacts
+      - run: npm run test:identity && npm run test:integration && npm run test:browser

@@ -1,0 +1,185 @@
+import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
+import { digest, Rejected } from '../identity/protocol'
+import { isConstraint } from '../identity/passkeys'
+import { query, type Query, type Store, type Value } from '../persistence/d1/store'
+import { workspaceGuard, workspaceReadGuard } from './profile'
+import { flag, id, ids, integer, invalid, nullableId, schedule, strings, text, zone } from './operations-input'
+
+const tables = { branch:'branches', staff:'operation_staff', service:'operation_services',
+  category:'operation_categories', schedule:'operation_calendars' } as const
+type Kind = keyof typeof tables
+
+function scoped(business: string, resource: string, table: string, extra = '') {
+  return query(`EXISTS(SELECT 1 FROM ${table} WHERE business_id=? AND id=? ${extra})`, business, resource)
+}
+function requireActiveList(table: string, business: string, selected: string[]) {
+  return selected.length ? query(`(SELECT count(*) FROM ${table} WHERE business_id=? AND active=1 AND id IN
+    (SELECT value FROM json_each(?)))=?`, business, JSON.stringify(selected), selected.length) : query('1')
+}
+
+export async function management(store: Store, session: Session, business: string) {
+  const scope = workspaceReadGuard(session,business,true)
+  if (!await store.first(query(`SELECT 1 WHERE ${scope.text}`, ...scope.values))) throw new Rejected(404,'workspace_unavailable')
+  return scope
+}
+
+export async function listOperations(store: Store, session: Session, business: string) {
+  const scope = await management(store,session,business)
+  const list = (select: string) => store.list<Record<string, unknown>>(query(select + ` AND ${scope.text} ORDER BY 1 LIMIT 101`,business,...scope.values))
+  const [branches,staff,services,categories,members,rules] = await Promise.all([
+    list(`SELECT b.id,b.display_name AS name,o.address,o.contact,o.time_zone AS timeZone,o.active,b.version,
+      coalesce(d.branch_id=b.id,0) AS isDefault FROM operation_branches o JOIN branches b USING(business_id,id)
+      LEFT JOIN operation_defaults d ON d.business_id=o.business_id WHERE o.business_id=?`),
+    list(`SELECT s.id,s.name,s.designation,s.bio,s.skills,s.specialisations,s.user_id AS userId,s.active,s.version,
+      (SELECT json_group_array(branch_id) FROM operation_staff_branches a WHERE a.business_id=s.business_id AND a.staff_id=s.id) AS branchIds
+      FROM operation_staff s WHERE s.business_id=?`),
+    list(`SELECT s.id,s.name,s.description,s.category_id AS categoryId,s.mode,s.duration_minutes AS durationMinutes,
+      s.before_minutes AS beforeMinutes,s.after_minutes AS afterMinutes,s.price_minor AS priceMinor,s.currency,s.daily_limit AS dailyLimit,
+      s.notice_minutes AS noticeMinutes,s.advance_minutes AS advanceMinutes,s.instructions,s.questions,s.active,s.version,
+      s.queue_priority AS queuePriority,
+      (SELECT json_group_array(branch_id) FROM operation_service_branches a WHERE a.business_id=s.business_id AND a.service_id=s.id) AS branchIds,
+      (SELECT json_group_array(staff_id) FROM operation_service_staff a WHERE a.business_id=s.business_id AND a.service_id=s.id) AS staffIds
+      FROM operation_services s WHERE s.business_id=?`),
+    list('SELECT id,name,active,version FROM operation_categories WHERE business_id=?'),
+    list(`SELECT m.user_id AS userId,p.login_name AS loginName FROM memberships m JOIN users u ON u.id=m.user_id
+      JOIN account_profiles p ON p.user_id=m.user_id WHERE m.business_id=? AND m.status='active' AND u.status='active'`),
+    list(`SELECT id,scope,coalesce(branch_id,staff_id,'') AS scopeId,week,overrides,blocked,version FROM operation_calendars WHERE business_id=?`),
+  ])
+  const decode = (rows: Record<string, unknown>[], json: string[] = [], flags: string[] = []) => rows.map(row => {
+    const output = { ...row }
+    for (const key of json) output[key] = JSON.parse(String(row[key]))
+    for (const key of flags) output[key] = Boolean(row[key])
+    return output
+  })
+  return {
+    canManage: true, branches: decode(branches,[],['active','isDefault']),
+    staff: decode(staff,['branchIds','skills','specialisations'],['active']),
+    services: decode(services,['branchIds','staffIds','questions'],['active']),
+    categories: decode(categories,[],['active']), members, rules: decode(rules,['week','overrides','blocked']),
+  }
+}
+
+export async function changeOperations(store: Store, session: Session, business: string, input: Record<string, unknown>, key?: string) {
+  requireFresh(session)
+  await management(store,session,business)
+  const rawKind = input.kind
+  if (typeof rawKind !== 'string' || !Object.hasOwn(tables,rawKind)) return invalid()
+  const kind = rawKind as Kind
+  if (key !== undefined && !/^[a-zA-Z0-9-]{16,64}$/.test(key)) return invalid()
+  const fingerprint = key ? await digest(JSON.stringify(input)) : ''
+  const existing = input.id !== undefined
+  const resource = existing ? id(input.id) : crypto.randomUUID()
+  const table = tables[kind]
+  const writeScope = workspaceGuard(session,business,'manager')
+  const checks = [writeScope]
+  const receiptKey = [business,session.userId,key ?? ''] as const
+  if (key) checks.push(query('NOT EXISTS(SELECT 1 FROM operation_receipts WHERE business_id=? AND actor_id=? AND request_key=?)',...receiptKey))
+  if (existing) checks.push(scoped(business, resource, table, 'AND version=' + integer(input.version,1,1_000_000)))
+  else if (kind !== 'branch' && kind !== 'schedule') {
+    checks.push(query(`(SELECT count(*) FROM ${table} WHERE business_id=?)<50`,business))
+  }
+  let commands: (gate: Query) => Query[]
+  const entity = (columns: Record<string, Value>, gate: Query) => {
+    const keys = Object.keys(columns)
+    const entries = Object.values(columns)
+    return existing
+      ? query(`UPDATE ${table} SET ${keys.map(key=>key+'=?').join(',')},version=version+1
+        WHERE business_id=? AND id=? AND ${gate.text}`,...entries,business,resource,...gate.values)
+      : query(`INSERT INTO ${table} (business_id,id,${keys.join(',')})
+        SELECT ?,?,${keys.map(()=>'?').join(',')} WHERE ${gate.text}`,business,resource,...entries,...gate.values)
+  }
+  const associate = (name: string, owner: string, field: string, selected: string[], gate: Query) => [
+    ...(existing ? [query(`DELETE FROM ${name} WHERE business_id=? AND ${owner}=? AND ${gate.text}`,business,resource,...gate.values)] : []),
+    query(`INSERT INTO ${name}(business_id,${owner},${field}) SELECT ?,?,value FROM json_each(?) WHERE ${gate.text}`,
+      business,resource,JSON.stringify(selected),...gate.values),
+  ]
+  switch (kind) {
+    case 'branch': {
+      const name = text(input.name,80,true), address = text(input.address,220), contact = text(input.contact,90)
+      const timeZone = zone(input.timeZone), active = flag(input.active), makeDefault = flag(input.isDefault)
+      if (!active && makeDefault) return invalid()
+      if (!existing) checks.push(query('16>(SELECT count(*) FROM branches WHERE business_id=?)',business))
+      if (!active) checks.push(query('NOT EXISTS(SELECT 1 FROM operation_defaults WHERE business_id=? AND branch_id=?)',business,resource))
+      commands = gate => [
+        entity({display_name:name},gate),
+        query(`INSERT INTO operation_branches(business_id,id,address,contact,time_zone,active) SELECT ?,?,?,?,?,? WHERE ${gate.text}
+          ON CONFLICT(business_id,id) DO UPDATE SET address=excluded.address,contact=excluded.contact,time_zone=excluded.time_zone,active=excluded.active`,
+          business,resource,address,contact,timeZone,active,...gate.values),
+        ...(active ? [query(`INSERT INTO operation_defaults SELECT ?,? WHERE ${gate.text}
+          ON CONFLICT(business_id) DO UPDATE SET branch_id=excluded.branch_id WHERE ?=1`,
+          business,resource,...gate.values,makeDefault)] : []),
+      ]
+      break
+    }
+    case 'category': {
+      const fields = {name:text(input.name,80,true),active:flag(input.active)}
+      commands = gate => [entity(fields,gate)]
+      break
+    }
+    case 'staff': {
+      const assigned = ids(input.branchIds)
+      const user = nullableId(input.userId)
+      if (user) checks.push(query(`EXISTS(SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id
+        WHERE m.business_id=? AND m.user_id=? AND m.status='active' AND u.status='active')`,business,user))
+      checks.push(requireActiveList('operation_branches',business,assigned))
+      const fields = {user_id:user,name:text(input.name,80,true),designation:text(input.designation,80),
+        bio:text(input.bio,600),skills:strings(input.skills,16,50),specialisations:strings(input.specialisations,16,50),active:flag(input.active)}
+      commands = gate => [entity(fields,gate),...associate('operation_staff_branches','staff_id','branch_id',assigned,gate)]
+      break
+    }
+    case 'service': {
+      const branchIds = ids(input.branchIds), staffIds = ids(input.staffIds), categoryId = nullableId(input.categoryId)
+      checks.push(requireActiveList('operation_branches',business,branchIds),requireActiveList('operation_staff',business,staffIds))
+      if (categoryId) checks.push(scoped(business,categoryId,'operation_categories','AND active=1'))
+      if (staffIds.length) checks.push(query(`NOT EXISTS(SELECT 1 FROM json_each(?) selected WHERE NOT EXISTS(
+        SELECT 1 FROM operation_staff_branches sb WHERE sb.business_id=? AND sb.staff_id=selected.value
+          AND sb.branch_id IN(SELECT value FROM json_each(?))))`,JSON.stringify(staffIds),business,JSON.stringify(branchIds)))
+      const mode = input.mode
+      if (mode !== 'appointment' && mode !== 'walk-in' && mode !== 'hybrid') return invalid()
+      const currency = text(input.currency,3,true).toUpperCase()
+      if (!/^[A-Z]{3}$/.test(currency)) return invalid()
+      const notice = integer(input.noticeMinutes,0,43200)
+      const fields = {category_id:categoryId,name:text(input.name,80,true),description:text(input.description,600),mode,
+        duration_minutes:integer(input.durationMinutes,5,480),before_minutes:integer(input.beforeMinutes,0,120),
+        after_minutes:integer(input.afterMinutes,0,120),price_minor:integer(input.priceMinor,0,100_000_000),currency,
+        daily_limit:input.dailyLimit == null ? null : integer(input.dailyLimit,1,1000),notice_minutes:notice,
+        advance_minutes:integer(input.advanceMinutes,notice+1,525600),instructions:text(input.instructions,600),
+        questions:strings(input.questions,10,180),active:flag(input.active),
+        ...(input.queuePriority===undefined ? {} : {queue_priority:integer(input.queuePriority,0,3)})}
+      commands = gate => [entity(fields,gate),...associate('operation_service_branches','service_id','branch_id',branchIds,gate),
+        ...associate('operation_service_staff','service_id','staff_id',staffIds,gate)]
+      break
+    }
+    case 'schedule': {
+      const scope = input.scope
+      if (scope !== 'business' && scope !== 'branch' && scope !== 'staff') return invalid()
+      const scopeId = scope === 'business' ? null : id(input.scopeId)
+      if (scope === 'branch' && scopeId) checks.push(scoped(business,scopeId,'operation_branches'))
+      if (scope === 'staff' && scopeId) checks.push(scoped(business,scopeId,'operation_staff'))
+      const [week,overrides,blocked] = schedule(input)
+      commands = gate => [entity({scope,branch_id:scope==='branch'?scopeId:null,staff_id:scope==='staff'?scopeId:null,
+        week,overrides,blocked},gate)]
+    }
+  }
+  try {
+    const done = await guardedWrite(store,{type:'operations.'+kind+'.saved',actor:session.userId,business},
+      and(...checks),gate=>[
+        ...commands(gate),
+        ...(key ? [query(`INSERT INTO operation_receipts SELECT ?,?,?,?,?,${DB_NOW} WHERE ${gate.text}`,
+          ...receiptKey,fingerprint,resource,...gate.values)] : []),
+      ])
+    if (!done && key) {
+      const prior = await store.first<{resource_id:string;fingerprint:string}>(query(`
+        SELECT resource_id,fingerprint FROM operation_receipts WHERE business_id=? AND actor_id=? AND request_key=?
+          AND ${writeScope.text}`,...receiptKey,...writeScope.values))
+      if (prior?.fingerprint === fingerprint) return {id:prior.resource_id}
+    }
+    if (!done) throw new Rejected(409,'operation_conflict')
+    return {id:resource}
+  } catch (error) {
+    if (isConstraint(error,'UNIQUE constraint failed') || isConstraint(error,'FOREIGN KEY constraint failed')) {
+      throw new Rejected(409,'operation_conflict')
+    }
+    throw error
+  }
+}

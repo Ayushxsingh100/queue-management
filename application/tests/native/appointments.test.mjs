@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict'
+import { fork } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+
+const directory = new URL('../../migrations/', import.meta.url)
+const migrations = readdirSync(directory).filter(name => /^000[1-6]_.*\.sql$/.test(name)).sort()
+const minute = 60_000
+const day = Date.UTC(2027, 0, 4)
+const bookingSql = `
+  INSERT INTO appointments (business_id,id,branch_id,service_id,staff_id,starts_at,ends_at,occupied_from,occupied_to,
+    local_day,status,customer_name,contact,notes,answers_json,guest_digest,created_at)
+  VALUES(?,?,?,'service',?,?,?,?,?,'2027-01-04','confirmed','Synthetic customer','','','{}',?,0)
+  RETURNING id`
+
+function appointment(business, id, branch, staff, start) {
+  const time = day + start * minute
+  return [business,id,branch,staff,time,time + 30 * minute,time - 5 * minute,time + 35 * minute,'x'.repeat(43)]
+}
+
+function fresh(t) {
+  const parent = resolve(tmpdir())
+  const path = mkdtempSync(join(parent, 'queue-appointments-native-'))
+  assert.equal(resolve(path, '..'), parent)
+  const file = join(path, 'test.sqlite')
+  const db = new DatabaseSync(file)
+  db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=10000')
+  t.after(() => { db.close(); rmSync(path, { recursive: true, force: true }) })
+  db.exec('BEGIN; ' + migrations.map(name => readFileSync(new URL(name, directory), 'utf8')).join('\n') + '\nCOMMIT;')
+  db.exec(`
+    INSERT INTO businesses VALUES('alpha','alpha-native','active'),('beta','beta-native','active');
+    INSERT INTO business_profiles VALUES('alpha','{}',1,1,0),('beta','{}',1,1,0);
+    INSERT INTO branches(business_id,id,display_name) VALUES
+      ('alpha','east','East'),('alpha','west','West'),('beta','east','East');
+    INSERT INTO operation_staff(business_id,id,name,designation,bio,skills,specialisations,active) VALUES
+      ('alpha','shared','Shared staff','','','[]','[]',1),('alpha','other','Other staff','','','[]','[]',1),
+      ('beta','shared','Tenant staff','','','[]','[]',1);
+    INSERT INTO operation_services (business_id,id,name,description,mode,duration_minutes,before_minutes,after_minutes,
+      price_minor,currency,notice_minutes,advance_minutes,instructions,questions,active) VALUES
+      ('alpha','service','Synthetic service','','hybrid',30,5,5,0,'USD',0,1440,'','[]',1),
+      ('beta','service','Synthetic service','','hybrid',30,5,5,0,'USD',0,1440,'','[]',1);
+    INSERT INTO operation_staff_branches VALUES
+      ('alpha','shared','east'),('alpha','shared','west'),('alpha','other','east'),('beta','shared','east');
+    INSERT INTO operation_service_staff VALUES
+      ('alpha','service','shared'),('alpha','service','other'),('beta','service','shared');
+    INSERT INTO operation_service_branches VALUES
+      ('alpha','service','east'),('alpha','service','west'),('beta','service','east');
+  `)
+  return { db, file }
+}
+
+async function runIndependent(file, commands) {
+  const workers = commands.map(command => {
+    const child = fork(new URL('./connection-worker.mjs', import.meta.url), [file], { silent: true })
+    child.stderr.resume()
+    child.stdout.resume()
+    const exit = once(child, 'exit')
+    const message = () => Promise.race([once(child, 'message').then(([data]) => data),
+      exit.then(([code]) => { throw new Error('SQLite child exited early with ' + code) })])
+    return { child, exit, ready: message(), message, command }
+  })
+  try {
+    await Promise.all(workers.map(worker => worker.ready))
+    return await Promise.all(workers.map(worker => {
+      const result = worker.message()
+      worker.child.send(worker.command)
+      return result
+    }))
+  } finally {
+    for (const { child } of workers) if (child.connected) child.disconnect()
+    await Promise.all(workers.map(worker => worker.exit))
+  }
+}
+
+test('shipping appointment migration fences buffered insert and update conflicts across branches', t => {
+  const { db } = fresh(t)
+  const book = (...args) => db.prepare(bookingSql).get(...appointment(...args))
+  book('alpha','first','east','shared',600)
+  assert.throws(() => book('alpha','overlap','west','shared',635), /appointment_overlap/)
+  book('alpha','adjacent','west','shared',640)
+  book('beta','same-time','east','shared',600)
+  assert.throws(() => book('alpha','foreign-staff','east','beta-staff',600), /appointment_unavailable/)
+  assert.throws(() => db.prepare(`
+    UPDATE appointments SET starts_at=starts_at-10*60000,ends_at=ends_at-10*60000,
+      occupied_from=occupied_from-10*60000,occupied_to=occupied_to-10*60000,version=version+1
+    WHERE business_id='alpha' AND id='adjacent'`).run(), /appointment_overlap/)
+  assert.equal(db.prepare("SELECT starts_at FROM appointments WHERE business_id='alpha' AND id='adjacent'").get().starts_at, day + 640 * minute)
+  assert.throws(() => db.exec("UPDATE appointments SET id='different',version=version+1 WHERE business_id='alpha' AND id='first'"), /appointment_identity_immutable/)
+  assert.throws(() => db.exec("UPDATE appointments SET status='completed',version=version+1 WHERE business_id='alpha' AND id='first'"), /appointment_transition_invalid/)
+  assert.throws(() => db.exec("INSERT INTO booking_receipts VALUES('beta','wrong','digest','first')"), /FOREIGN KEY/i)
+  assert.equal(db.prepare('SELECT version FROM foundation_config').get().version,6)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+})
+
+test('branch-day quota includes completed demand and releases a cancelled slot; schedule revision tracks changes', t => {
+  const { db } = fresh(t)
+  const book = (...args) => db.prepare(bookingSql).get(...appointment(...args))
+  const revision = () => db.prepare("SELECT version FROM business_schedule_revision WHERE business_id='alpha'").get().version
+  const before = revision()
+  db.exec("UPDATE operation_services SET daily_limit=1 WHERE business_id='alpha' AND id='service'")
+  assert.ok(revision() > before)
+  book('alpha','first','east','shared',600)
+  assert.throws(() => book('alpha','capped','east','other',700), /appointment_daily_limit/)
+  book('alpha','elsewhere','west','shared',700)
+  db.exec("UPDATE appointments SET status='cancelled',version=version+1 WHERE business_id='alpha' AND id='first'")
+  book('alpha','second','east','other',700)
+  for (const status of ['checked-in','waiting','serving','completed']) {
+    db.prepare("UPDATE appointments SET status=?,version=version+1 WHERE business_id='alpha' AND id='second'").run(status)
+  }
+  assert.throws(() => book('alpha','after-completion','east','other',800), /appointment_daily_limit/)
+  const afterBooking = revision()
+  db.exec("UPDATE businesses SET status='suspended' WHERE id='alpha'")
+  assert.ok(revision() > afterBooking)
+  assert.throws(() => book('alpha','suspended','west','shared',900), /appointment_unavailable/)
+})
+
+test('independent SQLite connections order booking versus reschedule and release rejected writes', { timeout: 30_000 }, async t => {
+  const { db, file } = fresh(t)
+  db.prepare(bookingSql).get(...appointment('alpha','reschedule','west','shared',760))
+  const target = day + 600 * minute
+  const results = await runIndependent(file, [
+    { query: bookingSql, params: appointment('alpha','insert','east','shared',600) },
+    { query: `UPDATE appointments SET starts_at=?,ends_at=?,occupied_from=?,occupied_to=?,version=version+1
+      WHERE business_id='alpha' AND id='reschedule' RETURNING id`,
+      params: [target,target+30*minute,target-5*minute,target+35*minute] },
+  ])
+  assert.equal(results.filter(result => result.ok).length,1)
+  assert.match(results.find(result => !result.ok).message,/appointment_overlap/)
+  const moved = db.prepare("SELECT starts_at,version FROM appointments WHERE business_id='alpha' AND id='reschedule'").get()
+  assert.equal(moved.starts_at,results[1].ok ? target : day + 760 * minute)
+  assert.equal(moved.version,results[1].ok ? 2 : 1)
+})

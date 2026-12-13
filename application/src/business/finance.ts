@@ -171,7 +171,8 @@ export async function guestFinance(store: Store, visit: 'appointment' | 'walk-in
       coalesce((SELECT state FROM finance_evidence_events WHERE business_id=e.business_id AND evidence_id=e.id ORDER BY version DESC LIMIT 1),
         'submitted') AS state
       FROM finance_attempts a JOIN finance_evidence e ON e.business_id=a.business_id AND e.attempt_id=a.id
-      WHERE a.business_id=? AND a.obligation_id=? ORDER BY a.id LIMIT 32`,businessId,target)),
+      JOIN finance_commands c ON c.business_id=a.business_id AND c.id=a.id
+      WHERE a.business_id=? AND a.obligation_id=? AND c.action='customer-claim' ORDER BY c.at DESC,a.id LIMIT 32`,businessId,target)),
   }
   const method = choice(command.data.method,['upi','bank'])
   const amount = integer(command.data.amount,1,moneyLimit)
@@ -205,7 +206,9 @@ export async function financeDesk(store: Store, session: Session, business: stri
     coalesce((SELECT state FROM finance_evidence_events WHERE business_id=e.business_id AND evidence_id=e.id ORDER BY version DESC LIMIT 1),
       'submitted') AS state
     FROM finance_attempts a JOIN finance_evidence e ON e.business_id=a.business_id AND e.attempt_id=a.id
-    LEFT JOIN finance_destinations d ON d.business_id=a.business_id AND d.version=a.destination_version ${matches('a')} LIMIT 32`,...scope))
+    LEFT JOIN finance_destinations d ON d.business_id=a.business_id AND d.version=a.destination_version
+    JOIN finance_commands c ON c.business_id=a.business_id AND c.id=a.id
+    ${matches('a')} ORDER BY state NOT IN ('submitted','under-review'),c.at DESC,a.id LIMIT 64`,...scope))
   const refunds = await store.list(query(`SELECT r.id,r.amount_minor AS amountMinor,r.state,r.version
     FROM finance_refunds r ${matches('r')} LIMIT 50`,...scope))
   const ledger = await store.list(query(`SELECT l.id,l.kind,l.amount_minor AS amountMinor,l.posted_at AS postedAt,c.reason

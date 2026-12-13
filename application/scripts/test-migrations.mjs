@@ -124,6 +124,14 @@ try {
     assert.equal(select('SELECT count(*) AS count FROM '+table)[0].count,0)
   }
   console.log('Local D1 v18 to v21 upgrade preserved the tenant, passed foreign_key_check and did not invent historical payments.')
+  for (const migration of ['0022_financial_hardening.sql','0023_invoice_draft_revisions.sql']) {
+    copyFileSync(join('migrations',migration),join(migrations,migration))
+  }
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version,23)
+  assert.deepEqual(select('PRAGMA foreign_key_check'),[])
+  assert.deepEqual(select("SELECT id FROM businesses WHERE id='upgrade-tenant'"),[{id:'upgrade-tenant'}])
+  console.log('Local D1 v21 to v23 upgrade preserved the tenant and passed foreign_key_check.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

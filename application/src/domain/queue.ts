@@ -173,15 +173,18 @@ function simulate(input: QueueInput, horizon: number, factor: number, limit: num
   }))
   const staff = input.staff.map(member => ({
     ...member, working: ordered(member.working), blocked: ordered(member.blocked ?? []), free: input.now,
-    eligible: candidates.filter(candidate => compatible(candidate.entry, member)).map(candidate => ({ ...candidate, fit: Infinity })),
+    eligible: candidates.filter(candidate => compatible(candidate.entry, member)).map(candidate => ({ ...candidate, fit: -Infinity })),
   }))
   const served = new Map<string, number>()
   function refreshFits(member: typeof staff[number]) {
+    let changed = false
     for (const candidate of member.eligible) {
-      candidate.fit = served.has(candidate.entry.id) ? Infinity :
-        earliestFit(member.working, member.blocked, Math.max(member.free, candidate.earliest), candidate.length, horizon)
+      if (candidate.fit >= member.free || served.has(candidate.entry.id)) continue
+      candidate.fit = earliestFit(member.working, member.blocked,
+        Math.max(member.free, candidate.earliest), candidate.length, horizon)
+      changed = true
     }
-    member.eligible.sort((a,b) => a.fit-b.fit)
+    if (changed) member.eligible.sort((a,b) => a.fit-b.fit)
   }
   for (const member of staff) refreshFits(member)
   let streak = input.appointmentStreak ?? 0

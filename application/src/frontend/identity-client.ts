@@ -36,6 +36,7 @@ export const messages: Readonly<Record<string, string>> = {
   synthetic_reference_required: 'Use a synthetic reference starting with DEMO-.',
   synthetic_destination_required: 'Use a synthetic address such as demo-merchant@sandbox.invalid.',
   finance_plan_limit: 'This subscription does not allow another resource of this type.',
+  financial_claim_limit: 'You have reached the claim limit. Ask the business to review an existing claim.',
 }
 
 export function describeError(error: unknown) {

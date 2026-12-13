@@ -4,7 +4,7 @@ import { call, describeError } from './identity-client'
 import { FinanceForm, inr, type FinanceSubmit } from './payment'
 
 interface Invoice {
-  obligationId:string; stage:'draft'|'issued'; number:number|null; document:string; at:number;
+  obligationId:string; stage:'draft'|'issued'|'cancelled'|'superseded'; version:number; number:number|null; document:string; at:number;
   subtotalMinor:number; discountMinor:number; taxMinor:number; totalMinor:number; acknowledgedMinor:number;
   refundedMinor:number; outstandingMinor:number
 }
@@ -25,7 +25,7 @@ export function Invoices({ branchPath, revision, target, can, submit }: {
     }).catch((failure:unknown)=>{if (!controller.signal.aborted) setError(describeError(failure))})
     return ()=>controller.abort()
   },[branchPath,read,revision])
-  const key=(invoice:Invoice)=>invoice.obligationId+':'+invoice.stage
+  const key=(invoice:Invoice)=>invoice.obligationId+':'+invoice.stage+':'+invoice.version
   const item=rows?.find(row=>key(row)===selected)
   const doc=item ? JSON.parse(item.document) as Document : undefined
   const mutate:FinanceSubmit=(data,_endpoint,confirmation)=>submit(data,'/invoices',confirmation)
@@ -35,10 +35,11 @@ export function Invoices({ branchPath, revision, target, can, submit }: {
     {!rows && !error && read && <p role="status">Loading invoices…</p>}
     {rows?.length===0 && <p>No invoice drafts or issued documents.</p>}
     {rows?.map(row=><Button type="button" key={key(row)} onClick={()=>setSelected(key(row))}>
-      {row.stage==='issued' ? 'Invoice '+row.number : 'Draft for '+row.obligationId} · {inr(row.totalMinor)}
+      {row.stage==='issued' ? 'Invoice '+row.number : row.stage==='draft' ? 'Draft for '+row.obligationId :
+        'Revision '+row.version+' · '+row.stage+' · '+row.obligationId} · {inr(row.totalMinor)}
     </Button>)}
     {item && doc && <article className="panel finance-print">
-      <h4>{item.stage==='issued' ? 'Invoice '+item.number : 'Invoice draft'}</h4>
+      <h4>{item.stage==='issued' ? 'Invoice '+item.number : 'Invoice revision '+item.version+' · '+item.stage}</h4>
       <p>Synthetic service invoice</p><p>{doc.business} · {new Date(item.at).toLocaleDateString()}</p>
       <p>Customer {doc.customer}</p><p>{doc.service} · Quantity {doc.quantity} · Unit price {inr(doc.unitMinor)}</p>
       <dl className="finance-metrics">
@@ -52,16 +53,23 @@ export function Invoices({ branchPath, revision, target, can, submit }: {
       </dl>
       {item.stage==='issued' && <Button type="button" onClick={()=>window.print()}>Print or save as PDF</Button>}
       {item.stage==='draft' && can('invoice.issue') && <FinanceForm submit={mutate}
-        action={f=>({stage:'issued',target:item.obligationId,reason:f.get('reason')})} label="Issue synthetic invoice"
+        action={f=>({stage:'issued',target:item.obligationId,version:item.version,reason:f.get('reason')})} label="Issue synthetic invoice"
         confirmation="Issue this invoice with an immutable reference and totals?">
         <Input id="issue-invoice-reason" label="Invoice issuance reason" name="reason" required minLength={3} />
+      </FinanceForm>}
+      {item.stage==='draft' && can('invoice.issue') && <FinanceForm submit={mutate}
+        action={f=>({stage:'cancelled',target:item.obligationId,version:item.version,reason:f.get('reason')})}
+        label="Cancel draft revision" confirmation="Cancel this draft and retain its history?">
+        <Input id="cancel-invoice-reason" label="Cancellation reason" name="reason" required minLength={3} />
       </FinanceForm>}
     </article>}
     {can('invoice.issue') && <section className="panel">
       <h4>Draft an invoice</h4>
-      <FinanceForm submit={mutate} action={f=>({stage:'draft',target:f.get('target'),discount:Number(f.get('discount')),
+      <FinanceForm submit={mutate} action={f=>({stage:'draft',target:f.get('target'),version:Number(f.get('version')),discount:Number(f.get('discount')),
         taxBps:Number(f.get('tax')),reason:f.get('reason')})} label="Save invoice draft">
         <Input id="invoice-target" name="target" label="Obligation identifier" defaultValue={target} required />
+        <Input key={selected} id="invoice-revision" name="version" label="Current revision (0 for first draft)" type="number" min={0}
+          defaultValue={item?.stage==='issued' ? 0 : item?.version??0} required />
         <Input id="invoice-discount" name="discount" label="Discount (paise)" type="number" min={0} defaultValue={0} required />
         <Input id="invoice-tax" name="tax" label="Configured tax (basis points)" type="number" min={0} max={10000} defaultValue={0} required />
         <Input id="invoice-draft-reason" name="reason" label="Invoice draft reason" required minLength={3} />

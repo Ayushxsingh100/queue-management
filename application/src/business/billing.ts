@@ -12,44 +12,56 @@ export function invoiceAmounts(unit: number, quantity: number, discount: number,
 
 export async function invoiceCommand(store: Store, session: Session, business: string, key: string, data: Record<string,unknown>) {
   requireFresh(session)
-  const stage = choice(data.stage,['draft','issued'])
+  const stage = choice(data.stage,['draft','cancelled','issued'])
   const target = resource(data.target)
   const branch = query('(SELECT branch_id FROM finance_obligations WHERE business_id=? AND id=?)',business,target)
   const guard = and(financeGuard(session,business,'invoice.issue',branch,true),
     query('EXISTS(SELECT 1 FROM finance_obligations WHERE business_id=? AND id=?)',business,target))
   const discount = stage==='draft' ? integer(data.discount,0,moneyLimit) : 0
   const taxBps = stage==='draft' ? integer(data.taxBps,0,10000) : 0
+  const expected = integer(data.version ?? (stage==='draft' ? 0 : 1),0,10000)
   const command = { business,actor:session.userId,principal:session.userId,key,action:'invoice-'+stage,target,reason:reason(data.reason) }
-  return submitFinance(store,command,guard,[discount,taxBps],(id,gate)=>stage==='draft' ? [
-    query(`INSERT INTO finance_invoices
-      SELECT o.business_id,o.id,?,'draft',NULL,json_object('business',coalesce(json_extract(p.profile_json,'$.name'),b.slug),
+  return submitFinance(store,command,guard,[expected,discount,taxBps],(id,gate)=>stage==='draft' ? [
+    query(`INSERT INTO finance_invoice_draft_revisions
+      SELECT o.business_id,o.id,?,?,'draft',json_object('business',coalesce(json_extract(p.profile_json,'$.name'),b.slug),
         'customer',o.customer_name,'service',o.description,'quantity',1,'unitMinor',o.original_minor,'currency','INR'),
       o.original_minor,?,?,((o.original_minor-CAST(? AS INTEGER))*CAST(? AS INTEGER)+5000)/10000,
       o.original_minor-CAST(? AS INTEGER)+((o.original_minor-CAST(? AS INTEGER))*CAST(? AS INTEGER)+5000)/10000,${DB_NOW}
       FROM finance_obligations o JOIN business_profiles p ON p.business_id=o.business_id JOIN businesses b ON b.id=o.business_id
-      WHERE o.business_id=? AND o.id=? AND ${gate.text}`,id,discount,taxBps,discount,taxBps,discount,
+      WHERE o.business_id=? AND o.id=? AND ${gate.text}`,expected+1,id,discount,taxBps,discount,taxBps,discount,
       discount,taxBps,business,target,...gate.values),
+  ] : stage==='cancelled' ? [
+    gateStatement(`INSERT INTO finance_invoice_draft_revisions SELECT ?,?,?,?,'cancelled',
+      d.document,d.subtotal_minor,d.discount_minor,d.tax_bps,d.tax_minor,d.total_minor,${DB_NOW}
+      FROM (SELECT 1) LEFT JOIN finance_invoice_draft_revisions d ON d.business_id=? AND d.obligation_id=? AND d.version=?`,
+    [business,target,expected+1,id,business,target,expected],gate),
   ] : [
     gateStatement(`INSERT INTO finance_invoices SELECT ?,?,?,'issued',
       (SELECT coalesce(max(number),0)+1 FROM finance_invoices WHERE business_id=?),
-      (SELECT d.document FROM finance_invoices d JOIN finance_obligations o ON o.business_id=d.business_id AND o.id=d.obligation_id
-        WHERE d.business_id=? AND d.obligation_id=? AND d.stage='draft' AND o.due_minor=d.total_minor),
-      json_extract(f.document,'$.unitMinor'),f.discount_minor,f.tax_bps,f.tax_minor,f.total_minor,${DB_NOW}
-      FROM (SELECT 1) LEFT JOIN (SELECT discount_minor,tax_bps,tax_minor,total_minor,document FROM finance_invoices
-        WHERE business_id=? AND obligation_id=? AND stage='draft') f ON 1=1`,
-    [business,target,id,business,business,target,business,target],gate),
+      d.document,d.subtotal_minor,d.discount_minor,d.tax_bps,d.tax_minor,d.total_minor,${DB_NOW}
+      FROM (SELECT 1) LEFT JOIN finance_invoice_draft_revisions d ON d.business_id=? AND d.obligation_id=? AND d.version=? AND d.state='draft'
+        AND d.version=(SELECT max(version) FROM finance_invoice_draft_revisions WHERE business_id=d.business_id AND obligation_id=d.obligation_id)`,
+    [business,target,id,business,business,target,expected],gate),
   ])
 }
 
 export async function invoices(store: Store, session: Session, business: string, branch: string, target?: string) {
   const guard = financeGuard(session,business,'invoice.read',query('?',branch))
   if (!(await store.first(query('SELECT 1 WHERE '+guard.text,...guard.values)))) throw new Rejected(404,'financial_resource_unavailable')
-  return store.list(query(`SELECT i.obligation_id AS obligationId,i.stage,i.number,i.document,i.at,i.subtotal_minor AS subtotalMinor,
+  return store.list(query(`WITH documents AS (
+    SELECT business_id,obligation_id,'issued' AS stage,number,document,at,subtotal_minor,discount_minor,tax_bps,tax_minor,total_minor,0 AS version
+      FROM finance_invoices WHERE business_id=? AND stage='issued'
+    UNION ALL
+    SELECT r.business_id,r.obligation_id,CASE WHEN r.state='cancelled' THEN 'cancelled' WHEN EXISTS (
+      SELECT 1 FROM finance_invoice_draft_revisions n WHERE n.business_id=r.business_id AND n.obligation_id=r.obligation_id AND n.version>r.version)
+      THEN 'superseded' ELSE 'draft' END,NULL,r.document,r.at,r.subtotal_minor,r.discount_minor,r.tax_bps,r.tax_minor,r.total_minor,r.version
+      FROM finance_invoice_draft_revisions r WHERE r.business_id=?)
+    SELECT i.obligation_id AS obligationId,i.stage,i.version,i.number,i.document,i.at,i.subtotal_minor AS subtotalMinor,
     i.discount_minor AS discountMinor,i.tax_bps AS taxBps,i.tax_minor AS taxMinor,i.total_minor AS totalMinor,
     o.settled_minor AS acknowledgedMinor,o.refunded_minor AS refundedMinor,o.due_minor-o.settled_minor AS outstandingMinor
-    FROM finance_invoices i JOIN finance_obligations o ON o.business_id=i.business_id AND o.id=i.obligation_id
+    FROM documents i JOIN finance_obligations o ON o.business_id=i.business_id AND o.id=i.obligation_id
     WHERE i.business_id=? AND o.branch_id=? AND (? IS NULL OR i.obligation_id=?) AND ${guard.text}
-    ORDER BY i.number DESC,i.at DESC LIMIT 50`,business,branch,target??null,target??null,...guard.values))
+    ORDER BY i.number DESC,i.at DESC,i.version DESC LIMIT 50`,business,business,business,branch,target??null,target??null,...guard.values))
 }
 
 const subscriptionStates = ['trial','active','renewal-pending','grace-period','past-due','suspended','cancelled','expired'] as const

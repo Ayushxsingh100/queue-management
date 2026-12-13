@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { fork, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -261,6 +262,16 @@ test('synthetic backup verifies an isolated restore, history preservation, upgra
     assert.notEqual(replica.prepare("SELECT epoch FROM queue_lanes WHERE business_id='alpha' AND id='front'").get().epoch,'epoch-alpha-front')
     assert.equal(replica.prepare("SELECT status FROM queue_entries WHERE id='restore-visitor'").get().status,'waiting')
   } finally {replica.close()}
+  const checkpoint=resolve(file,'..','independent-authority.json')
+  const checkpointData=JSON.stringify({trustedCredentialIds:[],trustedMemberships:[]})
+  writeFileSync(checkpoint,checkpointData)
+  const verified=createHash('sha256').update(checkpointData).digest('hex')
+  const rehearsal=spawnSync(process.execPath,['scripts/rehearse-restore-cutover.mjs',restored,checkpoint,verified],{encoding:'utf8'})
+  assert.equal(rehearsal.status,0,rehearsal.stderr)
+  const resultCounts=JSON.parse(rehearsal.stdout)
+  assert.equal(resultCounts.quarantined,true)
+  assert.equal(resultCounts.credentialsNeedingRevalidation,1)
+  assert.equal(resultCounts.membershipsNeedingRevalidation,1)
 })
 
 test('publication watermark acknowledges a committed prefix without rewriting event rows', t=>{
@@ -458,4 +469,102 @@ test('transaction failure rolls back command, reference reservation, receipt, an
   assert.throws(()=>db.exec(`INSERT INTO finance_attempts VALUES('beta','proof-fixture','a-paid-a','bank',NULL,100)`),/FOREIGN KEY/)
   db.exec("UPDATE appointments SET status='cancelled',version=version+1 WHERE business_id='alpha' AND id='paid-a'")
   assert.equal(balances()[0][0],0)
+})
+
+test('guest evidence budgets serialize and leave merchant cash recording available', async t=>{
+  const {db,file,command,balances}=financeFixture(t)
+  db.exec(`CREATE TRIGGER guest_fixture_evidence AFTER INSERT ON finance_attempts
+    WHEN NEW.id LIKE 'guest-%'
+    BEGIN INSERT INTO finance_evidence VALUES(NEW.business_id,NEW.id,NEW.id,'DEMO-'||NEW.id,'customer-claim'); END;`)
+  const now=Date.now()
+  const guest=id=>{
+    db.prepare("INSERT INTO finance_commands VALUES('alpha',?,NULL,'guest:a-paid-a',?,'fixture','customer-claim','a-paid-a','Synthetic claim',?,'[]')")
+      .run(id,id,now)
+    return {query:"INSERT INTO finance_attempts VALUES('alpha',?,'a-paid-a','bank',NULL,100) RETURNING id",params:[id]}
+  }
+  const results=await concurrent(file,Array.from({length:6},(_,i)=>guest('guest-'+i)))
+  assert.equal(results.filter(result=>result.ok).length,4)
+  assert.ok(results.filter(result=>!result.ok).every(result=>/finance_guest_budget/.test(result.message)))
+  const [rejected]=results.flatMap(result=>result.rows ?? [])
+  command('reject-guest')
+  db.prepare("INSERT INTO finance_evidence_events VALUES('alpha','reject-guest',?,1,'rejected')").run(rejected.id)
+  const replacement=guest('guest-replacement')
+  assert.equal(db.prepare(replacement.query).get(...replacement.params).id,'guest-replacement')
+  command('cash-receipt-proof')
+  db.exec(`BEGIN;
+    INSERT INTO finance_attempts VALUES('alpha','cash-receipt-proof','a-paid-a','cash',NULL,2500);
+    INSERT INTO finance_evidence VALUES('alpha','cash-receipt-proof','cash-receipt-proof','DEMO-CASH','merchant-claim');
+    INSERT INTO finance_evidence_events VALUES('alpha','cash-receipt-proof','cash-receipt-proof',1,'merchant-acknowledged');
+    COMMIT;`)
+  assert.deepEqual(balances()[0],[10000,2500,0])
+  assert.equal(db.prepare("SELECT count(*) AS n FROM finance_evidence WHERE source='customer-claim'").get().n,5)
+})
+
+test('invoice supersession and cancellation preserve revisions, while issuance requires the latest draft', t=>{
+  const {db,command}=financeFixture(t)
+  const append=db.prepare(`INSERT INTO finance_invoice_draft_revisions VALUES(
+    'alpha','a-paid-a',?,?,?,'{"unitMinor":10000}',10000,?,0,0,10000-?,1)`)
+  const issue=db.prepare(`INSERT INTO finance_invoices
+    SELECT business_id,obligation_id,?,'issued',1,document,subtotal_minor,discount_minor,tax_bps,tax_minor,total_minor,2
+    FROM finance_invoice_draft_revisions WHERE business_id='alpha' AND obligation_id='a-paid-a' AND version=?`)
+  for (const [v,cmd,state,discount] of [[1,'draft-v1','draft',100],[2,'cancel-v1','cancelled',100],[3,'draft-v3','draft',0]]) {
+    command(cmd);append.run(v,cmd,state,discount,discount)
+  }
+  command('revision-issue')
+  assert.throws(()=>issue.run('revision-issue',1),/finance_invalid_target/)
+  assert.throws(()=>issue.run('revision-issue',2),/finance_invalid_target/)
+  assert.equal(issue.run('revision-issue',3).changes,1)
+  command('draft-after-issue')
+  assert.throws(()=>append.run(4,'draft-after-issue','draft',0,0),/finance_transition/)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM finance_invoice_draft_revisions').get().n,3)
+})
+
+test('moving an appointment to a full plan day preserves the original reservation', t=>{
+  const {db,command}=financeFixture(t)
+  const now=Date.now()
+  command('tight-plan')
+  command('tight-period')
+  db.exec("INSERT INTO platform_plan_versions VALUES('alpha','tight','tight-plan','Demo Tight','Synthetic','monthly',0,1,4,4,4,1,1,1,0)")
+  db.prepare("INSERT INTO platform_subscription_periods VALUES('alpha',1,'tight-period','tight',NULL,'active',?,?)").run(now,now+86400000)
+  db.exec("UPDATE appointments SET local_day='1970-01-02',version=version+1 WHERE business_id='alpha' AND id='paid-b'")
+  assert.throws(()=>db.exec("UPDATE appointments SET local_day='1970-01-02',version=version+1 WHERE business_id='alpha' AND id='paid-a'"),/finance_plan_limit/)
+  assert.equal(db.prepare("SELECT local_day FROM appointments WHERE id='paid-a'").get().local_day,'1970-01-01')
+  db.exec("UPDATE appointments SET local_day='1970-01-01',version=version+1 WHERE business_id='alpha' AND id='paid-a'")
+  db.exec("UPDATE appointments SET status='cancelled',version=version+1 WHERE business_id='alpha' AND id='paid-b'")
+  db.exec("UPDATE appointments SET local_day='1970-01-02',version=version+1 WHERE business_id='alpha' AND id='paid-a'")
+  assert.equal(db.prepare("SELECT local_day FROM appointments WHERE id='paid-a'").get().local_day,'1970-01-02')
+})
+
+test('financial attribution is fixed when a posting is made, including after CRM relinking', t=>{
+  const {db,evidence,ack,command}=financeFixture(t)
+  db.exec(`INSERT INTO crm_customers VALUES('alpha','known-a','Synthetic A','','','[]','none',0,1,0),
+    ('alpha','known-b','Synthetic B','','','[]','none',0,1,0);
+    INSERT INTO crm_visit_links VALUES('alpha','appointment','paid-a','known-a','paid-a',NULL,1);`)
+  evidence('receipt-a',2500,'DEMO-FIXED')
+  const posting=ack('posted-a','receipt-a')
+  db.prepare(posting.query).all(...posting.params)
+  db.exec("UPDATE crm_visit_links SET customer_id='known-b' WHERE business_id='alpha' AND visit_id='paid-a'")
+  command('reverse-a')
+  db.exec("INSERT INTO finance_ledger VALUES('alpha','reverse-a','a-paid-a','receipt-reversal',2500,NULL,NULL,'posted-a',2)")
+  const attribution=db.prepare('SELECT customer_id,method FROM finance_posting_attribution ORDER BY posting_id').all()
+  assert.deepEqual(attribution.map(row=>[row.customer_id,row.method]),[['known-a','bank'],['known-a','bank']])
+  assert.throws(()=>db.exec("UPDATE finance_posting_attribution SET customer_id='known-b'"),/finance_immutable/)
+})
+
+test('independent creation and rescheduling compete for one destination-day entitlement', async t=>{
+  const {db,file,command}=financeFixture(t)
+  const now=Date.now()
+  command('race-plan')
+  command('race-period')
+  db.exec("INSERT INTO platform_plan_versions VALUES('alpha','race','race-plan','Demo Race','Synthetic','monthly',0,1,4,4,4,1,1,1,0)")
+  db.prepare("INSERT INTO platform_subscription_periods VALUES('alpha',1,'race-period','race',NULL,'active',?,?)").run(now,now+86400000)
+  const result=await concurrent(file,[
+    {query:`UPDATE appointments SET local_day='1970-01-02',version=version+1
+      WHERE business_id='alpha' AND id='paid-a' RETURNING id`,params:[]},
+    {query:`INSERT INTO appointments VALUES('alpha','new-concurrent','main','service','shared',4000000,6000000,4000000,6000000,
+      '1970-01-02','confirmed','Synthetic race','','','{}',?,0,1) RETURNING id`,params:[guestDigest]},
+  ])
+  assert.equal(result.filter(outcome=>outcome.ok).length,1)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM appointments WHERE local_day='1970-01-02'").get().n,1)
+  if(!result[0].ok) assert.equal(db.prepare("SELECT local_day FROM appointments WHERE id='paid-a'").get().local_day,'1970-01-01')
 })

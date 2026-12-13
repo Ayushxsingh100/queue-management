@@ -94,6 +94,9 @@ export async function submitFinance(store: Store, command: Command, guard: Query
     if (recorded.fingerprint !== fingerprint) throw new Rejected(409,'financial_command_conflict')
     return { id: recorded.id, replayed: true }
   } catch (error) {
+    if (error instanceof Error && error.message.includes('finance_guest_budget')) {
+      throw new Rejected(429,'financial_claim_limit')
+    }
     if (error instanceof Error && /(?:constraint|finance_(?:transition|refund_bound|invalid_reversal|attempt_bound|plan_limit|invalid_target))/i.test(error.message)) {
       throw new Rejected(409,'financial_state_conflict')
     }

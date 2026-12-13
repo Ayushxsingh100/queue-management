@@ -41,16 +41,9 @@ export async function financialReport(store: Store, session: Session, business: 
   business,branch,start,end,...guard.values,rowLimit+1),
     query(
     `SELECT l.kind,l.amount_minor AS amount,o.branch_id AS branch,o.service_id AS service,
-      CASE WHEN q.staff_id IS NOT NULL THEN q.staff_id WHEN a.status='completed' THEN a.staff_id END AS staff,
-      c.customer_id AS customer,t.method
+      d.staff_id AS staff,d.customer_id AS customer,d.method
       FROM finance_ledger l JOIN finance_obligations o ON o.business_id=l.business_id AND o.id=l.obligation_id
-      LEFT JOIN queue_entries q ON q.business_id=o.business_id AND q.id=o.queue_id
-      LEFT JOIN appointments a ON a.business_id=o.business_id AND a.id=o.appointment_id
-      LEFT JOIN crm_visit_links c ON c.business_id=o.business_id AND c.kind=CASE WHEN o.appointment_id IS NULL THEN 'walk-in' ELSE 'appointment' END
-        AND c.visit_id=coalesce(o.appointment_id,o.queue_id)
-      LEFT JOIN finance_ledger reverse ON reverse.business_id=l.business_id AND reverse.id=l.reverses_id
-      LEFT JOIN finance_evidence e ON e.business_id=l.business_id AND e.id=coalesce(l.evidence_id,reverse.evidence_id)
-      LEFT JOIN finance_attempts t ON t.business_id=e.business_id AND t.id=e.attempt_id
+      LEFT JOIN finance_posting_attribution d ON d.business_id=l.business_id AND d.posting_id=l.id
       WHERE l.business_id=? AND o.branch_id=? AND l.posted_at>=? AND l.posted_at<? AND ${guard.text} LIMIT ?`,
     business,branch,start,end,...guard.values,rowLimit+1),
     query(`SELECT coalesce((SELECT state FROM finance_evidence_events x

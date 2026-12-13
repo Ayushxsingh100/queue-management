@@ -191,7 +191,8 @@ export function useQueueLive<T extends Cursor>(endpoint: string, key?: string, e
           void load()
           return
         }
-        if (event.code === subscriptionRefreshCode) scheduleLoad()
+        // A server-directed scope refresh must not wait for visibility or the polling cadence.
+        if (event.code === subscriptionRefreshCode) void load()
         if (openedAt && Date.now() - openedAt >= 15 * SECOND) { attempts = 0; polls = 0 }
         degraded()
       })

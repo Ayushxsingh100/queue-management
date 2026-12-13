@@ -8,18 +8,20 @@ type Settings={services:{id:string;aliases:string[]}[];branches:{id:string;showA
 export function AssistantSettings({business,services,branches}:{business:string;services:Entry[];branches:Entry[]}) {
   const path='/workspaces/'+business+'/assistant-configuration'
   const [settings,setSettings]=useState<Settings>()
+  const [open,setOpen]=useState(false)
   const [branch,setBranch]=useState('')
   const [service,setService]=useState('')
   const [revision,setRevision]=useState(0)
   const [feedback,setFeedback]=useState('')
   const [busy,setBusy]=useState(false)
   useEffect(()=>{
+    if (!open) return
     const controller=new AbortController()
     void call<Settings>(path,{signal:controller.signal}).then(value=>{
       if (!controller.signal.aborted) setSettings(value)
     }).catch((error:unknown)=>{if (!controller.signal.aborted) setFeedback(describeError(error))})
     return ()=>controller.abort()
-  },[path,revision])
+  },[path,revision,open])
   async function save(data:unknown) {
     if (busy) return
     setBusy(true);setFeedback('')
@@ -27,11 +29,11 @@ export function AssistantSettings({business,services,branches}:{business:string;
     catch(error) {setFeedback(describeError(error))}
     finally {setBusy(false)}
   }
-  return <details className="panel">
+  return <details className="panel" onToggle={event=>setOpen(event.currentTarget.open)}>
     <summary>Public booking assistant settings</summary>
     {feedback && <p role="status">{feedback}</p>}
-    {!settings && !feedback && <p role="status">Loading assistant settings…</p>}
-    {settings && <>
+    {open && !settings && !feedback && <p role="status">Loading assistant settings…</p>}
+    {open && settings && <>
       <form className="phase-form" onSubmit={event=>{
         event.preventDefault()
         const form=new FormData(event.currentTarget)

@@ -7,6 +7,8 @@ export type TokenSequence = Readonly<{
 export type QueueEntryIdentity = Readonly<{ entryId: string; token: TokenSequence }>
 
 export type QueueCursor = Readonly<{ restoreEpoch: string; eventVersion: number }>
+export const subscriptionRefreshCode = 4001
+export const subscriptionEndedCode = 4002
 type QueueAudience = Readonly<{ audience: 'staff' | 'public' }> |
   Readonly<{ audience: 'pass'; passScope: string }>
 

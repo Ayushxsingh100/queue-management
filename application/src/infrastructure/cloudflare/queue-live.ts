@@ -3,7 +3,7 @@ import { publishedBusiness } from '../../business/booking'
 import { publicSlug } from '../../business/profile'
 import { queueGuestTarget, type QueueNotifier } from '../../business/queue'
 import { publicWaitingTarget } from '../../business/waiting-display'
-import type { LocalIdentityConfig } from '../../identity/protocol'
+import { digest, type LocalIdentityConfig } from '../../identity/protocol'
 import { query, Store } from '../../persistence/d1/store'
 import type { QueueInvalidationRoom } from './queue-room'
 import { localAdmission } from '../../api/public-admission'
@@ -49,8 +49,18 @@ export async function openQueueLive(request: Request, options: {
       target = await publicWaitingTarget(store, business, display[2]!)
     }
     if (!target) return unavailable()
+    const headers = new Headers({
+      Upgrade: 'websocket',
+      'X-Queue-Business': target.businessId,
+      'X-Queue-Lane': target.laneId,
+      'X-Queue-Audience': guest ? 'guest' : 'public',
+    })
+    if (guest) {
+      headers.set('X-Queue-Entry', guest[1]!)
+      headers.set('X-Queue-Digest', await digest(offered[1]!.slice(5)))
+    }
     const response = await stub(options.rooms, target).fetch('https://queue.internal/connect', {
-      headers: { Upgrade: 'websocket' },
+      headers,
     })
     if (response.status === 101) options.context.waitUntil(publishLane(options.db, options.rooms, target).catch(() => undefined))
     return response

@@ -4,7 +4,9 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 
 const path = 'application/src/domain/queue.ts'
-const baseline = execFileSync('git',['show','8feba8a27a3cffbcadd0ba9d8127367d94451200:'+path],{encoding:'utf8'})
+const baselineRef=process.argv[2]??'8feba8a27a3cffbcadd0ba9d8127367d94451200'
+assert.match(baselineRef,/^[a-f0-9]{7,40}$/)
+const baseline = execFileSync('git',['show',baselineRef+':'+path],{encoding:'utf8'})
 const current = readFileSync(new URL('../src/domain/queue.ts',import.meta.url),'utf8')
 const load = source => import('data:text/javascript;base64,'+Buffer.from(stripTypeScriptTypes(source)).toString('base64'))
 const [old, improved] = await Promise.all([load(baseline),load(current)])

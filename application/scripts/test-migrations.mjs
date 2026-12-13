@@ -148,6 +148,16 @@ try {
   assert.equal(select('SELECT count(*) AS count FROM platform_authorities')[0].count,0)
   assert.equal(select('SELECT count(*) AS count FROM local_webhook_endpoints')[0].count,0)
   console.log('Local D1 v24 to v26 upgrade passed foreign_key_check with platform and delivery authority closed by default.')
+  for (const migration of ['0027_admission_and_entitlement_fences.sql','0028_waiting_feedback_and_crm_history.sql',
+    '0029_local_appointment_jobs.sql']) {
+    copyFileSync(join('migrations',migration),join(migrations,migration))
+  }
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version,29)
+  assert.deepEqual(select('PRAGMA foreign_key_check'),[])
+  assert.equal(select('SELECT count(*) AS count FROM platform_demo_allowlist')[0].count,0)
+  assert.equal(select('SELECT count(*) AS count FROM appointment_job_policy')[0].count,0)
+  console.log('Local D1 v26 to v29 upgrade passed foreign_key_check; demo grants and appointment automation are inactive.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

@@ -89,7 +89,10 @@ export async function changePlatform(store:Store,session:Session,data:Record<str
   const safeToSuspend=query(`NOT EXISTS(SELECT 1 FROM queue_entries WHERE business_id=? AND status IN ('waiting','called','serving'))
     AND NOT EXISTS(SELECT 1 FROM appointments WHERE business_id=? AND status IN ('checked-in','waiting','serving'))`,target,target)
   const approval=query('EXISTS(SELECT 1 FROM platform_business_review WHERE business_id=? AND approved=1)',target)
-  const guard=and(tenant,action==='suspend-business'?safeToSuspend:action==='reactivate-business'?approval:always)
+  const canReactivate=and(approval,query(`EXISTS(SELECT 1 FROM businesses WHERE id=? AND status='suspended')
+    AND NOT EXISTS(SELECT 1 FROM platform_pilot_policy p WHERE p.singleton=1 AND
+      (p.open=0 OR (SELECT count(*) FROM businesses WHERE status='active')>=p.max_active))`,target))
+  const guard=and(tenant,action==='suspend-business'?safeToSuspend:action==='reactivate-business'?canReactivate:always)
   if (action==='resume-public') return platformWrite(store,session,target,action,why,approval,(_audit,gate)=>[
     query('DELETE FROM platform_public_holds WHERE business_id=? AND '+gate.text,target,...gate.values),
   ])

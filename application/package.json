@@ -23,7 +23,7 @@
     "test:identity": "playwright test --config playwright.identity.config.ts",
     "test:concurrency": "node --test tests/native/identity.test.mjs",
     "build": "vite build",
-    "build:worker": "wrangler deploy --config wrangler.jsonc --dry-run --outdir .wrangler/dry-run",
+    "build:worker": "wrangler deploy --config wrangler.jsonc --dry-run --outdir .wrangler/production-dry-run",
     "check:artifacts": "node scripts/check-artifacts.mjs"
   },
   "dependencies": {

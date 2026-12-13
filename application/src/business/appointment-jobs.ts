@@ -1,0 +1,79 @@
+import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
+import { Rejected } from '../identity/protocol'
+import { query, type Query, type Store } from '../persistence/d1/store'
+import { appointmentArrivalElapsed } from './booking'
+import { operationalGuard } from './operational-permissions'
+import { flag } from './operations-input'
+
+function authority(session:Session,business:string,branch:string,write=false) {
+  return and(operationalGuard(session,business,'queue.configure',{branch:query('?',branch)},write),
+    query('EXISTS(SELECT 1 FROM operation_branches WHERE business_id=? AND id=? AND active=1)',business,branch))
+}
+
+export async function appointmentJobPolicy(store:Store,session:Session,business:string,branch:string) {
+  const scope=authority(session,business,branch,true)
+  if(!await store.first(query('SELECT 1 WHERE '+scope.text,...scope.values))) throw new Rejected(404,'workspace_unavailable')
+  return await store.first(query(`SELECT mark_no_show AS noShow,match_waitlist AS waitlist FROM appointment_job_policy
+    WHERE business_id=? AND branch_id=? AND ${scope.text}`,business,branch,...scope.values)) ?? {noShow:0,waitlist:0}
+}
+
+export async function updateAppointmentJobs(store:Store,session:Session,business:string,branch:string,input:Record<string,unknown>) {
+  requireFresh(session)
+  const noShow=flag(input.noShow),waitlist=flag(input.waitlist)
+  const scope=authority(session,business,branch,true)
+  const changed=await guardedWrite(store,{type:'appointments.jobs.configured',actor:session.userId,business},scope,gate=>[
+    query(`INSERT INTO appointment_job_policy SELECT ?,?,?,? WHERE ${gate.text}
+      ON CONFLICT(business_id,branch_id) DO UPDATE SET mark_no_show=excluded.mark_no_show,match_waitlist=excluded.match_waitlist`,
+    business,branch,noShow,waitlist,...gate.values),
+  ])
+  if(!changed) throw new Rejected(404,'workspace_unavailable')
+  return {noShow,waitlist}
+}
+
+const pendingNoShows=`a.status='confirmed' AND ${appointmentArrivalElapsed} AND NOT EXISTS(
+  SELECT 1 FROM queue_entries q WHERE q.business_id=a.business_id AND q.appointment_id=a.id)`
+const enabled=(business:string,branch:string,column:'mark_no_show'|'match_waitlist')=>query(
+  `EXISTS(SELECT 1 FROM appointment_job_policy WHERE business_id=? AND branch_id=? AND ${column}=1)`,business,branch)
+const published=(business:string)=>query('EXISTS(SELECT 1 FROM business_profiles WHERE business_id=? AND published=1)',business)
+
+export async function runAppointmentJobs(store:Store,session:Session,business:string,branch:string) {
+  requireFresh(session)
+  const scope=authority(session,business,branch,true)
+  if(!await store.first(query('SELECT 1 WHERE '+scope.text,...scope.values))) throw new Rejected(404,'workspace_unavailable')
+  const noShow=enabled(business,branch,'mark_no_show')
+  const match=and(enabled(business,branch,'match_waitlist'),published(business))
+  const candidates=await store.list<{id:string;version:number}>(query(
+    `SELECT a.id,a.version FROM appointments a WHERE a.business_id=? AND a.branch_id=? AND a.starts_at<${DB_NOW}
+      AND ${pendingNoShows} AND ${noShow.text} AND ${scope.text} ORDER BY a.starts_at,a.id LIMIT 12`,
+  business,branch,...noShow.values,...scope.values))
+  const commands=(gate:Query)=>candidates.flatMap(item=>[
+    query(`UPDATE appointments AS a SET status='no-show',version=version+1
+      WHERE a.business_id=? AND a.branch_id=? AND a.id=? AND a.version=? AND ${pendingNoShows}
+        AND ${noShow.text} AND ${gate.text}`,
+    business,branch,item.id,item.version,...noShow.values,...gate.values),
+    query(`INSERT INTO appointment_events SELECT ?,?,?,'no-show',?,${DB_NOW} WHERE changes()=1`,
+      business,item.id,item.version+1,session.userId),
+  ])
+  // A cancellation has at most one automatic offer. Staff may replace expired offers through the existing desk.
+  const appointments=query(`SELECT a.business_id,a.id,a.starts_at,
+      (SELECT w.id FROM booking_waitlist w WHERE w.business_id=a.business_id AND w.branch_id=a.branch_id
+        AND w.service_id=a.service_id AND w.created_at>${DB_NOW}-604800000
+        AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=w.business_id AND o.waitlist_id=w.id
+          AND (o.accepted_id IS NOT NULL OR o.expires_at>${DB_NOW}))
+        ORDER BY w.created_at,w.id LIMIT 1) AS candidate
+    FROM appointments a WHERE a.business_id=? AND a.branch_id=? AND a.status='cancelled'
+      AND a.starts_at>${DB_NOW}+60000 AND a.starts_at<${DB_NOW}+604800000
+      AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=a.business_id AND o.cancelled_id=a.id)
+    ORDER BY a.starts_at,a.id LIMIT 12`,business,branch)
+  const canMatch=await store.first(query('SELECT 1 WHERE '+match.text,...match.values))
+  if(!candidates.length&&!canMatch) return {processed:false,noShowCandidates:0}
+  const committed=await guardedWrite(store,{type:'appointments.jobs.run',actor:session.userId,business},scope,gate=>[
+    ...commands(gate),
+    query(`INSERT INTO booking_waitlist_offers SELECT business_id,id,candidate,starts_at,min(starts_at,${DB_NOW}+900000),NULL
+      FROM (${appointments.text}) WHERE candidate IS NOT NULL AND ${match.text} AND ${gate.text}
+      ORDER BY starts_at,id LIMIT 1 ON CONFLICT(business_id,cancelled_id) DO NOTHING`,
+    ...appointments.values,...match.values,...gate.values),
+  ])
+  if(!committed) throw new Rejected(409,'appointment_change_unavailable')
+  return {processed:true,noShowCandidates:candidates.length}
+}

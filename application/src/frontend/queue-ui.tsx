@@ -6,6 +6,7 @@ import './queue-ui.css'
 import { QueueQr } from './queue-qr'
 import { VisitNotifications } from './communications'
 import { GuestPayment } from './payment'
+import { VisitFeedback } from './visit-feedback'
 
 interface Named { id: string; name: string; active?: boolean }
 interface Branch extends Named { timeZone?: string }
@@ -25,7 +26,7 @@ interface Entry {
 }
 interface QueueEvent { laneId: string; entryId?: string; version: number; status: string; at: number; reason?: string }
 interface Catalog { lanes: Lane[]; branches: Branch[]; services: Service[] }
-interface Dashboard extends Catalog { entries: Entry[]; staff: Staff[]; events: QueueEvent[]; appointments?: Appointment[] }
+interface Dashboard extends Catalog { entries: Entry[]; staff: Staff[]; events: QueueEvent[]; appointments?: Appointment[]; access?:QueueAccess }
 interface Pass { id: string; token: number; day: string; status: string }
 interface GuestPass extends Pass {
   branchName?: string; businessName?: string; serviceName?: string; ahead?: number; estimate?: { min: number; max: number } | null
@@ -531,7 +532,7 @@ export function QueueDashboard({ id, slug, businessName, access='manager' }: { i
       <Field label="Queue lane"><select className="ui-input" value={lane.id} onChange={event => setLaneId(event.target.value)}>
         {data.lanes.map(item => <option key={item.id} value={item.id}>{data.branches.find(branch => branch.id === item.branchId)?.name} · {item.name}</option>)}
       </select></Field>
-      <LanePanel key={lane.id} data={data} lane={lane} path={path} slug={slug} busy={busy} reload={reload} submit={submit} access={access} />
+      <LanePanel key={lane.id} data={data} lane={lane} path={path} slug={slug} busy={busy} reload={reload} submit={submit} access={data.access??access} />
     </div>}
   </section>
     {slug && businessName && data && <QueueQr slug={slug} businessName={businessName}
@@ -606,6 +607,8 @@ export function QueuePass({ id }: { id: string }) {
     {key && detail && !detail.appointmentId && <VisitNotifications path={path+'/communications'} secret={key} header="X-Queue-Key" />}
     {key && detail?.status==='completed' && !detail.appointmentId &&
       <GuestPayment key={id+':'+key} path={path+'/payment'} secret={key} header="X-Queue-Key" />}
+    {key && detail?.status==='completed' &&
+      <VisitFeedback key={id+':'+key} path={path+'/feedback'} secret={key} />}
   </section>
 }
 

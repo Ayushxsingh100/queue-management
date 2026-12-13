@@ -9,8 +9,9 @@ interface Customer {
   preference:'none'|'in-app'
   segment?:string
 }
-interface Visit { id:string; kind:'walk-in'|'appointment'; name?:string; service?:string; happenedAt:number; status:string }
-interface Detail { customer:Customer; history:Visit[]; completed:number; lastVisit:number|null }
+interface Visit { id:string; kind:'walk-in'|'appointment'; name?:string; service?:string; happenedAt:number; status:string;linkedCustomerId?:string }
+interface Detail { customer:Customer; history:Visit[]; completed:number; lastVisit:number|null;
+  merges:{id:string;name:string}[]; mergedInto?:string; spending?:{minor:number|null;currency:string} }
 interface CustomerList { customers:Customer[]; next?:string }
 
 function Field({name,children}:{name:string;children:ReactNode}) {
@@ -85,9 +86,11 @@ function CustomerVisits({path,detail,changed}:{path:string;detail:Detail;changed
     {feedback && <p role="alert">{feedback}</p>}
     {detail.history.length ? <ul className="customer-list">{detail.history.map(visit=>
       <li key={visit.kind+visit.id}><span>{visit.service ?? 'Service'} · {shortDate(visit.happenedAt)} · {statusText(visit.status)}</span>
-        <Button type="button" disabled={busy} onClick={()=>void change(visit,'unlink')}>Unlink visit</Button>
+        {visit.linkedCustomerId===detail.customer.id && !detail.mergedInto ?
+          <Button type="button" disabled={busy} onClick={()=>void change(visit,'unlink')}>Unlink visit</Button> :
+          <span className="muted">Original profile link</span>}
       </li>)}</ul> : <p className="muted">No linked visits.</p>}
-    {!detail.customer.archived && <>
+    {!detail.customer.archived && !detail.mergedInto && <>
       <form className="customer-actions" onSubmit={event=>void search(event)}>
         <Field name="Name on recent visit"><input name="visit-name" maxLength={80} className="ui-input" required defaultValue={detail.customer.name.slice(0,80)} /></Field>
         <Button disabled={busy}>Find unlinked visits</Button>
@@ -99,6 +102,54 @@ function CustomerVisits({path,detail,changed}:{path:string;detail:Detail;changed
         </li>)}</ul>}
     </>}
   </section>
+}
+
+function CustomerMerge({path,detail,onChange}:{path:string;detail:Detail;onChange:(id:string)=>void}) {
+  const [matches,setMatches]=useState<Customer[]>()
+  const [busy,setBusy]=useState(false)
+  const [feedback,setFeedback]=useState('')
+  const endpoint=path+'/'+encodeURIComponent(detail.customer.id)+'/merge'
+  async function search(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const name=String(new FormData(event.currentTarget).get('merge-name') ?? '').trim()
+    if (!name) return
+    setBusy(true)
+    setFeedback('')
+    try {
+      const result=await call<CustomerList>(path+'?'+new URLSearchParams({q:name}))
+      setMatches(result.customers.filter(customer=>customer.id!==detail.customer.id))
+    } catch (error) {setFeedback(describeError(error))}
+    finally {setBusy(false)}
+  }
+  async function change(operation:'merge'|'reverse', target:string, name:string) {
+    if (busy || !window.confirm(operation==='merge' ? 'Merge this profile into '+name+'?' : 'Reverse the merge for '+name+'?')) return
+    setBusy(true)
+    setFeedback('')
+    try {
+      await write(endpoint,{operation,confirmed:true,...(operation==='merge'?{targetId:target}:{mergeId:target})})
+      onChange(operation==='merge'?target:detail.customer.id)
+    } catch (error) {setFeedback(describeError(error))}
+    finally {setBusy(false)}
+  }
+  if (detail.mergedInto) return <p className="mt-4">This profile is merged into another profile. <Button type="button"
+    onClick={()=>onChange(detail.mergedInto!)}>Open primary profile</Button></p>
+  return <details className="mt-4">
+    <summary>Review customer merges</summary>
+    <p className="muted">Merging combines the CRM visit view. Original profiles, visit links, and financial attribution stay separate.</p>
+    {feedback && <p role="alert">{feedback}</p>}
+    {detail.merges.length>0 && <ul className="customer-list">{detail.merges.map(item=><li key={item.id}>
+      <span>{item.name}</span><Button type="button" disabled={busy} onClick={()=>void change('reverse',item.id,item.name)}>Reverse merge</Button>
+    </li>)}</ul>}
+    {!detail.customer.archived && detail.merges.length===0 && <form className="customer-actions mt-2" onSubmit={search}>
+      <Field name="Find the primary profile"><input required className="ui-input" name="merge-name" maxLength={70}/></Field>
+      <Button disabled={busy}>Search for merge target</Button>
+    </form>}
+    {matches?.length===0 && <p>No eligible profile matches.</p>}
+    {Boolean(matches?.length) && <ul className="customer-list">{matches?.map(item=><li key={item.id}>
+      <span>{item.name}{item.contact && ' · '+item.contact}</span>
+      <Button type="button" disabled={busy} onClick={()=>void change('merge',item.id,item.name)}>Merge into this profile</Button>
+    </li>)}</ul>}
+  </details>
 }
 
 export function CustomerScreen({business}:{business:string}) {
@@ -193,8 +244,15 @@ export function CustomerScreen({business}:{business:string}) {
     </section>
     {(adding || active) && <section className="panel" aria-labelledby="customer-details">
       <h2 id="customer-details" className="phase-section-heading">{active?.customer.name ?? 'New customer'}</h2>
-      <CustomerForm key={active ? active.customer.id+':'+active.customer.version : 'new'} customer={active?.customer} onSave={save} busy={busy} />
+      {!active?.mergedInto && <CustomerForm key={active ? active.customer.id+':'+active.customer.version : 'new'}
+        customer={active?.customer} onSave={save} busy={busy} />}
+      {active?.spending && <p className="mt-3">
+        Recorded net receipts for this profile in authorised branches · {active.spending.minor===null?'Unavailable':
+          new Intl.NumberFormat(undefined,{style:'currency',currency:active.spending.currency}).format(active.spending.minor/100)}
+      </p>}
       {active && <CustomerVisits key={active.customer.id} path={path} detail={active} changed={setDetail} />}
+      {active && <CustomerMerge key={active.customer.id+':'+active.merges.length} path={path} detail={active}
+        onChange={id=>{setSelected(id);setReload(value=>value+1)}} />}
     </section>}
   </div>
 }
@@ -204,8 +262,10 @@ interface Named {id:string;name:string}
 interface Breakdown extends Named {total:number;completed:number;serviceMs:number|null}
 interface Report {
   appointments:{day:string;status:string;total:number}[]
-  queue:{total:number;walkIns:number;abandoned:number;waitMinutes:number|null;serviceMinutes:number|null}
-  staff:Breakdown[];services:Breakdown[];hours:{hour:string;total:number}[]
+  queue:{total:number;walkIns:number;abandoned:number;waitMinutes:number|null;serviceMinutes:number|null;meanWaitingCount:number|null}
+  staff:Breakdown[];services:Breakdown[];branches:Breakdown[];hours:{hour:string;total:number}[]
+  visitTrends:{day:string;customers:number;visits:number}[]
+  feedback:{total:number;average:number|null;comments:{rating:number;comment:string;recordedAt:number}[]}
   hourlyUnavailable?:boolean
   customers:{linked:number;repeat:number}
   filters:{branches:Named[];services:Named[];staff:Named[]}
@@ -271,7 +331,9 @@ export function OperationsReport({business}:{business:string}) {
     ['Queue visits',report.queue.total],['Walk-ins',report.queue.walkIns],
     ['Appointment queue visits',report.queue.total-report.queue.walkIns],['Queue cancellations and no-shows',report.queue.abandoned],
     ['Mean wait',minutes(report.queue.waitMinutes)],['Mean service time',minutes(report.queue.serviceMinutes)],
+    ['Mean customers waiting (selected arrivals)',report.queue.meanWaitingCount?.toFixed(2) ?? 'Unavailable'],
     ['Repeat linked customers',report.customers.repeat],['Linked customers served',report.customers.linked],
+    ['Feedback responses',report.feedback.total],['Mean visit rating',report.feedback.average?.toFixed(2) ?? 'Unavailable'],
   ] : []
 
   function exportReport() {
@@ -282,11 +344,13 @@ export function OperationsReport({business}:{business:string}) {
       ['Queue arrival hour (branch local)','Count'],...report.hours.map(row=>[row.hour,row.total]),
       ['Service','Queue visits','Completed','Mean service minutes'],...report.services.map(row=>[row.name,row.total,row.completed,row.serviceMs!=null?row.serviceMs/60_000:null]),
       ['Employee','Queue visits','Completed','Mean service minutes'],...report.staff.map(row=>[row.name,row.total,row.completed,row.serviceMs!=null?row.serviceMs/60_000:null]),
+      ['Branch','Queue visits','Completed','Mean service minutes'],...report.branches.map(row=>[row.name,row.total,row.completed,row.serviceMs!=null?row.serviceMs/60_000:null]),
+      ['Visit day','Linked customers served','Linked visits completed'],...report.visitTrends.map(row=>[row.day,row.customers,row.visits]),
     ]
     downloadCsv('operational-report.csv',rows)
   }
 
-  return <section className="panel" aria-labelledby="report-heading">
+  return <section className="panel operational-report" aria-labelledby="report-heading">
     <h2 id="report-heading" className="phase-section-heading">Operational reports</h2>
     <form className="customer-actions mt-3" onSubmit={run}>
       <Field name="From"><input className="ui-input" type="date" name="from" required defaultValue={criteria.from} /></Field>
@@ -308,10 +372,24 @@ export function OperationsReport({business}:{business:string}) {
       </section>}
       <BreakdownTable title="Most used services" items={report.services} />
       <BreakdownTable title="Staff activity" items={report.staff} />
+      <BreakdownTable title="Branch activity" items={report.branches} />
+      {report.visitTrends.length>0 && <section className="mt-4">
+        <h3 className="phase-section-heading">Linked customer visits by day</h3>
+        <ul>{report.visitTrends.map(row=><li key={row.day}>
+          <time dateTime={row.day}>{row.day}</time> · {row.visits} completed visits · {row.customers} linked customers
+        </li>)}</ul>
+      </section>}
+      {report.feedback.comments.length>0 && <section className="mt-4 report-private-feedback">
+        <h3 className="phase-section-heading">Recent visit feedback</h3>
+        <ul>{report.feedback.comments.map(({rating,comment,recordedAt},index)=>
+          <li key={recordedAt+':'+index}>{rating} / 5 · {comment}</li>)}</ul>
+      </section>}
       {report.hours[0] && <p className="mt-3">Busiest queue hour (branch local time) <strong>{report.hours[0].hour}:00</strong> · {report.hours[0].total} arrivals</p>}
       {report.hourlyUnavailable && <p className="muted mt-3">Narrow the date or branch filter to see the hourly breakdown.</p>}
-      <p className="muted mt-3">Wait is measured from registration to service start. Service duration uses completed visits. Revenue reporting is pending.</p>
+      <p className="muted mt-3">Wait is measured from registration to service start. Service duration uses completed visits.</p>
+      <p className="muted mt-3">Mean customers waiting uses weighted time in waiting or called for selected arrivals, over the elapsed UTC report window. It includes empty time and excludes arrivals outside the selected local dates.</p>
       <Button type="button" className="mt-3" onClick={exportReport}>Export report CSV</Button>
+      <Button type="button" className="mt-3" onClick={()=>window.print()}>Print report or save as PDF</Button>
     </>}
   </section>
 }

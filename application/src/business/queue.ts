@@ -164,8 +164,14 @@ export async function queueSnapshot(store:Store,business:string,session:Session,
   const management=workspaceReadGuard(session,business,true)
   const manager=Boolean(await store.first(query(`SELECT 1 WHERE ${management.text}`,...management.values)))
   const lookup=operationalGuard(session,business,'queue.read',{branch:query('q.branch_id'),staff:query('q.staff_id')})
-  const lanes=await store.list<Lane>(query(laneSelect+' WHERE q.business_id=? AND b.active=1 AND '+lookup.text+' ORDER BY q.id LIMIT 32',
-    business,...lookup.values))
+  const assigned=operationalGuard(session,business,'queue.read',{
+    branch:query('e.branch_id'),staff:query('e.staff_id'),service:query('e.service_id'),
+  })
+  const lanes=await store.list<Lane>(query(laneSelect+` WHERE q.business_id=? AND b.active=1 AND
+    (${lookup.text} OR (q.staff_id IS NULL AND EXISTS(SELECT 1 FROM queue_entries e
+      WHERE e.business_id=q.business_id AND e.lane_id=q.id AND e.status IN ('waiting','called','serving','skipped')
+        AND e.staff_id IS NOT NULL AND ${assigned.text}))) ORDER BY q.id LIMIT 32`,
+    business,...lookup.values,...assigned.values))
   if(!manager && !lanes.length) throw inaccessible()
   const lane=lanes.find(item=>item.id===requested) ?? lanes[0]
   const scope=manager ? management : operationalGuard(session,business,'queue.read',
@@ -173,7 +179,7 @@ export async function queueSnapshot(store:Store,business:string,session:Session,
   const appointmentScope=operationalGuard(session,business,'appointment.read',{branch:query('?',lane?.branchId ?? null)})
   const reception=manager || Boolean(lane && await store.first(query('SELECT 1 WHERE '+appointmentScope.text,...appointmentScope.values)))
   if(!manager && lane) {
-    const entriesScope=and(scope,reception ? query('1') : query('e.staff_id=?',lane.staffId))
+    const entriesScope=reception ? appointmentScope : assigned
     const entries=await store.list<Entry>(query(entrySelect+' WHERE e.business_id=? AND e.lane_id=? AND '+entriesScope.text+
       " AND e.status IN('waiting','called','serving','skipped') ORDER BY e.joined_at,e.id LIMIT 64",
       business,lane.id,...entriesScope.values))
@@ -184,7 +190,11 @@ export async function queueSnapshot(store:Store,business:string,session:Session,
     const services=reception ? await store.list(query(
       'SELECT s.id,s.name,s.mode FROM operation_services s JOIN queue_active_service_branch v ON v.business_id=s.business_id AND v.service_id=s.id'+
       ' WHERE s.business_id=? AND v.branch_id=? AND '+scope.text+' ORDER BY s.name LIMIT 50',business,lane.branchId,...scope.values)) : []
-    return {lanes,entries:reception ? entries : entries.map(item=>({...item,customerName:undefined})),
+    const branchAdmin = reception && Boolean(await store.first(query(
+      "SELECT 1 FROM branch_grants WHERE business_id=? AND user_id=? AND branch_id=? AND role_id='branch-administrator'",
+      business,session.userId,lane.branchId)))
+    return {lanes,access:branchAdmin?'branch-administrator':reception?'receptionist':'employee',
+      entries:reception ? entries : entries.map(item=>({...item,customerName:undefined})),
       branches:[{id:lane.branchId,name:'',timeZone:lane.timeZone}],staff:[],services,events:[],appointments}
   }
   const list=(sql:string,limit:number)=>store.list(query(sql+` AND ${scope.text} LIMIT ${limit}`,business,...scope.values))
@@ -364,6 +374,7 @@ export async function changeQueue(store:Store,business:string,session:Session,in
   if(permissionIsSensitive(permission)) requireFresh(session)
   const entryId=operation==='serve' || operation==='complete' ? id(input.entryId) : null
   const assignedStaff=query('(SELECT staff_id FROM queue_entries WHERE business_id=? AND id=?)',business,entryId)
+  const assignedService=query('(SELECT service_id FROM queue_entries WHERE business_id=? AND id=?)',business,entryId)
   const audit={type:'queue.'+operation,actor:session.userId,business}
 
   if(operation==='lane') {
@@ -390,9 +401,9 @@ export async function changeQueue(store:Store,business:string,session:Session,in
     return {id:lane}
   }
 
-  const lookup=operationalGuard(session,business,permission,{branch:query('q.branch_id'),staff:assignedStaff},true)
+  const lookup=operationalGuard(session,business,permission,{branch:query('q.branch_id'),staff:assignedStaff,service:assignedService},true)
   const lane=await laneById(store,business,id(input.laneId),lookup)
-  const scope=operationalGuard(session,business,permission,{branch:query('?',lane.branchId),staff:assignedStaff},true)
+  const scope=operationalGuard(session,business,permission,{branch:query('?',lane.branchId),staff:assignedStaff,service:assignedService},true)
   const version=integer(input.version,1,Number.MAX_SAFE_INTEGER)
   if(operation==='policy') {
     const mode=text(input.mode,24,true)

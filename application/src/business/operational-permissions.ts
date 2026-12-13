@@ -24,7 +24,7 @@ export function permissionIsSensitive(permission:OperationalPermission) {
   return sensitive.has(permission)
 }
 
-type Resource = { branch:Query; staff?:Query }
+type Resource = { branch:Query; staff?:Query; service?:Query }
 export function operationalGuard(session:Session,business:string,permission:OperationalPermission,resource?:Resource,write=false) {
   if(permission==='financial.access') return query('0')
   const active=resource ? query('EXISTS(SELECT 1 FROM operation_branches ob WHERE ob.business_id=? AND ob.id='+resource.branch.text+
@@ -43,9 +43,12 @@ export function operationalGuard(session:Session,business:string,permission:Oper
   if(resource?.staff && employee.has(permission)) grants.push(query(
     "EXISTS(SELECT 1 FROM queue_active_staff_branch t JOIN operation_staff s ON s.business_id=t.business_id AND s.id=t.staff_id"+
     ' WHERE t.business_id=m.business_id AND s.user_id=m.user_id AND t.branch_id='+resource.branch.text+
-    ' AND t.staff_id='+resource.staff.text+" AND (m.role_id='staff' OR EXISTS(SELECT 1 FROM branch_grants g"+
+    ' AND t.staff_id='+resource.staff.text+(resource.service ? ' AND EXISTS(SELECT 1 FROM operation_service_staff ss'+
+      ' JOIN queue_active_service_branch sv ON sv.business_id=ss.business_id AND sv.service_id=ss.service_id'+
+      ' WHERE ss.business_id=t.business_id AND ss.staff_id=t.staff_id AND sv.branch_id=t.branch_id'+
+      ' AND ss.service_id='+resource.service.text+')' : '')+" AND (m.role_id='staff' OR EXISTS(SELECT 1 FROM branch_grants g"+
     " WHERE g.business_id=m.business_id AND g.user_id=m.user_id AND g.role_id='staff' AND g.branch_id=t.branch_id)))",
-    ...resource.branch.values,...resource.staff.values))
+    ...resource.branch.values,...resource.staff.values,...(resource.service?.values ?? [])))
   const manager="m.role_id IN ('owner','administrator')"
   const clauses=[manager,...grants.map(grant=>'('+active.text+' AND ('+grant.text+'))')]
   const values:Value[]=grants.flatMap(grant=>[...active.values,...grant.values])

@@ -1,6 +1,6 @@
 {
   "name": "queue-foundation-format",
-  "main": "src/infrastructure/cloudflare/worker.ts",
+  "main": "src/infrastructure/cloudflare/production-worker.ts",
   "compatibility_date": "2026-12-10",
   "workers_dev": false,
   "preview_urls": false,

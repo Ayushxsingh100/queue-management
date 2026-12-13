@@ -158,6 +158,45 @@ test('concurrent completion applies the versioned service transition once', { ti
   assert.equal(db.prepare("SELECT count(*) AS n FROM queue_outbox WHERE entry_id='service' AND kind='entry.completed'").get().n,1)
 })
 
+test('feedback requires a completed visit and admits at most one submission', { timeout: 30_000 }, async t => {
+  const {db,file}=fresh(t)
+  db.prepare(queueInsert).get(...entry('feedback'))
+  const statement={query:`INSERT INTO queue_feedback VALUES('alpha','feedback',4,'Synthetic comment',3)
+    ON CONFLICT(business_id,entry_id) DO NOTHING RETURNING rating`,params:[]}
+  assert.throws(()=>db.prepare(statement.query).all(),/feedback_visit_unavailable/)
+  db.exec(`UPDATE queue_entries SET status='called',staff_id='shared',version=2 WHERE business_id='alpha' AND id='feedback';
+    UPDATE queue_entries SET status='serving',started_at=1,version=3 WHERE business_id='alpha' AND id='feedback';
+    UPDATE queue_entries SET status='completed',completed_at=2,version=4 WHERE business_id='alpha' AND id='feedback';`)
+  const outcomes=await concurrent(file,[statement,statement])
+  assert.ok(outcomes.every(result=>result.ok))
+  assert.equal(outcomes.flatMap(result=>result.rows).length,1)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM queue_feedback').get().n,1)
+})
+
+test('CRM alias merge serializes competing targets and splits without changing source visit links', {timeout:30_000},async t=>{
+  const {db,file}=fresh(t)
+  db.prepare(queueInsert).get(...entry('linked-source'))
+  for (const id of ['source','target-one','target-two']) {
+    db.prepare("INSERT INTO crm_customers VALUES('alpha',?,?,'','','[]','none',0,1,0)").run(id,id)
+  }
+  db.exec(`INSERT INTO crm_visit_links VALUES('alpha','walk-in','linked-source','source',NULL,'linked-source',0);
+    INSERT INTO security_events VALUES('merge-one',NULL,'alpha',NULL,'crm.customer.merged',0),
+      ('merge-two',NULL,'alpha',NULL,'crm.customer.merged',0),
+      ('merge-reversal',NULL,'alpha',NULL,'crm.customer.merge-reversed',0);`)
+  const merge=(id,target)=>({query:"INSERT INTO crm_merge_history VALUES('alpha',?,'source',?,?) RETURNING id",params:[id,target,id]})
+  const outcomes=await concurrent(file,[merge('merge-one','target-one'),merge('merge-two','target-two')])
+  assert.equal(outcomes.filter(result=>result.ok).length,1)
+  assert.match(outcomes.find(result=>!result.ok).message,/crm_merge_conflict/)
+  const active=db.prepare('SELECT id,target_id FROM crm_active_merges').get()
+  assert.ok(['target-one','target-two'].includes(active.target_id))
+  assert.equal(db.prepare('SELECT customer_id FROM crm_visit_links').get().customer_id,'source')
+  db.prepare("INSERT INTO crm_merge_reversals VALUES('alpha',?,'merge-reversal')").run(active.id)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM crm_active_merges').get().n,0)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM crm_merge_history').get().n,1)
+  assert.throws(()=>db.prepare("DELETE FROM crm_merge_history WHERE business_id='alpha' AND id=?").run(active.id),/crm_merge_immutable/)
+  assert.equal(db.prepare('SELECT customer_id FROM crm_visit_links').get().customer_id,'source')
+})
+
 test('queue event notification intents observe scoped consent and roll back with queue state', t => {
   const { db } = fresh(t)
   db.prepare(queueInsert).get(...entry('visitor'))
@@ -307,9 +346,10 @@ test('concurrent transfer and cancellation, and priority and call, reject stale 
   assert.equal(db.prepare("SELECT version FROM queue_entries WHERE id='priority-race'").get().version,2)
 })
 
-function financeFixture(t) {
-  const {db,file}=fresh(t)
-  db.exec(`UPDATE operation_services SET price_minor=10000,currency='INR';
+function financeFixture(t,maximum=Infinity) {
+  const {db,file}=fresh(t,maximum)
+  db.exec(`INSERT INTO platform_demo_allowlist VALUES('alpha');
+    UPDATE operation_services SET price_minor=10000,currency='INR';
     INSERT INTO finance_service_policy VALUES ('alpha','service','advance',5000);
     INSERT INTO appointments VALUES
       ('alpha','paid-a','main','service','shared',0,1800000,0,1800000,
@@ -621,4 +661,128 @@ test('a tenant mutation racing suspension can only commit while its business is 
   assert.equal(version,write.rows?.length===1?2:1)
   assert.equal(db.prepare(mutation.query).all().length,0)
   assert.equal(db.prepare("SELECT count(*) AS n FROM finance_obligations WHERE business_id='alpha'").get().n,2)
+})
+
+function admissionSetup(t,maximum=Infinity,cap=2) {
+  const {db,file}=fresh(t,maximum)
+  db.exec(`UPDATE businesses SET status='suspended' WHERE id='beta';
+    INSERT INTO businesses VALUES('gamma','gamma-native','suspended');
+    INSERT INTO users VALUES('admission-operator','active');
+    INSERT INTO platform_audit VALUES('policy-initial','admission-operator',NULL,'pilot','Synthetic capacity test',1);`)
+  db.prepare('INSERT INTO platform_pilot_policy VALUES(1,1,?,?)').run(cap,'policy-initial')
+  return {db,file}
+}
+
+test('v26 admission reproduction and additive v27 activation correction',t=>{
+  const {db}=admissionSetup(t,26,1)
+  assert.throws(()=>db.exec("INSERT INTO businesses VALUES('new','new-native','active')"),/platform_admission_limit/)
+  assert.equal(db.prepare("UPDATE businesses SET status='active' WHERE id='beta'").run().changes,1)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM businesses WHERE status='active'").get().n,2)
+  db.exec("UPDATE businesses SET status='suspended' WHERE id='beta'")
+  db.exec(readFileSync(new URL('0027_admission_and_entitlement_fences.sql',directory),'utf8'))
+  assert.throws(()=>db.exec("UPDATE businesses SET status='active' WHERE id='beta'"),/platform_admission_limit/)
+  db.exec("UPDATE businesses SET status='active' WHERE id='alpha'")
+  db.exec("UPDATE platform_pilot_policy SET max_active=0,open=0")
+  assert.equal(db.prepare("SELECT count(*) AS n FROM businesses WHERE status='active'").get().n,1)
+  assert.throws(()=>db.exec("UPDATE businesses SET status='active' WHERE id='beta'"),/platform_admission_limit/)
+  db.exec("UPDATE businesses SET status='suspended' WHERE id='alpha'")
+  assert.throws(()=>db.exec("UPDATE businesses SET status='active' WHERE id='alpha'"),/platform_admission_limit/)
+})
+
+test('independent registration and activation operations enforce the same write fence',async t=>{
+  const {db,file}=admissionSetup(t)
+  const activate=id=>({query:"UPDATE businesses SET status='active' WHERE id=? RETURNING id",params:[id]})
+  const register=id=>({query:"INSERT INTO businesses VALUES(?,?,'active') RETURNING id",params:[id,id+'-native']})
+  const suspend={query:"UPDATE businesses SET status='suspended' WHERE id='alpha' RETURNING id",params:[]}
+  const live=()=>db.prepare("SELECT count(*) AS n FROM businesses WHERE status='active'").get().n
+  for(const operations of [[activate('beta'),register('new1')],[activate('beta'),activate('gamma')],[register('new2'),register('new3')]]){
+    const results=await concurrent(file,operations)
+    assert.equal(results.filter(row=>row.ok).length,1)
+    assert.equal(live(),2)
+    db.exec("UPDATE businesses SET status='suspended' WHERE id<>'alpha'")
+  }
+  db.exec('UPDATE platform_pilot_policy SET max_active=1')
+  const releases=await concurrent(file,[suspend,register('released')])
+  assert.ok(releases[0].ok)
+  assert.equal(live(),releases[1].ok?1:0)
+  if(!releases[1].ok) db.exec("INSERT INTO businesses VALUES('released','released-native','active')")
+  const policy={query:'UPDATE platform_pilot_policy SET open=0 RETURNING open',params:[]}
+  db.exec('UPDATE platform_pilot_policy SET max_active=2')
+  const [activation,closure]=await concurrent(file,[activate('beta'),policy])
+  assert.ok(closure.ok)
+  assert.equal(live(),activation.ok?2:1)
+  assert.throws(()=>db.exec("UPDATE businesses SET status='active' WHERE id='gamma'"),/platform_admission_limit/)
+})
+
+test('legacy demo periods retain history but lose authority through v27 upgrade',t=>{
+  const {db,command}=financeFixture(t,26)
+  const now=Date.now()
+  command('legacy-plan')
+  command('legacy-period')
+  db.exec("INSERT INTO platform_plan_versions VALUES('alpha','legacy','legacy-plan','Demo Legacy','Synthetic','monthly',0,1,4,4,4,4,1,1,1)")
+  db.prepare("INSERT INTO platform_subscription_periods VALUES('alpha',1,'legacy-period','legacy',NULL,'active',?,?)").run(now,now+86400000)
+  assert.equal(db.prepare("SELECT effective FROM platform_entitlements WHERE business_id='alpha'").get().effective,1)
+  db.exec(readFileSync(new URL('0027_admission_and_entitlement_fences.sql',directory),'utf8'))
+  const state=db.prepare("SELECT effective_state,effective,integration_feature FROM platform_entitlements WHERE business_id='alpha'").get()
+  assert.deepEqual({...state},{effective_state:'legacy-disabled',effective:0,integration_feature:0})
+  assert.equal(db.prepare('SELECT count(*) AS n FROM platform_subscription_periods').get().n,1)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM platform_demo_allowlist').get().n,0)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+})
+
+test('recovery compares nonempty financial, notification and customer history and revokes integration authority', t=>{
+  const {db,file,command,evidence,ack}=financeFixture(t)
+  db.exec(`UPDATE businesses SET slug='synthetic-'||id;
+    INSERT INTO integration_credentials VALUES('alpha','old-integration','${guestDigest}','appointments.read',9999999999999,NULL);
+    INSERT INTO local_webhook_endpoints VALUES('alpha','mock-accept',1);
+    INSERT INTO integration_event_outbox(business_id,id,generation,body,created_at,due_at,expires_at)
+       VALUES('alpha','subscription:1',1,'{"version":1,"type":"subscription.changed","state":"trial"}',1,1,9999999999999);
+    INSERT INTO crm_customers VALUES('alpha','customer','Synthetic customer','','','[]','none',0,1,0);
+    INSERT INTO crm_visit_links VALUES('alpha','appointment','paid-a','customer','paid-a',NULL,1);
+    INSERT INTO communication_preferences VALUES('alpha','appointment','paid-a','paid-a',NULL,1,0);
+    INSERT INTO communication_outbox(business_id,kind,visit_id,origin,event,due_at,created_at)
+       VALUES('alpha','appointment','paid-a','recovery-test','appointment_reminder',0,0);`)
+  evidence('recover-claim',5000,'DEMO-RESTORE-POSTING')
+  const posting=ack('recover-receipt','recover-claim')
+  db.prepare(posting.query).all(...posting.params)
+  command('recover-draft')
+  command('recover-invoice')
+  db.exec(`INSERT INTO finance_invoices VALUES('alpha','a-paid-a','recover-draft','draft',NULL,'{"unitMinor":10000}',10000,0,0,0,10000,1);
+    INSERT INTO finance_invoices VALUES('alpha','a-paid-a','recover-invoice','issued',1,'{"unitMinor":10000}',10000,0,0,0,10000,2);`)
+  const backup=resolve(file,'..','recovery-evidence.sqlite'), restored=resolve(file,'..','isolated-candidate.sqlite')
+  const manifest=resolve(file,'..','restore-manifest.json'), checkpoint=resolve(file,'..','authority-checkpoint.json')
+  const baseline='{"trustedCredentialIds":[],"trustedMemberships":[]}'
+  writeFileSync(checkpoint,baseline)
+  const checkpointSha=createHash('sha256').update(baseline).digest('hex')
+  const result=spawnSync(process.execPath,['scripts/backup-restore.mjs',file,backup,restored,manifest],{encoding:'utf8'})
+  assert.equal(result.status,0,result.stderr)
+  const proof=JSON.parse(result.stdout)
+  assert.deepEqual(proof,JSON.parse(readFileSync(manifest,'utf8')))
+  assert.equal(proof.sourceVersion,proof.targetVersion)
+  assert.equal(proof.issuedInvoiceTenants,1)
+  for (const table of ['finance_ledger','finance_posting_attribution','integration_event_outbox','crm_visit_links','communication_outbox']) {
+    assert.equal(proof.history[table].rows,1,table)
+    assert.match(proof.history[table].sha256,/^[a-f0-9]{64}$/)
+  }
+  const restoredDb=new DatabaseSync(restored,{readOnly:true})
+  try {
+    assert.ok(restoredDb.prepare("SELECT revoked_at FROM integration_credentials WHERE id='old-integration'").get().revoked_at>0)
+    assert.equal(restoredDb.prepare("SELECT count(*) AS n FROM platform_demo_allowlist").get().n,0)
+    assert.equal(restoredDb.prepare("SELECT settled_minor FROM finance_obligations WHERE id='a-paid-a'").get().settled_minor,5000)
+  } finally {restoredDb.close()}
+  const rehearsalArgs=['scripts/rehearse-restore-cutover.mjs',restored,checkpoint,checkpointSha,manifest]
+  const rehearsal=spawnSync(process.execPath,rehearsalArgs,{encoding:'utf8'})
+  assert.equal(rehearsal.status,0,rehearsal.stderr)
+  assert.equal(JSON.parse(rehearsal.stdout).manifestVerified,true)
+  const candidate=new DatabaseSync(restored)
+  try { candidate.exec("UPDATE finance_obligations SET settled_minor=1 WHERE id='a-paid-a'") }
+  finally { candidate.close() }
+  const rejected=spawnSync(process.execPath,rehearsalArgs,{encoding:'utf8'})
+  assert.notEqual(rejected.status,0)
+  assert.match(rejected.stderr,/no longer matches its manifest/)
+  const rejectedForLedger=spawnSync(process.execPath,rehearsalArgs.slice(0,-1),{encoding:'utf8'})
+  assert.notEqual(rejectedForLedger.status,0)
+  assert.match(rejectedForLedger.stderr,/Financial projection disagrees with ledger/)
+  t.diagnostic(JSON.stringify({sourceVersion:proof.sourceVersion,targetVersion:proof.targetVersion,
+    snapshotBytes:proof.backupBytes,candidateBytes:proof.restoredBytes,timingsMs:proof.elapsedMs,verifiedHistoryTables:Object.keys(proof.history).length}))
 })

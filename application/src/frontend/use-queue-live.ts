@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiFailure, call } from './identity-client'
+import { subscriptionEndedCode, subscriptionRefreshCode } from '../contracts/realtime'
 
 interface Cursor { epoch: string; version: number }
 type Connection = 'connecting' | 'live' | 'fallback' | 'paused'
@@ -178,10 +179,19 @@ export function useQueueLive<T extends Cursor>(endpoint: string, key?: string, e
           scheduleLoad()
         }
       })
-      next.addEventListener('close', () => {
+      next.addEventListener('close', event => {
         if (socket !== next || !active()) return
         socket = undefined
         window.clearTimeout(openDeadline)
+        if (event.code === subscriptionEndedCode) {
+          terminal = true
+          window.clearTimeout(cadence)
+          cadence = undefined
+          update({ connection: 'paused' })
+          void load()
+          return
+        }
+        if (event.code === subscriptionRefreshCode) scheduleLoad()
         if (openedAt && Date.now() - openedAt >= 15 * SECOND) { attempts = 0; polls = 0 }
         degraded()
       })

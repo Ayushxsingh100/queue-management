@@ -46,6 +46,10 @@ export default {
       dueSyntheticReminder: `UPDATE communication_outbox SET due_at=${now}-1
         WHERE kind='appointment' AND event='appointment_reminder' AND visit_id=?
           AND business_id IN(SELECT id FROM businesses WHERE slug LIKE 'synthetic-%')`,
+      expireSyntheticArrival: `UPDATE appointments SET occupied_from=occupied_from-starts_at+${now}-7200000,
+        occupied_to=occupied_to-starts_at+${now}-7200000,ends_at=ends_at-starts_at+${now}-7200000,
+        starts_at=${now}-7200000,local_day=date('now','-2 hours'),version=version+1
+        WHERE id=? AND status='confirmed' AND business_id IN(SELECT id FROM businesses WHERE slug LIKE 'synthetic-%')`,
     }
     if (payload.action === 'inspectOnboarding') {
       const out = await env.DB.prepare(`SELECT

@@ -186,6 +186,11 @@ export async function bookingDetails(store: Store, scope: Query) {
   return {...safe,queuePassId:queue?.passId ?? undefined,checkInWindow:queue?.checkInWindow ?? null}
 }
 
+export const appointmentArrivalElapsed=`a.starts_at < ${DB_NOW}-60000*coalesce((SELECT max(coalesce(p.late_minutes,15))
+  FROM queue_lanes l LEFT JOIN queue_lane_policies p ON p.business_id=l.business_id AND p.lane_id=l.id
+  WHERE l.business_id=a.business_id AND l.branch_id=a.branch_id AND (l.staff_id IS NULL OR l.staff_id=a.staff_id)
+  AND (l.service_id IS NULL OR l.service_id=a.service_id)),15)`
+
 export async function changeBooking(store: Store, scope: Query, operation: unknown, session?: Session) {
   if (operation!=='cancel' && (!session || (operation!=='confirm' && operation!=='no-show'))) return invalid()
   const row=await read(store,scope)
@@ -194,11 +199,7 @@ export async function changeBooking(store: Store, scope: Query, operation: unkno
   const status=operation==='cancel'?'cancelled':operation==='no-show'?'no-show':'confirmed'
   if (row.status===status) return bookingDetails(store,scope)
   const eligible=operation==='cancel'?"a.status IN ('pending','confirmed')":operation==='no-show'?"a.status='confirmed'":"a.status='pending'"
-  const elapsed=`a.starts_at < ${DB_NOW}-60000*coalesce((SELECT max(coalesce(p.late_minutes,15))
-    FROM queue_lanes l LEFT JOIN queue_lane_policies p ON p.business_id=l.business_id AND p.lane_id=l.id
-    WHERE l.business_id=a.business_id AND l.branch_id=a.branch_id AND (l.staff_id IS NULL OR l.staff_id=a.staff_id)
-    AND (l.service_id IS NULL OR l.service_id=a.service_id)),15)`
-  const timeGuard = operation==='no-show' ? elapsed : session ? '1' : `a.starts_at>${DB_NOW}+60000*coalesce((SELECT cancellation_notice
+  const timeGuard = operation==='no-show' ? appointmentArrivalElapsed : session ? '1' : `a.starts_at>${DB_NOW}+60000*coalesce((SELECT cancellation_notice
     FROM booking_branch_policy WHERE business_id=a.business_id AND branch_id=a.branch_id),0)`
   const committed=query(`changes()=1 AND EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=? AND a.id=? AND a.version=? AND a.status=?)`,
     business,appointment,next,status)

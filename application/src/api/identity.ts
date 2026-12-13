@@ -19,11 +19,14 @@ import { changeCommunicationPreference, communicationNotificationAccess, communi
   processLocalCommunications } from '../business/communications'
 import { changeCustomerVisit, customerDetails, listCustomers, saveCustomer, visitCandidates } from '../business/crm'
 import { operationalReport } from '../business/reporting'
+import { recordVisitFeedback } from '../business/visit-feedback'
+import { changeCustomerMerge } from '../business/customer-merge'
 import { financeDesk, financeNavigation, financeSettings, guestFinance, manageFinance } from '../business/finance'
 import { invoiceCommand, invoices, subscriptionCommand, subscriptionView } from '../business/billing'
 import { financialReport } from '../business/financial-report'
 import { changePlatform, platformDashboard, tenantPlanRequest, tenantPlans } from '../business/platform'
 import { changeIntegration, integrationAppointments, integrationView } from '../business/integrations'
+import { appointmentJobPolicy, runAppointmentJobs, updateAppointmentJobs } from '../business/appointment-jobs'
 import { readIndustryTemplate, saveIndustryTemplate } from '../business/industry-templates'
 import { readAssistantConfiguration, saveAssistantConfiguration } from '../business/assistant-configuration'
 import { appointmentGuard } from '../business/operational-permissions'
@@ -274,6 +277,13 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     await requireSession(c,true),await input(c))))
   app.get('/workspaces/:id/booking-policy/:branch',async c=>c.json(await bookingPolicy(store,identifier(c.req.param('id')),
     await requireSession(c,true),identifier(c.req.param('branch')))))
+  const jobs='/workspaces/:id/appointment-jobs/:branch'
+  app.get(jobs,async c=>c.json(await appointmentJobPolicy(store,await requireSession(c),identifier(c.req.param('id')),
+    identifier(c.req.param('branch')))))
+  app.put(jobs,async c=>c.json(await updateAppointmentJobs(store,await requireSession(c),identifier(c.req.param('id')),
+    identifier(c.req.param('branch')),await input(c))))
+  app.post(jobs,async c=>c.json(await runAppointmentJobs(store,await requireSession(c),identifier(c.req.param('id')),
+    identifier(c.req.param('branch')))))
   app.post('/workspaces/:id/booking-series',async c=>c.json(await recurringBooking(store,identifier(c.req.param('id')),
     await requireSession(c,true),await input(c),c.req.header('Idempotency-Key') ?? '')))
   app.get('/workspaces/:id/booking-series/:series',async c=>c.json(await seriesDetails(store,identifier(c.req.param('id')),
@@ -323,6 +333,10 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     if((await input(c)).operation!=='cancel') throw new Rejected(400,'invalid_operation_details')
     return c.json(await cancelWalkIn(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key'),notifyQueue))
   })
+  app.post('/guest/queue/:id/feedback', async c => {
+    await admit('track',c.req.raw)
+    return c.json(await recordVisitFeedback(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key'),await input(c)))
+  })
   app.get('/public/:slug/waiting/:lane', async c =>
     c.json(await publicWaiting(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))),identifier(c.req.param('lane')))))
   for(const kind of ['appointment','walk-in'] as const) {
@@ -347,6 +361,8 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.get('/workspaces/:id/customers/:customer/visits',async c=>c.json(await visitCandidates(store,identifier(c.req.param('id')),
     await requireSession(c),identifier(c.req.param('customer')),new URL(c.req.url).searchParams)))
   app.post('/workspaces/:id/customers/:customer/visits',async c=>c.json(await changeCustomerVisit(store,identifier(c.req.param('id')),
+    await requireSession(c),identifier(c.req.param('customer')),await input(c))))
+  app.post('/workspaces/:id/customers/:customer/merge',async c=>c.json(await changeCustomerMerge(store,identifier(c.req.param('id')),
     await requireSession(c),identifier(c.req.param('customer')),await input(c))))
   app.get('/workspaces/:id/reports',async c=>c.json(await operationalReport(store,identifier(c.req.param('id')),
     await requireSession(c),new URL(c.req.url).searchParams)))

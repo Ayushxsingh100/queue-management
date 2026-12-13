@@ -12,3 +12,11 @@
 .report-chart { display: grid; gap: .45rem; list-style: none; }
 .report-chart li { display: grid; grid-template-columns: minmax(3.5rem,6rem) minmax(4rem,1fr) 3rem; align-items: center; gap: .5rem; }
 .report-chart progress { width: 100%; accent-color: var(--accent); }
+@media print {
+  body:has(.operational-report) :not(:has(.operational-report, .operational-report *), .operational-report, .operational-report *) {
+    display: none !important;
+  }
+  .operational-report { border: 0; box-shadow: none; padding: 0; color: black; background: white; }
+  .operational-report button, .operational-report form, .operational-report .report-private-feedback { display: none !important; }
+  .operational-report .report-scroll { overflow: visible; }
+}

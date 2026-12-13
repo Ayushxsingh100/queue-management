@@ -4,6 +4,7 @@ import { ApiFailure, call, describeError, write } from './identity-client'
 import { AppointmentCheckInQr } from './queue-qr'
 import { VisitNotifications } from './communications'
 import { GuestPayment } from './payment'
+import { AppointmentJobs } from './appointment-jobs'
 import { BookingAssistant, type AssistantBranch, type AssistantService, type AssistantStaff, type AssistantSelection } from './booking-assistant'
 import { timePreferenceDistance } from '../domain/booking-assistant'
 import './appointments.css'
@@ -745,5 +746,5 @@ function BookingPolicyEditor({endpoint,branches}:{endpoint:string;branches:{id:s
       <Field label="Guest rescheduling notice (minutes)"><input className="ui-input" name="rescheduling" type="number"
         min="0" max="10080" defaultValue={settings.reschedulingNotice} required /></Field>
     </div><div><Button disabled={busy}>Save booking policy</Button></div>
-  </form>}</details>
+  </form>}{branch && <AppointmentJobs key={branch} path={endpoint+'/appointment-jobs/'+encodeURIComponent(branch)} />}</details>
 }

@@ -145,10 +145,14 @@ export async function changeMember(store: Store, session: Session, business: str
   requireFresh(session)
   if (target === session.userId) throw new Rejected(403, 'self_membership_change_denied')
   const operation = input.operation
+  if(operation==='branch-assign'||operation==='branch-revoke') {
+    await updateBranchGrant(store,session,business,target,input,operation)
+    return
+  }
   if (operation !== 'assign' && operation !== 'revoke' && operation !== 'transfer') throw new Rejected(400, 'invalid_membership_change')
   const branchAdmin=input.role==='branch-administrator' && operation==='assign'
   const assigned = operation === 'assign' ? assignment(branchAdmin ? 'branch-member' : input.role, input.branchId) : null
-  const authority = workspaceGuard(session, business, operation === 'transfer' || assigned?.role === 'administrator' ? 'owner' : 'manager')
+  const authority = workspaceGuard(session, business, operation === 'transfer' || assigned?.role === 'administrator' || branchAdmin ? 'owner' : 'manager')
   const eligible = query(`EXISTS(
     SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id
     JOIN memberships actor ON actor.business_id=m.business_id AND actor.user_id=?
@@ -195,4 +199,28 @@ export async function changeMember(store: Store, session: Session, business: str
   }
   if (!done) throw new Rejected(404, 'membership_change_unavailable')
   return rotated
+}
+
+async function updateBranchGrant(store:Store,session:Session,business:string,target:string,input:Record<string,unknown>,
+  operation:'branch-assign'|'branch-revoke') {
+  const branchAdmin=input.role==='branch-administrator'
+  const assigned=assignment(operation==='branch-revoke'||branchAdmin?'branch-member':input.role,input.branchId)
+  const branch=assigned.branchId
+  if(!branch||assigned.role==='administrator') throw new Rejected(400,'invalid_branch_assignment')
+  const role=branchAdmin?'branch-administrator':assigned.role
+  const eligible=query(`EXISTS(SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id
+    WHERE m.business_id=? AND m.user_id=? AND m.status='active' AND m.role_id IS NULL AND u.status='active')
+    AND EXISTS(SELECT 1 FROM operation_branches WHERE business_id=? AND id=? AND active=1)`,business,target,business,branch)
+  const exists=operation==='branch-revoke'?query(
+    'EXISTS(SELECT 1 FROM branch_grants WHERE business_id=? AND branch_id=? AND user_id=?)',business,branch,target):query('1')
+  const done=await guardedWrite(store,{type:'membership.'+operation,actor:session.userId,business,subject:target},
+    and(workspaceGuard(session,business,branchAdmin?'owner':'manager'),eligible,exists),gate=>[
+      query(`UPDATE memberships SET authority_since=${DB_NOW} WHERE business_id=? AND user_id=? AND ${gate.text}`,business,target,...gate.values),
+      ...(branchAdmin?[query(`INSERT INTO roles SELECT ?,'branch-administrator','Branch administrator' WHERE ${gate.text}
+        ON CONFLICT(business_id,id) DO NOTHING`,business,...gate.values)]:[]),
+      query('DELETE FROM branch_grants WHERE business_id=? AND branch_id=? AND user_id=? AND '+gate.text,business,branch,target,...gate.values),
+      ...(operation==='branch-assign'?[query(`INSERT INTO branch_grants SELECT ?,?,?,? WHERE ${gate.text}`,
+        business,branch,target,role,...gate.values)]:[]),
+    ])
+  if(!done) throw new Rejected(404,'membership_change_unavailable')
 }

@@ -4,6 +4,8 @@ import { Rejected } from '../identity/protocol'
 import { query, type Query, type Store } from '../persistence/d1/store'
 import { flag, id, integer, invalid, items, text } from './operations-input'
 import { workspaceGuard, workspaceReadGuard } from './profile'
+import { financeGuard } from './finance-authority'
+import { operationalGuard } from './operational-permissions'
 
 const unavailable=()=>new Rejected(404,'customer_unavailable')
 const changed=()=>new Rejected(409,'customer_changed')
@@ -20,7 +22,10 @@ async function canRead(store:Store,session:Session,business:string) {
 }
 
 export async function listCustomers(store:Store,business:string,session:Session,params:URLSearchParams) {
-  const scope=await canRead(store,session,business)
+  const exporting=params.get('export')==='1'
+  if (exporting) requireFresh(session)
+  const readScope=await canRead(store,session,business)
+  const scope=exporting?and(readScope,operationalGuard(session,business,'crm.export',undefined,true)):readScope
   const name=text(params.get('q') ?? undefined,70)
   const tag=text(params.get('tag') ?? undefined,30)
   const after=params.get('after') ? id(params.get('after')) : ''
@@ -29,18 +34,22 @@ export async function listCustomers(store:Store,business:string,session:Session,
   if(!['','new','returning','frequent','inactive','unvisited'].includes(segment))return invalid()
   const segmentSql=`CASE WHEN visit_total=0 THEN 'unvisited' WHEN last_visit<? THEN 'inactive'
     WHEN visit_total>=5 THEN 'frequent' WHEN visit_total>=2 THEN 'returning' ELSE 'new' END`
-  const exporting=params.get('export')==='1'
   const limit=exporting ? 500 : 40
   const columns=exporting ? profileColumns.replace('c.notes','\'\' AS notes') : profileColumns
   const rows=await store.list<Profile & {segment:string}>(query(`
     WITH profiles AS (
       SELECT ${columns},(SELECT count(*) FROM crm_visit_links l JOIN crm_operational_visits v
         ON v.business_id=l.business_id AND v.kind=l.kind AND v.visit_id=l.visit_id
-        WHERE l.business_id=c.business_id AND l.customer_id=c.id AND v.status='completed') AS visit_total,
+        WHERE l.business_id=c.business_id AND l.customer_id IN (
+          SELECT c.id UNION ALL SELECT m.source_id FROM crm_active_merges m WHERE m.business_id=c.business_id AND m.target_id=c.id
+        ) AND v.status='completed') AS visit_total,
       (SELECT max(v.happened_at) FROM crm_visit_links l JOIN crm_operational_visits v
         ON v.business_id=l.business_id AND v.kind=l.kind AND v.visit_id=l.visit_id
-        WHERE l.business_id=c.business_id AND l.customer_id=c.id AND v.status='completed') AS last_visit
+        WHERE l.business_id=c.business_id AND l.customer_id IN (
+          SELECT c.id UNION ALL SELECT m.source_id FROM crm_active_merges m WHERE m.business_id=c.business_id AND m.target_id=c.id
+        ) AND v.status='completed') AS last_visit
       FROM crm_customers c WHERE c.business_id=? AND c.archived=? AND c.id>? AND ${scope.text}
+      AND NOT EXISTS(SELECT 1 FROM crm_active_merges m WHERE m.business_id=c.business_id AND m.source_id=c.id)
       AND (?='' OR instr(lower(c.name),lower(?))>0 OR instr(lower(c.contact),lower(?))>0)
       AND (?='' OR EXISTS(SELECT 1 FROM json_each(c.tags) WHERE lower(value)=lower(?)))
     ), classified AS (SELECT *,${segmentSql} AS segment FROM profiles)
@@ -55,17 +64,41 @@ export async function customerDetails(store:Store,business:string,session:Sessio
   const match=and(scope,customerScope(business,customerId))
   const row=await store.first<Profile>(query('SELECT '+profileColumns+' FROM crm_customers c WHERE '+match.text,...match.values))
   if(!row) throw unavailable()
-  const facts=and(scope,query('l.business_id=? AND l.customer_id=?',business,customerId))
+  const facts=and(scope,query(`l.business_id=? AND l.customer_id IN (
+    SELECT ? UNION ALL SELECT source_id FROM crm_active_merges WHERE business_id=? AND target_id=?
+  )`,business,customerId,business,customerId))
   const joined=' FROM crm_visit_links l JOIN crm_operational_visits v ON v.business_id=l.business_id AND v.kind=l.kind AND v.visit_id=l.visit_id'
-  const [history,total]=await Promise.all([
-    store.list(query('SELECT v.kind,v.visit_id AS id,v.happened_at AS happenedAt,v.status,'+
+  const [history,total,merges,mergedInto,spending]=await Promise.all([
+    store.list(query('SELECT v.kind,v.visit_id AS id,v.happened_at AS happenedAt,v.status,l.customer_id AS linkedCustomerId,'+
       '(SELECT name FROM operation_services s WHERE s.business_id=v.business_id AND s.id=v.service_id) AS service'+
       joined+' WHERE '+facts.text+' ORDER BY v.happened_at DESC,v.visit_id LIMIT 40',...facts.values)),
     store.first<{completed:number;lastVisit:number|null}>(query(
       'SELECT count(*) AS completed,max(v.happened_at) AS lastVisit'+joined+
       " WHERE v.status='completed' AND "+facts.text,...facts.values)),
+    store.list<{ id:string; name:string }>(query(`SELECT m.id,c.name FROM crm_active_merges m
+      JOIN crm_customers c ON c.business_id=m.business_id AND c.id=m.source_id
+      WHERE m.business_id=? AND m.target_id=? AND ${scope.text} ORDER BY c.name,m.id LIMIT 20`,business,customerId,...scope.values)),
+    store.first<{ id: string }>(query('SELECT target_id AS id FROM crm_active_merges WHERE business_id=? AND source_id=? AND '+scope.text,
+      business,customerId,...scope.values)),
+    customerSpending(store,business,session,customerId),
   ])
-  return {customer:customerProjection(row),history,completed:total?.completed ?? 0,lastVisit:total?.lastVisit ?? null}
+  return {customer:customerProjection(row),history,completed:total?.completed ?? 0,lastVisit:total?.lastVisit ?? null,
+    merges,mergedInto:mergedInto?.id,spending}
+}
+
+async function customerSpending(store:Store,business:string,session:Session,customerId:string) {
+  const capability=financeGuard(session,business,'report.read',query('o.branch_id'))
+  const allowed=financeGuard(session,business,'report.read',query('b.id'))
+  const branches=await store.first<{ count:number }>(query(
+    'SELECT count(*) AS count FROM operation_branches b WHERE b.business_id=? AND '+allowed.text,business,...allowed.values))
+  if (!branches?.count) return undefined
+  const postings=await store.list<{ amount:number }>(query(`SELECT CASE l.kind WHEN 'receipt' THEN l.amount_minor
+    WHEN 'refund-reversal' THEN l.amount_minor ELSE -l.amount_minor END AS amount
+    FROM finance_posting_attribution p JOIN finance_ledger l ON l.business_id=p.business_id AND l.id=p.posting_id
+    JOIN finance_obligations o ON o.business_id=l.business_id AND o.id=l.obligation_id
+    WHERE p.business_id=? AND p.customer_id=? AND l.kind IN('receipt','receipt-reversal','refund','refund-reversal')
+    AND ${capability.text} LIMIT 4001`,business,customerId,...capability.values))
+  return { minor:postings.length>4000 ? null : postings.reduce((sum,entry)=>sum+entry.amount,0), currency:'INR' }
 }
 
 export async function visitCandidates(store:Store,business:string,session:Session,customerId:string,params:URLSearchParams) {
@@ -75,8 +108,9 @@ export async function visitCandidates(store:Store,business:string,session:Sessio
     ' (SELECT name FROM operation_services s WHERE s.business_id=v.business_id AND s.id=v.service_id) AS service'+
     ' FROM crm_operational_visits v WHERE v.business_id=? AND v.happened_at>? AND instr(lower(v.name),lower(?))>0 AND '+scope.text+
     ' AND EXISTS(SELECT 1 FROM crm_customers c WHERE c.business_id=v.business_id AND c.id=? AND c.archived=0)'+
+    ' AND NOT EXISTS(SELECT 1 FROM crm_active_merges m WHERE m.business_id=v.business_id AND m.source_id=?)'+
     ' AND NOT EXISTS(SELECT 1 FROM crm_visit_links l WHERE l.business_id=v.business_id AND l.kind=v.kind AND l.visit_id=v.visit_id)'+
-    ' ORDER BY v.happened_at DESC,v.visit_id LIMIT 20',business,Date.now()-31*day,name,...scope.values,customerId))}
+    ' ORDER BY v.happened_at DESC,v.visit_id LIMIT 20',business,Date.now()-31*day,name,...scope.values,customerId,customerId))}
 }
 
 export async function saveCustomer(store:Store,business:string,session:Session,input:Record<string,unknown>,key:string) {
@@ -110,7 +144,9 @@ export async function saveCustomer(store:Store,business:string,session:Session,i
     }
   } else {
     const version=integer(input.version,1,Number.MAX_SAFE_INTEGER)
-    const gate=and(scope,query('EXISTS(SELECT 1 FROM crm_customers WHERE business_id=? AND id=? AND version=?)',business,customer,version))
+    const gate=and(scope,query('EXISTS(SELECT 1 FROM crm_customers WHERE business_id=? AND id=? AND version=?)',business,customer,version),
+      query('NOT EXISTS(SELECT 1 FROM crm_active_merges WHERE business_id=? AND (source_id=? OR (?=1 AND target_id=?)))',
+        business,customer,archived,customer))
     if(!await guardedWrite(store,detail,gate,approved=>[query(
       'UPDATE crm_customers SET name=?,contact=?,notes=?,tags=?,communication_preference=?,archived=?,version=version+1,updated_at='+DB_NOW+
       ' WHERE business_id=? AND id=? AND '+approved.text,...fields,business,customer,...approved.values)])) throw changed()
@@ -126,7 +162,8 @@ export async function changeCustomerVisit(store:Store,business:string,session:Se
   const linkKey=[business,kind,visit] as const
   const scope=workspaceGuard(session,business,'manager')
   const gateParts:Query[]=[scope,query('EXISTS(SELECT 1 FROM crm_customers WHERE business_id=? AND id=?'+
-    (operation==='link' ? ' AND archived=0)' : ')'),business,customerId)]
+    (operation==='link' ? ' AND archived=0)' : ')'),business,customerId),
+    query('NOT EXISTS(SELECT 1 FROM crm_active_merges WHERE business_id=? AND source_id=?)',business,customerId)]
   let command:(approved:Query)=>Query
   if(operation==='link') {
     gateParts.push(query('EXISTS(SELECT 1 FROM crm_operational_visits WHERE business_id=? AND kind=? AND visit_id=?)',...linkKey))

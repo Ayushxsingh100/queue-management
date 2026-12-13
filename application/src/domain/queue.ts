@@ -168,18 +168,19 @@ export function chooseQueueDispatch(input: QueueInput) {
 }
 
 function simulate(input: QueueInput, horizon: number, factor: number, limit: number) {
-  const candidates = input.entries.map(entry => ({
-    entry, earliest: eligibilityTime(entry), length: duration(entry, factor),
+  const candidates = input.entries.map((entry,index) => ({
+    entry,index,earliest: eligibilityTime(entry), length: duration(entry, factor),
   }))
   const staff = input.staff.map(member => ({
     ...member, working: ordered(member.working), blocked: ordered(member.blocked ?? []), free: input.now,
     eligible: candidates.filter(candidate => compatible(candidate.entry, member)).map(candidate => ({ ...candidate, fit: -Infinity })),
   }))
   const served = new Map<string, number>()
+  const servedIndices=new Uint8Array(candidates.length)
   function refreshFits(member: typeof staff[number]) {
     let changed = false
     for (const candidate of member.eligible) {
-      if (candidate.fit >= member.free || served.has(candidate.entry.id)) continue
+      if (candidate.fit >= member.free || servedIndices[candidate.index]) continue
       candidate.fit = earliestFit(member.working, member.blocked,
         Math.max(member.free, candidate.earliest), candidate.length, horizon)
       changed = true
@@ -189,18 +190,19 @@ function simulate(input: QueueInput, horizon: number, factor: number, limit: num
   for (const member of staff) refreshFits(member)
   let streak = input.appointmentStreak ?? 0
   while (served.size < limit) {
-    let chosen: { member: typeof staff[number]; entry: QueueCandidate; time: number; length: number } | undefined
+    let chosen: { member: typeof staff[number]; entry: QueueCandidate; index:number; time: number; length: number } | undefined
     for (const member of staff) {
-      for (const { entry, length, fit: time } of member.eligible) {
+      for (const { entry,index,length,fit:time } of member.eligible) {
         if (!Number.isFinite(time) || (chosen && time > chosen.time)) break
-        if (served.has(entry.id)) continue
+        if (servedIndices[index]) continue
         const order = chosen ? time - chosen.time ||
           compareEntries(entry, chosen.entry, time, input.policy, streak) || compareIds(member.id, chosen.member.id) : -1
-        if (order < 0) chosen = { member, entry, time, length }
+        if (order < 0) chosen = { member, entry,index,time,length }
       }
     }
     if (!chosen) break
     served.set(chosen.entry.id, chosen.time)
+    servedIndices[chosen.index]=1
     chosen.member.free = chosen.time + chosen.length
     // Only the chosen worker's availability changed. Rank and ties are still evaluated at selection time.
     refreshFits(chosen.member)

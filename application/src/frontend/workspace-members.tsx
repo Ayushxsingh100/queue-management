@@ -59,9 +59,10 @@ export function Members({ id, owner, loginName, branches, refreshWorkspace }: {
     void act(async () => { setCode((await write<{ code: string }>(base + '/invitations', data)).code) }, 'Invitation created.')
   }
 
-  function change(member: Member, operation: 'assign' | 'transfer' | 'revoke', fields = {}) {
+  function change(member: Member, operation: 'assign' | 'transfer' | 'revoke' | 'branch-assign' | 'branch-revoke', fields = {}) {
     if (operation === 'transfer' && !window.confirm('Transfer ownership to ' + member.loginName + '? You will become an administrator.')) return
     if (operation === 'revoke' && !window.confirm('Revoke this membership?')) return
+    if (operation === 'branch-revoke' && !window.confirm('Remove access to this branch?')) return
     void act(async () => {
       await write(base + '/members/' + member.userId, { operation, ...fields })
       if (operation === 'transfer') refreshWorkspace()
@@ -106,6 +107,24 @@ export function Members({ id, owner, loginName, branches, refreshWorkspace }: {
                   <AssignmentFields owner={owner} branches={branches} prefix={member.userId} />
                   <Button disabled={busy}>Update role or branch</Button>
                 </form>}
+                {member.role===null && <details><summary>Manage individual branch access</summary>
+                  <form className="phase-form" onSubmit={event=>{
+                    event.preventDefault();change(member,'branch-assign',Object.fromEntries(new FormData(event.currentTarget)))
+                  }}>
+                    <label className="phase-field">Individual branch<select className="ui-input" name="branchId" required>
+                      <option value="">Choose a branch</option>{branches.map(branch=><option key={branch.id} value={branch.id}>{branch.name}</option>)}
+                    </select></label>
+                    <label className="phase-field">Individual branch role<select className="ui-input" name="role">
+                      <option value="staff">Staff member</option><option value="receptionist">Receptionist</option>
+                      <option value="branch-member">Branch member</option>
+                      {owner && <option value="branch-administrator">Branch administrator</option>}
+                    </select></label>
+                    <Button disabled={busy}>Save this branch role</Button>
+                  </form>
+                  <div className="phase-actions">{[...new Set(member.grants.map(grant=>grant.branchId))].map(branchId=>
+                    <Button key={branchId} disabled={busy} onClick={()=>change(member,'branch-revoke',{branchId})}>
+                      Remove {branches.find(branch=>branch.id===branchId)?.name??branchId} access</Button>)}</div>
+                </details>}
                 <div className="phase-actions">
                   <Button disabled={busy} onClick={() => change(member, 'revoke')}>Revoke membership</Button>
                   {owner && member.role !== 'owner' && <Button disabled={busy} onClick={() => change(member, 'transfer')}>Transfer ownership</Button>}

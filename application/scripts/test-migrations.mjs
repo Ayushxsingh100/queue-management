@@ -132,6 +132,13 @@ try {
   assert.deepEqual(select('PRAGMA foreign_key_check'),[])
   assert.deepEqual(select("SELECT id FROM businesses WHERE id='upgrade-tenant'"),[{id:'upgrade-tenant'}])
   console.log('Local D1 v21 to v23 upgrade preserved the tenant and passed foreign_key_check.')
+  const assistant='0024_assistant_public_configuration.sql'
+  copyFileSync(join('migrations',assistant),join(migrations,assistant))
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version,24)
+  assert.deepEqual(select('PRAGMA foreign_key_check'),[])
+  assert.equal(select('SELECT count(*) AS count FROM assistant_service_aliases')[0].count,0)
+  console.log('Local D1 v23 to v24 upgrade passed foreign_key_check and left publication opt-in.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

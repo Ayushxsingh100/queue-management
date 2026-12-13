@@ -25,11 +25,17 @@ export async function catalog(store: Store, business: string) {
   const scope = publicScope(business)
   const load = (sql: string) => store.list<Record<string,unknown>>(query(sql + ` AND ${scope.text} ORDER BY 2 LIMIT 50`,business,...scope.values))
   const [branches,services,staff] = await Promise.all([
-    load(`SELECT b.id,b.display_name AS name,o.time_zone AS timeZone FROM operation_branches o JOIN branches b USING(business_id,id)
+    load(`SELECT b.id,b.display_name AS name,o.time_zone AS timeZone,CASE WHEN pub.show_address=1 THEN o.address END AS address,
+      json_extract(p.profile_json,'$.timezone') AS businessZone,coalesce(c.week,'[]') AS hours
+      FROM operation_branches o JOIN branches b USING(business_id,id)
+      JOIN business_profiles p USING(business_id)
+      LEFT JOIN operation_calendars c ON c.business_id=o.business_id AND c.scope='branch' AND c.branch_id=o.id
+      LEFT JOIN assistant_branch_publication pub ON pub.business_id=o.business_id AND pub.branch_id=o.id
       WHERE o.business_id=? AND o.active=1`),
-    load(`SELECT s.id,s.name,s.duration_minutes AS durationMinutes,s.questions,
+    load(`SELECT s.id,s.name,s.duration_minutes AS durationMinutes,s.price_minor AS priceMinor,s.currency,s.questions,coalesce(x.aliases,'[]') AS aliases,
       (SELECT json_group_array(DISTINCT branch_id) FROM appointment_eligibility e WHERE e.business_id=s.business_id AND e.service_id=s.id) AS branchIds
-      FROM operation_services s WHERE s.business_id=? AND EXISTS(
+      FROM operation_services s LEFT JOIN assistant_service_aliases x ON x.business_id=s.business_id AND x.service_id=s.id
+      WHERE s.business_id=? AND EXISTS(
         SELECT 1 FROM appointment_eligibility e WHERE e.business_id=s.business_id AND e.service_id=s.id)`),
     load(`SELECT s.id,s.name,
       (SELECT json_group_array(DISTINCT branch_id) FROM appointment_eligibility e WHERE e.business_id=s.business_id AND e.staff_id=s.id) AS branchIds,
@@ -38,8 +44,9 @@ export async function catalog(store: Store, business: string) {
         SELECT 1 FROM appointment_eligibility e WHERE e.business_id=s.business_id AND e.staff_id=s.id)`),
   ])
   return {
-    branches,
-    services: services.map(s=>({...s,branchIds:JSON.parse(String(s.branchIds)),questions:JSON.parse(String(s.questions))})),
+    branches:branches.map(b=>({...b,hours:JSON.parse(String(b.hours))})),
+    services: services.map(s=>({...s,branchIds:JSON.parse(String(s.branchIds)),questions:JSON.parse(String(s.questions)),
+      aliases:JSON.parse(String(s.aliases))})),
     staff: staff.map(s=>({...s,branchIds:JSON.parse(String(s.branchIds)),serviceIds:JSON.parse(String(s.serviceIds))})),
   }
 }

@@ -22,6 +22,7 @@ import { operationalReport } from '../business/reporting'
 import { financeDesk, financeNavigation, financeSettings, guestFinance, manageFinance } from '../business/finance'
 import { invoiceCommand, invoices, subscriptionCommand, subscriptionView } from '../business/billing'
 import { financialReport } from '../business/financial-report'
+import { readAssistantConfiguration, saveAssistantConfiguration } from '../business/assistant-configuration'
 import { appointmentGuard } from '../business/operational-permissions'
 import { admit } from './public-admission'
 import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, waitlistDesk } from '../business/waitlist'
@@ -217,6 +218,12 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.get('/public/:slug/media/:slot', async c => readMedia(store, publicSlug(c.req.param('slug')), mediaSlot(c.req.param('slot'))))
   app.get('/public/:slug/booking/catalog', async c =>
     c.json(await catalog(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))))))
+  app.get('/workspaces/:id/assistant-configuration',async c=>
+    c.json(await readAssistantConfiguration(store,await requireSession(c),identifier(c.req.param('id')))))
+  app.post('/workspaces/:id/assistant-configuration',async c=>{
+    await saveAssistantConfiguration(store,await requireSession(c),identifier(c.req.param('id')),await input(c))
+    return c.body(null,204)
+  })
   app.get('/public/:slug/booking/slots', async c => {
     await admit('slots',c.req.raw)
     return c.json(await publicSlots(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))),new URL(c.req.url).searchParams))

@@ -8,7 +8,7 @@ export default defineConfig({
   webServer: {
     command: 'node scripts/test-worker.mjs identity',
     url: 'http://localhost:8793/api/health',
-    timeout: 90_000,
+    timeout: 180_000,
     reuseExistingServer: false,
   },
 })

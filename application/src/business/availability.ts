@@ -44,6 +44,11 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
         WHERE m.business_id=st.business_id AND m.user_id=st.user_id AND m.status='active' AND u.status='active'))
     ORDER BY st.id LIMIT 16`,business,service,branch,filter,filter,...scope.values))
   if (!eligible.length) return {slots:[]}
+  const plan=await store.first<{limit:number;effective:number;existingDate:string|null}>(query(`
+    SELECT e.booking_limit AS "limit",e.effective,
+      (SELECT local_day FROM appointments WHERE business_id=e.business_id AND id=?) AS existingDate
+    FROM platform_entitlements e WHERE e.business_id=? AND ${scope.text}`,except??null,business,...scope.values))
+  if (plan && !plan.effective && !plan.existingDate) return {slots:[]}
   const rules = await store.list<Rule>(query(`
     SELECT scope,staff_id AS staffId,week,overrides,blocked FROM operation_calendars WHERE business_id=?
       AND (scope='business' OR branch_id=? OR staff_id IN(SELECT value FROM json_each(?))) AND ${scope.text}`,
@@ -64,6 +69,14 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
     GROUP BY local_day HAVING count(*)>=?`,business,branch,service,except ?? '',bookingDay(first.branchZone,from-DAY),
     bookingDay(first.branchZone,to+DAY),...scope.values,first.dailyLimit))
   const atLimit = new Set(fullDays.map(day=>day.local_day))
+  const planDays=plan && plan.effective ? await store.list<{local_day:string}>(query(`
+    SELECT local_day FROM appointments WHERE business_id=? AND status<>'cancelled' AND id<>?
+      AND local_day BETWEEN ? AND ? AND ${scope.text} GROUP BY local_day HAVING count(*)>=?`,
+  business,except??'',bookingDay(first.branchZone,from-DAY),bookingDay(first.branchZone,to+DAY),...scope.values,plan.limit)) : []
+  const planFull=new Set(planDays.map(day=>day.local_day))
+  function dateAllowed(date:string) {
+    return !atLimit.has(date) && (!plan || date===plan.existingDate || (Boolean(plan.effective) && plan.limit>0 && !planFull.has(date)))
+  }
   const slots = eligible.flatMap(staff => {
     const match = rules.find(rule=>rule.staffId === staff.staffId)
     if (!match) return []
@@ -78,7 +91,7 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
       ...occupied.filter(item=>item.staffId===staff.staffId)]
     return findAvailability({from,to,now,calendars,blocked,durationMinutes:staff.duration,
       beforeMinutes:staff.before,afterMinutes:staff.after,noticeMinutes:staff.notice,advanceMinutes:staff.advance,
-      limit:128}).filter(slot=>!atLimit.has(bookingDay(staff.branchZone,slot.start))).map(slot=>({...staff,...slot}))
+      limit:128}).filter(slot=>dateAllowed(bookingDay(staff.branchZone,slot.start))).map(slot=>({...staff,...slot}))
   })
   slots.sort((a,b)=>a.start-b.start || a.staffId.localeCompare(b.staffId))
   return {slots:slots.slice(0,128)}

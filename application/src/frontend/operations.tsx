@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Button, Input } from './components'
 import { ApiFailure, call, describeError, write } from './identity-client'
+import { AssistantSettings } from './assistant-settings'
 import './operations.css'
 
 interface Versioned { id: string; version: number }
@@ -569,5 +570,7 @@ export function Operations({ id }: { id: string }) {
       <AvailabilityPreview key={id} path={path} view={view} />
     </> :
       <EntityPane key={pane} kind={pane} view={view} busy={busy} save={save} />)}
+    {view?.canManage && (pane==='branch'||pane==='service') && <AssistantSettings business={id}
+      branches={view.branches.filter(branch=>branch.active)} services={view.services.filter(service=>service.active)} />}
   </div>
 }

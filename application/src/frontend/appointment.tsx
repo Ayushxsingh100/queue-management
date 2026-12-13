@@ -4,11 +4,13 @@ import { ApiFailure, call, describeError, write } from './identity-client'
 import { AppointmentCheckInQr } from './queue-qr'
 import { VisitNotifications } from './communications'
 import { GuestPayment } from './payment'
+import { BookingAssistant, type AssistantBranch, type AssistantService, type AssistantStaff, type AssistantSelection } from './booking-assistant'
+import { timePreferenceDistance } from '../domain/booking-assistant'
 import './appointments.css'
 
-interface Branch { id: string; name: string; timeZone: string }
-interface Service { id: string; name: string; durationMinutes: number; branchIds: string[]; questions: string[] }
-interface Staff { id: string; name: string; branchIds: string[]; serviceIds: string[] }
+interface Branch extends AssistantBranch { businessZone?:string }
+interface Service extends AssistantService { questions: string[] }
+type Staff = AssistantStaff
 interface Catalog { branches: Branch[]; services: Service[]; staff: Staff[] }
 interface Slot { staffId: string; start: number; end: number }
 interface Appointment {
@@ -75,11 +77,12 @@ function guestHref(id: string, key: string) {
 
 interface BookingSelection { branch?: string; service?: string }
 export function BookingForm({ slug, branch, service }: BookingSelection & { slug: string }) {
-  return <BookForm key={slug} endpoint={'/public/' + encodeURIComponent(slug) + '/booking'} guest branch={branch} service={service} />
+  return <BookForm key={slug} endpoint={'/public/' + encodeURIComponent(slug) + '/booking'} guest branch={branch} service={service}
+    assistantQueueLink={'/profile/'+encodeURIComponent(slug)+'?mode=walk-in'} />
 }
 
-function BookForm({ endpoint, guest, onBooked, branch: initialBranch, service: initialService }:
-  BookingSelection & { endpoint: string; guest: boolean; onBooked?: () => void }) {
+function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initialBranch, service: initialService }:
+  BookingSelection & { endpoint: string; guest: boolean; onBooked?: () => void; assistantQueueLink?:string }) {
   const [catalog, setCatalog] = useState<Catalog>()
   const [branchId, setBranch] = useState('')
   const [serviceId, setService] = useState('')
@@ -127,18 +130,29 @@ function BookForm({ endpoint, guest, onBooked, branch: initialBranch, service: i
 
   async function check(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!branch || !service || !date) return
-    const parsed = Date.parse(date + 'T00:00:00Z')
+    await loadSlots({branchId,serviceId,staffId,date})
+  }
+
+  async function loadSlots(selection:AssistantSelection) {
+    const branch=catalog?.branches.find(item=>item.id===selection.branchId)
+    const service=catalog?.services.find(item=>item.id===selection.serviceId && item.branchIds.includes(selection.branchId))
+    if (!branch || !service || !selection.date || busy) return
+    const parsed = Date.parse(selection.date + 'T00:00:00Z')
     if (!Number.isFinite(parsed)) return
+    setBranch(selection.branchId);setService(selection.serviceId);setStaff(selection.staffId);setDate(selection.date)
     setBusy(true); resetSlots(); setConfirmation(undefined)
     const query = new URLSearchParams({
-      branchId, serviceId, from: String(localDayBoundary(date, branch.timeZone)),
+      branchId:selection.branchId, serviceId:selection.serviceId, from: String(localDayBoundary(selection.date, branch.timeZone)),
       to: String(localDayBoundary(new Date(parsed + dayRange).toISOString().slice(0, 10), branch.timeZone)),
     })
-    if (staffId) query.set('staffId', staffId)
+    if (selection.staffId) query.set('staffId', selection.staffId)
     try {
       const result = await call<{ slots: Slot[] }>(endpoint + (guest ? '/slots?' : '/booking/slots?') + query)
-      setSlots(result.slots.filter(slot => localDate(slot.start, branch.timeZone) === date))
+      const available=result.slots.filter(slot => localDate(slot.start, branch.timeZone) === selection.date)
+      const preference=selection.preference
+      if (preference) available.sort((a,b)=>timePreferenceDistance(a.start,branch.timeZone,preference)-
+        timePreferenceDistance(b.start,branch.timeZone,preference))
+      setSlots(available)
     } catch (error) { setStatus(bookingError(error)) }
     finally { setBusy(false) }
   }
@@ -240,6 +254,9 @@ function BookForm({ endpoint, guest, onBooked, branch: initialBranch, service: i
       </div>}
     </div>}
     {catalog && (!catalog.branches.length || !catalog.services.length) && <p className="muted mt-2">No active booking services are configured.</p>}
+    {catalog && assistantQueueLink && <BookingAssistant branches={catalog.branches} services={catalog.services} staff={catalog.staff}
+      zone={catalog.branches[0]?.businessZone??catalog.branches[0]?.timeZone??'UTC'} busy={busy} queueLink={assistantQueueLink}
+      submit={selection=>void loadSlots(selection)} />}
     {catalog && catalog.branches.length > 0 && catalog.services.length > 0 && <form className="booking-form" onSubmit={event => void check(event)}>
       <fieldset disabled={busy} className="booking-grid">
         <Field label="Booking branch"><select className="ui-input" required value={branchId} onChange={event => {
@@ -275,6 +292,7 @@ function BookForm({ endpoint, guest, onBooked, branch: initialBranch, service: i
         </label>)}
       </fieldset>
       {selectedSlot && <div className="booking-grid">
+        <p className="booking-wide">Selected appointment: {service.name} · {branch.name} · {formattedDate(selectedSlot.start,branch.timeZone)}</p>
         <Input id="booking-customer" label="Customer name" name="customerName" required maxLength={100} />
         <Input id="booking-contact" label="Contact (optional)" name="contact" maxLength={120} />
         {service.questions.map((question, index) => <Field key={index} label={question} className="booking-wide">
@@ -424,7 +442,12 @@ export function GuestAppointment({ id }: { id: string }) {
     if (!key) return
     const controller = new AbortController()
     void call<Appointment>(path, { signal: controller.signal, headers: { 'X-Booking-Key': key } })
-      .then(result => { if (!controller.signal.aborted) setDetail(result) })
+      .then(result => {
+        if (controller.signal.aborted) return
+        setDetail(result)
+        const requested=new URLSearchParams(location.search).get('assistant')
+        if (canCancel(result) && (requested==='cancel'||(requested==='reschedule'&&result.start>Date.now()))) setConfirm(requested)
+      })
       .catch((error: unknown) => { if (!controller.signal.aborted) setFeedback(bookingError(error)) })
     return () => controller.abort()
   }, [key, path])

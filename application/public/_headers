@@ -11,3 +11,6 @@
   Cache-Control: no-cache
 /queue-sw.js
   Cache-Control: no-cache
+/profile/*
+  ! Permissions-Policy
+  Permissions-Policy: camera=(), microphone=(self), geolocation=(), on-device-speech-recognition=(self)

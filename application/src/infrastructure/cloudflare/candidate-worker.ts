@@ -29,11 +29,15 @@ function providerAdmission(provider: Fetcher, hostname: string): AdmissionVerifi
     allows(action, request) {
       return approvedChallenge(request.headers.get('X-Admission-Proof'), { hostname, action }, async token => {
         // The bound verifier receives only the short-lived proof and its expected context.
-        const response = await provider.fetch('https://admission.internal/verify', {
-          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(2_000),
-          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token, hostname, action }),
-        })
-        return response.ok ? response.json() : undefined
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          const deadline = new Promise<undefined>(resolve => { timer=setTimeout(() => resolve(undefined),2_000) })
+          const assessment = provider.fetch('https://admission.internal/verify', {
+            method: 'POST', redirect: 'manual',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token, hostname, action }),
+          }).then(response => response.ok ? response.json() : undefined)
+          return await Promise.race([assessment,deadline])
+        } finally { clearTimeout(timer) }
       })
     },
   }

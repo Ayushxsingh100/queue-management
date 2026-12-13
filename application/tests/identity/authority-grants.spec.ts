@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './isolated'
 import { body, device, get, onboard, origin, post, signin, signup, uniqueSlug } from './helpers'
 
 test('new owner and administrator grants rotate and revoke other existing account sessions', async ({ browser }) => {

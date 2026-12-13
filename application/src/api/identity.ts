@@ -33,6 +33,8 @@ import { appointmentGuard } from '../business/operational-permissions'
 import { admit, type AdmissionAction, type AdmissionVerifier } from './public-admission'
 import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, waitlistDesk } from '../business/waitlist'
 import { changeOperations, listOperations } from '../business/operations'
+import { candidateGuestPass, changeCandidateAppointment, consumeCandidateExchange, issueCandidateExchange,
+  revokeCandidateGuest, type GuestVisit } from '../business/candidate-guest-access'
 import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
 import { identifierKey, isResourceId, securityHeaders } from './security'
@@ -106,6 +108,47 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
 
   app.use('*', bodyLimit({ maxSize: 32768, onError: c => errorResponse(c, new Rejected(413, 'request_too_large')) }))
   if (!service) return app
+
+  if (candidate) {
+    function visit(c: RequestContext): GuestVisit {
+      const value = c.req.param('kind')
+      if (value !== 'appointment' && value !== 'queue') throw new Rejected(404, 'guest_access_unavailable')
+      return value
+    }
+    const guestCookie = (kind: GuestVisit, id: string) => `__Host-queue_guest_${kind}_${id}`
+    const pass = '/guest-access/:kind/:id'
+    app.post(pass+'/issue', async c => {
+      await admitPublic('track',c)
+      const kind = visit(c), id = identifier(c.req.param('id'))
+      const legacy = c.req.header(kind === 'appointment' ? 'X-Booking-Key' : 'X-Queue-Key')
+      const exchange = await issueCandidateExchange(store, kind, id, legacy)
+      return c.json({ exchange }, 201)
+    })
+    app.post(pass+'/exchange', async c => {
+      await admitPublic('track',c)
+      const kind = visit(c), id = identifier(c.req.param('id'))
+      const data = await input(c)
+      const token = await consumeCandidateExchange(store, kind, id, data.exchange)
+      setCookie(c, guestCookie(kind,id), token, { ...attrs, maxAge: 43_200 })
+      return c.body(null, 204)
+    })
+    app.get(pass, async c => {
+      const kind = visit(c), id = identifier(c.req.param('id'))
+      return c.json(await candidateGuestPass(store, kind, id, getCookie(c, guestCookie(kind,id))))
+    })
+    app.post(pass, async c => {
+      const kind = visit(c), id = identifier(c.req.param('id'))
+      if (kind !== 'appointment') throw new Rejected(404, 'guest_access_unavailable')
+      return c.json(await changeCandidateAppointment(store, id, getCookie(c, guestCookie(kind,id)), await input(c)))
+    })
+    app.post(pass+'/revoke', async c => {
+      const kind = visit(c), id = identifier(c.req.param('id'))
+      const name = guestCookie(kind,id)
+      await revokeCandidateGuest(store, kind, id, getCookie(c, name))
+      deleteCookie(c, name, attrs)
+      return c.body(null, 204)
+    })
+  }
 
   app.post('/auth/signup/options', async c => {
     await admitAuthority('enroll', c)
@@ -347,6 +390,11 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.get('/guest/queue/:id', async c => {
     await admitPublic('track',c)
     return c.json(await queuePass(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key')))
+  })
+  app.get('/guest/queue/:id/details', async c => {
+    await admitPublic('track',c)
+    const {customerName} = await queuePass(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key'),undefined,true)
+    return c.json({customerName})
   })
   app.post('/guest/queue/:id', async c => {
     if((await input(c)).operation!=='cancel') throw new Rejected(400,'invalid_operation_details')

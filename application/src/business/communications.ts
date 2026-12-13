@@ -90,9 +90,42 @@ interface Pending {
 const currentReminder = "EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=o.business_id AND a.id=o.visit_id"+
   " AND a.version=o.appointment_version AND a.status='confirmed' AND a.starts_at>"+DB_NOW+')'
 
+async function expandQueueNotice(store: Store, business: string, session: Session) {
+  const scope = workspaceGuard(session, business, 'manager')
+  const pending = await store.first<{ lane_id: string; epoch: string; event_version: number; event: string; event_at: number; cursor: string }>(query(
+    `SELECT lane_id,epoch,event_version,event,event_at,cursor FROM communication_fanout
+     WHERE business_id=? AND completed=0 AND ${scope.text} ORDER BY event_at,lane_id,epoch,event_version LIMIT 1`,
+    business, ...scope.values))
+  if (!pending) return
+  const position = [business, pending.lane_id, pending.epoch, pending.event_version, pending.cursor] as const
+  const slice = query(`SELECT id FROM queue_entries WHERE business_id=? AND lane_id=? AND id>?
+    AND status IN ('waiting','called') AND joined_at<=? ORDER BY id LIMIT 32`,
+  business, pending.lane_id, pending.cursor, pending.event_at)
+  const rows = await store.list<{ id: string }>(slice)
+  const end = rows.at(-1)?.id ?? pending.cursor
+  const current = query(`EXISTS(SELECT 1 FROM communication_fanout
+    WHERE business_id=? AND lane_id=? AND epoch=? AND event_version=? AND cursor=? AND completed=0)`, ...position)
+  await guardedWrite(store, { type: 'communications.fanout.expanded', actor: session.userId, business }, and(scope, current), gate => [
+    query(`INSERT INTO communication_outbox(business_id,kind,visit_id,origin,event,due_at,created_at)
+      SELECT p.business_id,p.kind,p.visit_id,?,?,?,? FROM queue_entries e
+      JOIN communication_preferences p ON p.business_id=e.business_id AND p.visit_id=coalesce(e.appointment_id,e.id)
+        AND p.kind=CASE WHEN e.appointment_id IS NULL THEN 'walk-in' ELSE 'appointment' END
+      JOIN queue_lanes l ON l.business_id=e.business_id AND l.id=e.lane_id AND l.epoch=?
+      WHERE e.business_id=? AND e.lane_id=? AND e.id>? AND e.id<=? AND e.status IN ('waiting','called')
+        AND e.joined_at<=? AND p.enabled=1 AND p.changed_at<=? AND ${gate.text}
+      ON CONFLICT DO NOTHING`, `queue:${pending.lane_id}:${pending.epoch}:${pending.event_version}`, pending.event,
+    pending.event_at, pending.event_at, pending.epoch, business, pending.lane_id, pending.cursor, end,
+    pending.event_at, pending.event_at, ...gate.values),
+    query(`UPDATE communication_fanout SET cursor=?,completed=?
+      WHERE business_id=? AND lane_id=? AND epoch=? AND event_version=? AND cursor=? AND ${gate.text}`,
+    end, Number(rows.length < 32), ...position, ...gate.values),
+  ])
+}
+
 export async function processLocalCommunications(store:Store,business:string,session:Session,transport:LocalNotificationTransport=inAppTransport) {
   requireFresh(session)
   const scope=workspaceGuard(session,business,'manager')
+  await expandQueueNotice(store, business, session)
   const due=await store.list<Pending>(query(
     "SELECT kind,visit_id AS visitId,origin,event,attempts FROM communication_outbox WHERE business_id=? AND state='pending'"+
     ' AND due_at<='+DB_NOW+' AND '+scope.text+' ORDER BY due_at,kind,visit_id,origin,event LIMIT 20',business,...scope.values))

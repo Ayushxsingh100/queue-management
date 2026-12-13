@@ -1,4 +1,4 @@
-import { expect,test } from '@playwright/test'
+import { expect,test } from './isolated'
 import { body,device,get,headers,onboard,post,profile,properties,put,signin,signup,state,uniqueSlug } from './helpers'
 
 test('platform operator publishes a plan, approves tenant access and protects the boundary',async({browser},testInfo)=>{
@@ -134,7 +134,9 @@ test('platform operator publishes a plan, approves tenant access and protects th
     expect((await get(owner.request,workspace)).status()).toBe(200)
     expect((await post(operator.request,'/platform',{action:'pilot',open:0,maximum:5,reason:'Pause synthetic onboarding'})).status()).toBe(200)
     const newSlug=uniqueSlug()
-    expect((await post(owner.request,'/workspaces',profile('Denied new synthetic business',newSlug),key())).status()).toBe(409)
+    const deniedOnboarding=await post(owner.request,'/workspaces',profile('Denied new synthetic business',newSlug),key())
+    expect(deniedOnboarding.status()).toBe(409)
+    expect((await deniedOnboarding.json() as {error:{code:string}}).error.code).toBe('platform_admission_limit')
 
     await state(operator.request,'staleSession',(await properties(operator)).currentSessionId)
     expect((await get(operator.request,'/platform')).status()).toBe(404)

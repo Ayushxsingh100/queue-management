@@ -1,7 +1,7 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './isolated'
 import { body, device, get, measure, onboard, post, profile, properties, put, signin, signup, state, uniqueSlug } from './helpers'
 
-test('synthetic browser journey records claims, receipts, invoices, refunds and a trial', async ({ browser }) => {
+test('synthetic browser journey records claims, receipts, invoices, refunds and a trial', async ({ browser, isolatedIdentity }) => {
   const owner=await device(browser,'finance-owner')
   const customer=await browser.newContext({baseURL:'http://localhost:8793'})
   try {
@@ -63,7 +63,21 @@ test('synthetic browser journey records claims, receipts, invoices, refunds and 
     await form.getByRole('button',{name:'Show available times'}).click()
     await form.getByRole('radio').first().check()
     await form.getByLabel('Customer name').fill('Synthetic payment visitor')
-    await form.getByRole('button',{name:'Confirm booking'}).click()
+    const confirmBooking=form.getByRole('button',{name:'Confirm booking'})
+    expect(await confirmBooking.evaluate(element => (element as HTMLButtonElement).form?.checkValidity())).toBe(true)
+    const eligible = await isolatedIdentity.prepare('SELECT count(*) AS eligible FROM appointment_eligibility WHERE business_id=? AND branch_id=? AND service_id=? AND staff_id=?')
+      .bind(businessId,'main',serviceId,staffId).first<number>('eligible')
+    const demo = await isolatedIdentity.prepare('SELECT count(*) AS enabled FROM platform_demo_allowlist WHERE business_id=?')
+      .bind(businessId).first<number>('enabled')
+    const bookingResponse = viewer.waitForResponse(response => response.request().method()==='POST' &&
+      new URL(response.url()).pathname.endsWith('/booking/appointments'))
+    await confirmBooking.click()
+    const booked = await bookingResponse
+    const outcome = await booked.json() as {id?:string;error?:{code?:string}}
+    const committed = await isolatedIdentity.prepare('SELECT count(*) AS committed FROM appointments WHERE business_id=? AND service_id=?')
+      .bind(businessId,serviceId).first<number>('committed')
+    console.log(JSON.stringify({case:'finance booking',status:booked.status(),code:outcome.error?.code??null,validForm:true,eligible,demo,committed}))
+    expect({status:booked.status(),eligible,demo,committed}).toEqual({status:201,eligible:1,demo:1,committed:1})
     const manage=form.getByRole('link',{name:'Manage appointment'})
     await expect(manage).toBeVisible()
     const href=await manage.getAttribute('href')

@@ -1,4 +1,4 @@
-import { expect,test } from '@playwright/test'
+import { expect,test } from './isolated'
 import { body,device,get,measure,onboard,post,profile,put,signup,uniqueSlug } from './helpers'
 
 test('mobile booking assistant uses real availability and private confirmation',async ({browser},testInfo)=>{

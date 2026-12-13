@@ -4,6 +4,7 @@ import { chromium } from '@playwright/test'
 import { expect, it, vi } from 'vitest'
 import candidate from '../../src/infrastructure/cloudflare/candidate-worker'
 import { testSQLiteBinding } from '../fixtures/native-sqlite-d1'
+import { digest, randomSecret } from '../../src/identity/protocol'
 
 vi.mock('../../src/infrastructure/cloudflare/queue-room', () => ({ QueueInvalidationRoom: class {} }))
 
@@ -30,11 +31,12 @@ function prepare() {
     CANDIDATE_AUTHORITY: 'isolated-local-review', QUEUE_ROOMS: {} as Env['QUEUE_ROOMS'],
     ADMISSION: { fetch: verify } as unknown as Fetcher,
   }
-  function send(path: string, input: { body?: unknown; origin?: string; proof?: boolean; cookie?: string; url?: string; key?: string } = {}, bindings = env) {
+  function send(path: string, input: { body?: unknown; origin?: string; proof?: boolean; cookie?: string; url?: string; key?: string; bookingKey?: string } = {}, bindings = env) {
     const headers = new Headers({ Origin: input.origin ?? origin, 'Content-Type': 'application/json' })
     if (input.proof) headers.set('X-Admission-Proof', 'generated-local-provider-proof')
     if (input.cookie) headers.set('Cookie', input.cookie)
     if (input.key) headers.set('Idempotency-Key', input.key)
+    if (input.bookingKey) headers.set('X-Booking-Key', input.bookingKey)
     return candidate.fetch(new Request((input.url ?? origin) + '/api/v2' + path, {
       method: input.body === undefined ? 'GET' : 'POST', headers, body: JSON.stringify(input.body),
     }) as CandidateRequest, bindings, context)
@@ -116,3 +118,58 @@ it('runs real browser WebAuthn over an isolated HTTPS origin and routes tenant, 
     expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
   } finally { await browser.close(); f.db.close() }
 }, 25_000)
+
+it('exchanges once, enforces visit scope, allows reopening and replaces or revokes guest device authority', async () => {
+  const f = prepare()
+  try {
+    const oldKey = randomSecret(), otherKey = randomSecret()
+    const soon = Date.now()+86_400_000
+    f.db.exec(`INSERT INTO businesses VALUES('guest-tenant','guest-tenant','active');
+      INSERT INTO business_profiles VALUES('guest-tenant','{"name":"Synthetic guest business","timezone":"UTC"}',1,1,0);
+      INSERT INTO branches(business_id,id,display_name) VALUES('guest-tenant','main','Main');
+      INSERT OR IGNORE INTO operation_branches(business_id,id,time_zone) VALUES('guest-tenant','main','UTC');
+      INSERT INTO operation_staff(business_id,id,name,designation,bio,skills,specialisations,active)
+        VALUES('guest-tenant','provider','Synthetic provider','','','[]','[]',1);
+      INSERT INTO operation_services(business_id,id,name,description,mode,duration_minutes,before_minutes,after_minutes,
+        price_minor,currency,notice_minutes,advance_minutes,instructions,questions,active)
+        VALUES('guest-tenant','service','Synthetic service','','appointment',30,0,0,0,'INR',0,2880,'','[]',1);
+      INSERT INTO operation_staff_branches VALUES('guest-tenant','provider','main');
+      INSERT INTO operation_service_staff VALUES('guest-tenant','service','provider');
+      INSERT INTO operation_service_branches VALUES('guest-tenant','service','main');`)
+    const insert = f.db.prepare(`INSERT INTO appointments VALUES('guest-tenant',?,'main','service','provider',?,?,?,?,'2026-12-14',
+      'confirmed','Synthetic visitor','','','{}',?,0,1)`)
+    insert.run('first',soon,soon+1800000,soon,soon+1800000,await digest(oldKey))
+    insert.run('second',soon+3600000,soon+5400000,soon+3600000,soon+5400000,await digest(otherKey))
+    const make = '/guest-access/appointment/'
+    const issue = async (id: string, bookingKey: string) => {
+      const response = await f.send(make+id+'/issue',{body:{},proof:true,bookingKey})
+      expect(response.status).toBe(201)
+      return (await response.json() as {exchange:string}).exchange
+    }
+    const exchange = await issue('first',oldKey)
+    expect((await f.send(make+'second/exchange',{body:{exchange},proof:true})).status).toBe(404)
+    expect((await f.send(make+'first/exchange',{origin:'https://outside.invalid',body:{exchange},proof:true})).status).toBe(403)
+    const contenders = await Promise.all(Array.from({length:2},()=>f.send(make+'first/exchange',{body:{exchange},proof:true})))
+    expect(contenders.map(response=>response.status).sort()).toEqual([204,404])
+    const header = contenders.find(response=>response.ok)?.headers.get('Set-Cookie') ?? ''
+    expect(['Secure','HttpOnly','SameSite=Strict','Path=/'].every(attribute=>header.includes(attribute))).toBe(true)
+    const cookie = header.split(';')[0]
+    expect((await f.send(make+'first',{cookie})).status).toBe(200)
+    expect((await f.send(make+'first',{cookie})).status).toBe(200)
+    expect((await f.send(make+'second',{cookie})).status).toBe(404)
+    expect((await f.send('/workspaces',{cookie})).status).toBe(401)
+    const next = await issue('second',otherKey)
+    const nextResponse = await f.send(make+'second/exchange',{body:{exchange:next},proof:true})
+    expect(nextResponse.status).toBe(204)
+    const both = cookie+'; '+nextResponse.headers.get('Set-Cookie')?.split(';')[0]
+    expect((await f.send(make+'second',{cookie:both})).status).toBe(200)
+    expect((await f.send(make+'first',{cookie:both})).status).toBe(200)
+    const replacement = await issue('first',oldKey)
+    expect((await f.send(make+'first',{cookie})).status).toBe(404)
+    f.db.exec("UPDATE candidate_guest_access SET exchange_expires=0 WHERE visit_id='first'")
+    expect((await f.send(make+'first/exchange',{body:{exchange:replacement},proof:true})).status).toBe(404)
+    expect((await f.send(make+'second/revoke',{cookie:both,body:{}})).status).toBe(204)
+    expect((await f.send(make+'second',{cookie:both})).status).toBe(404)
+    expect((await f.send(make+'second/exchange',{body:{exchange:next},proof:true})).status).toBe(404)
+  } finally { f.db.close() }
+})

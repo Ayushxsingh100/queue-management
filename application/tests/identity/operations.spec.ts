@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './isolated'
 import { body, device, get, onboard, post, profile, put, signin, signup, uniqueSlug } from './helpers'
 
 type OperationsView = {

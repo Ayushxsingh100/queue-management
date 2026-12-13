@@ -1,4 +1,4 @@
-import { expect,test } from '@playwright/test'
+import { expect,test } from './isolated'
 import { body,device,get,onboard,post,profile,put,signin,signup,uniqueSlug } from './helpers'
 
 const key=()=>({'Idempotency-Key':crypto.randomUUID()})
@@ -72,7 +72,7 @@ test('mixed branch roles protect assigned work on a shared lane',async({browser}
   } finally {await Promise.allSettled([owner.context.close(),worker.context.close()])}
 })
 
-test('bounded appointment jobs use branch opt-in, grace and private offers', async({browser})=>{
+test('bounded appointment jobs use branch opt-in, grace and private offers', async({browser,isolatedIdentity:db})=>{
   test.setTimeout(100000)
   const owner=await device(browser,'synthetic-job-owner')
   try {
@@ -137,6 +137,34 @@ test('bounded appointment jobs use branch opt-in, grace and private offers', asy
     expect((await accept(offerPath,guestKey)).status()).toBe(404)
     const claims=await Promise.all([accept(replacementPath,replacementKey),accept(replacementPath,replacementKey)])
     expect(claims.filter(response=>response.status()===201)).toHaveLength(1)
+
+    const unmatched=await body<{id:string}>(await post(owner.request,ops,{
+      kind:'service',name:'Synthetic unmatched service',description:'',mode:'appointment',durationMinutes:30,
+      beforeMinutes:0,afterMinutes:0,noticeMinutes:0,advanceMinutes:43200,currency:'INR',
+      priceMinor:0,instructions:'',questions:[],branchIds:['main'],staffIds:[staff.id],active:true,
+    }))
+    const insert=db.prepare(`INSERT INTO appointments VALUES(?,?,'main',?,?,?,?,?,?,'2026-12-14',
+      'confirmed','Synthetic early visitor','','','{}',printf('%043d',0),0,1)`)
+    for(let index=0;index<13;index++) {
+      const early=start-7_200_000+index*60_000
+      await db.batch([
+        insert.bind(businessId,'unmatched-'+index,unmatched.id,staff.id,early,early+1800000,early,early+1800000),
+        db.prepare("UPDATE appointments SET status='cancelled',version=version+1 WHERE business_id=? AND id=?")
+          .bind(businessId,'unmatched-'+index),
+      ])
+    }
+    const late=await makeBooking(7200000)
+    expect((await post(owner.request,base+'/appointments/'+late.id,{operation:'cancel'})).status()).toBe(200)
+    const lateKey=secret()
+    const lateGuest=await body<{id:string}>(await post(owner.request,'/public/'+slug+'/booking/waitlist',{
+      branchId:'main',serviceId:svc.id,customerName:'Synthetic later candidate',guestKey:lateKey,consent:true,
+    },key()),201)
+    expect((await post(owner.request,jobs)).status()).toBe(200)
+    const cursor=await db.prepare('SELECT appointment_id FROM waitlist_scan_cursor WHERE business_id=?').bind(businessId).first<string>('appointment_id')
+    expect(cursor).toBe('unmatched-11')
+    expect((await post(owner.request,jobs)).status()).toBe(200)
+    const selected=await db.prepare('SELECT waitlist_id FROM booking_waitlist_offers WHERE business_id=? AND cancelled_id=?').bind(businessId,late.id).first<string>('waitlist_id')
+    expect(selected).toBe(lateGuest.id)
   } finally {await owner.context.close()}
 })
 

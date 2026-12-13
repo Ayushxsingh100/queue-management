@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './isolated'
 import { body, device, get, measure, onboard, origin, post, profile, put, signup, state, uniqueSlug } from './helpers'
 
 const week = Array.from({ length: 7 }, (_, weekday) => ({ weekday, startMinute: 0, endMinute: 1440 }))
@@ -6,7 +6,7 @@ const visitorName = 'Synthetic queue visitor'
 const laneName = 'Reception queue'
 const secret = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')
 
-test('hybrid queue, private tracking, local notices and tenant operational reports', async ({ browser }) => {
+test('hybrid queue, private tracking, local notices and tenant operational reports', async ({ browser, isolatedIdentity }) => {
   const owner = await device(browser, 'queue-owner')
   const visitor = await browser.newContext({ baseURL: origin })
   const stranger = await browser.newContext({ baseURL: origin })
@@ -134,6 +134,13 @@ test('hybrid queue, private tracking, local notices and tenant operational repor
     await expect(pass.getByText(/Estimated wait/)).toBeVisible()
     await expect(pass.getByText('Your turn is approaching.', { exact: true })).toBeVisible()
     await expect(pass.getByText(visitorName, { exact: true })).toHaveCount(0)
+    await expect(pass.getByText(/Estimated service start/)).toBeVisible()
+    await expect(pass.getByText(/Planned service duration/)).toBeVisible()
+    expect((await stranger.request.get(passPath+'/details')).status()).toBe(404)
+    await pass.getByRole('button',{name:'Show customer name'}).click()
+    await expect(pass.getByText(visitorName,{exact:true})).toBeVisible()
+    await pass.getByRole('button',{name:'Hide customer name'}).click()
+    await expect(pass.getByText(visitorName,{exact:true})).toHaveCount(0)
     const postFeedback=(key:string,rating:number,comment='')=>visitor.request.post(passPath+'/feedback',{
       data:{rating,comment},headers:{Origin:origin,'X-Queue-Key':key},
     })
@@ -220,7 +227,12 @@ test('hybrid queue, private tracking, local notices and tenant operational repor
     await staffPage.getByRole('button', { name:'Notifications', exact:true }).click()
     const desk=staffPage.getByRole('region',{name:'Visit notifications'})
     await expect(desk.getByText(/Queue token created · pending/)).toHaveCount(1)
+    const completionNotice = () => isolatedIdentity.prepare(`SELECT state,attempts,due_at<=unixepoch('subsec')*1000 AS due
+      FROM communication_outbox WHERE business_id=? AND kind='walk-in' AND visit_id=? AND event='visit_completed'`)
+      .bind(businessId,passPath.split('/').at(-1)).all()
+    expect((await completionNotice()).results).toEqual([{state:'pending',attempts:0,due:1}])
     await desk.getByRole('button',{name:'Process local notifications'}).click()
+    await expect.poll(async()=> (await completionNotice()).results).toEqual([{state:'recorded',attempts:1,due:1}])
     await expect(desk.getByText(/Service completed · recorded in app/)).toHaveCount(1)
     await desk.getByRole('button',{name:'Process local notifications'}).click()
     await expect(desk.getByText(/Service completed · recorded in app/)).toHaveCount(1)

@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './isolated'
 import { device, signup, signin, onboard, post, put, get, profile, body, uniqueSlug } from './helpers'
 
 test('D1 checks a revocation race at the sensitive write boundary', async ({ browser }) => {

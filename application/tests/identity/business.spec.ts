@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './isolated'
 import { deflateSync } from 'node:zlib'
 import { device, signup, signin, onboard, state, post, put, get, del, profile, properties, uniqueSlug, body, measure, headers } from './helpers'
 

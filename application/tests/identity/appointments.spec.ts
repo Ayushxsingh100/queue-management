@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './isolated'
 import { body, del, device, get, headers, measure, onboard, post, profile, put, properties, signin, signup, state, uniqueSlug } from './helpers'
 
 const week = Array.from({ length: 7 }, (_, weekday) => ({ weekday, startMinute: 540, endMinute: 1080 }))

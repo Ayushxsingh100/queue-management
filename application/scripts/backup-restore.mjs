@@ -57,6 +57,8 @@ try {
       if (migrated.version>=26) {
         target.prepare('UPDATE integration_credentials SET revoked_at=? WHERE revoked_at IS NULL').run(now)
       }
+      if (migrated.version>=32) target.exec('UPDATE candidate_guest_access SET session_digest=NULL,session_expires=0,exchange_expires=0')
+      if (migrated.version>=34) target.exec('UPDATE local_system_job_grants SET generation=generation+1,enabled=0,lease=NULL,lease_until=NULL')
       target.prepare('UPDATE account_profiles SET recovery_epoch=recovery_epoch+1').run()
       target.prepare('UPDATE queue_lanes SET epoch=?,version=version+1').run(epoch)
       target.exec('COMMIT')

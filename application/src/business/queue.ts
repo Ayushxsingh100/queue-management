@@ -592,16 +592,16 @@ export async function cancelWalkIn(store:Store,entryId:string,key:string|undefin
   return {id:entryId,status:'cancelled'}
 }
 
-export async function queuePass(store:Store,entryId:string,key:string|undefined) {
-  const access=await guestAccess(entryId,key)
+export async function queuePass(store:Store,entryId:string,key:string|undefined, verifiedScope?:Query, revealName=false) {
+  const access=verifiedScope ?? await guestAccess(entryId,key)
   for(let attempt=0;attempt<2;attempt++) {
-    const pass=await readQueuePass(store,access)
+    const pass=await readQueuePass(store,access,revealName)
     if(pass) return pass
   }
   throw conflict()
 }
 
-async function readQueuePass(store:Store,access:Query) {
+async function readQueuePass(store:Store,access:Query,revealName:boolean) {
   const record=await store.first<Entry & {businessId:string;branchName:string;businessName:string;serviceName:string;
     assignedStaffName:string|null;epoch:string;eventVersion:number}>(query(
     entrySelect.replace('SELECT e.id','SELECT e.business_id AS businessId,s.name AS serviceName,b.display_name AS branchName,'+
@@ -628,5 +628,8 @@ async function readQueuePass(store:Store,access:Query) {
   if(!await store.first(query('SELECT 1 FROM queue_entries e JOIN queue_lanes q ON q.business_id=e.business_id AND q.id=e.lane_id'+
     ' WHERE q.epoch=? AND q.event_version=? AND '+access.text,lane.epoch,lane.eventVersion,...access.values))) return
   return {id,token,day,status,branchName,businessName,serviceName,appointmentId,assignedStaffName,canCancel,ahead,estimate,
+    ...(revealName ? {customerName:record.customerName} : {}),
+    plannedServiceMinutes:record.durationMinutes-record.bufferMinutes,
+    estimatedStart:estimate ? {earliest:now+estimate.min*minute,latest:now+estimate.max*minute} : null,
     appointmentAt:record.appointmentAt,serving:numbers,laneStatus:lane.status,epoch:lane.epoch,version:lane.eventVersion}
 }

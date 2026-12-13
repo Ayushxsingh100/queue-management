@@ -33,6 +33,7 @@ interface GuestPass extends Pass {
   appointmentId?: string | null
   appointmentAt?: number | null
   epoch: string; version: number; laneStatus: string; serving: number[]; canCancel?: boolean; assignedStaffName?: string
+  plannedServiceMinutes?: number; estimatedStart?: { earliest:number; latest:number } | null
 }
 interface WaitingSnapshot {
   businessName: string; branchName: string; laneStatus: string; serving: number[]; upcoming: number[]
@@ -540,6 +541,28 @@ export function QueueDashboard({ id, slug, businessName, access='manager' }: { i
   </>
 }
 
+function PrivateVisitName({ path, accessKey }: { path: string; accessKey: string }) {
+  const [name,setName]=useState('')
+  const [loading,setLoading]=useState(false)
+  const [error,setError]=useState(false)
+  async function reveal() {
+    if(name) { setName(''); return }
+    setLoading(true); setError(false)
+    try {
+      const details=await call<{customerName:string}>(path+'/details',{headers:{'X-Queue-Key':accessKey}})
+      setName(details.customerName)
+    } catch { setError(true) }
+    finally { setLoading(false) }
+  }
+  return <div>
+    <Button type="button" disabled={loading} aria-expanded={Boolean(name)} onClick={()=>void reveal()}>
+      {name ? 'Hide customer name' : 'Show customer name'}
+    </Button>
+    {name && <p>Customer name <strong>{name}</strong></p>}
+    {error && <p role="status">Customer name is unavailable.</p>}
+  </div>
+}
+
 export function QueuePass({ id }: { id: string }) {
   const [key, setKey] = useState(() => new URLSearchParams(location.hash.slice(1)).get('key') ?? '')
   const [feedback, setFeedback] = useState('')
@@ -585,6 +608,10 @@ export function QueuePass({ id }: { id: string }) {
       {detail.ahead !== undefined && detail.ahead !== null && detail.status === 'waiting' && <p>People ahead <strong>{detail.ahead}</strong></p>}
       {detail.status === 'waiting' && (detail.estimate ? <p>Estimated wait <strong>{detail.estimate.min}–{detail.estimate.max} minutes</strong></p> :
         <p className="muted">Wait estimate unavailable.</p>)}
+      {detail.status === 'waiting' && detail.estimatedStart && <p>Estimated service start <strong>{new Intl.DateTimeFormat(undefined,
+        {timeStyle:'short'}).formatRange(detail.estimatedStart.earliest,detail.estimatedStart.latest)}</strong></p>}
+      {detail.plannedServiceMinutes != null && <p>Planned service duration <strong>{detail.plannedServiceMinutes} minutes</strong></p>}
+      <PrivateVisitName key={id} path={path} accessKey={key}/>
       <p>Now serving <strong>{detail.serving?.length ? detail.serving.join(', ') : 'No token'}</strong></p>
       {detail.assignedStaffName && <p>Staff member <strong>{detail.assignedStaffName}</strong></p>}
       {detail.appointmentAt != null && <p>Appointment <time dateTime={new Date(detail.appointmentAt).toISOString()}>

@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test } from './isolated'
 import { device, signup, signin, setupRegistration, setupAssertion, state, post, get, del, body, properties, measure, origin } from './helpers'
 
 function changeLastEncodedByte(value: string): string {

@@ -1,0 +1,52 @@
+import { readFileSync, readdirSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
+import { expect, it } from 'vitest'
+import { claimLocalNoShow, finishLocalNoShow, runLocalScheduler } from '../../src/business/local-system-jobs'
+import { Store } from '../../src/persistence/d1/store'
+import { testSQLiteBinding } from '../fixtures/native-sqlite-d1'
+
+it('fences competing system leases, restarts expired work and respects policy and restore changes', async () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec('PRAGMA foreign_keys=ON')
+    const migrations = new URL('../../migrations/', import.meta.url)
+    for (const file of readdirSync(migrations).filter(name => /^\d{4}_.+\.sql$/.test(name)).sort()) db.exec(readFileSync(new URL(file, migrations), 'utf8'))
+    db.exec(`INSERT INTO businesses VALUES('jobs','synthetic-jobs','active');
+      INSERT INTO branches(business_id,id,display_name) VALUES('jobs','main','Main');
+      INSERT OR IGNORE INTO operation_branches(business_id,id,time_zone) VALUES('jobs','main','UTC');
+      INSERT INTO appointment_job_policy VALUES('jobs','main',1,0);
+      INSERT INTO local_system_job_grants(business_id,branch_id,capability,enabled) VALUES('jobs','main','appointment-no-show',1);
+      INSERT INTO operation_staff(business_id,id,name,designation,bio,skills,specialisations,active)
+        VALUES('jobs','provider','Synthetic provider','','','[]','[]',1);
+      INSERT INTO operation_services(business_id,id,name,description,mode,duration_minutes,before_minutes,after_minutes,
+        price_minor,currency,notice_minutes,advance_minutes,instructions,questions,active)
+        VALUES('jobs','service','Synthetic service','','appointment',15,0,0,0,'INR',0,2880,'','[]',1);
+      INSERT INTO operation_staff_branches VALUES('jobs','provider','main');
+      INSERT INTO operation_service_staff VALUES('jobs','service','provider');
+      INSERT INTO operation_service_branches VALUES('jobs','service','main');
+      INSERT INTO appointments VALUES('jobs','visit','main','service','provider',1,900001,1,900001,'1970-01-01',
+        'confirmed','Synthetic visitor','','','{}',printf('%043d',0),0,1);`)
+    const firstStore = new Store(testSQLiteBinding(db)), secondStore = new Store(testSQLiteBinding(db))
+    const claims = await Promise.all([claimLocalNoShow(firstStore),claimLocalNoShow(secondStore)])
+    expect(claims.filter(Boolean)).toHaveLength(1)
+    const original = claims.find(Boolean)!
+    db.exec('UPDATE local_system_job_grants SET lease_until=1')
+    const replacement = await claimLocalNoShow(secondStore)
+    expect(replacement?.generation).toBe(original.generation+1)
+    expect(await finishLocalNoShow(firstStore,original)).toBe(false)
+    expect(await finishLocalNoShow(secondStore,replacement!)).toBe(true)
+    expect(db.prepare('SELECT status FROM appointments').get()?.status).toBe('no-show')
+    expect(db.prepare('SELECT actor FROM local_system_job_runs').get()?.actor).toBe('system:local-scheduler')
+    expect(await runLocalScheduler(secondStore)).toEqual({claimed:false,completed:false})
+    db.exec('UPDATE local_system_job_grants SET next_at=0')
+    const beforePolicy = await claimLocalNoShow(firstStore)
+    db.exec('UPDATE appointment_job_policy SET mark_no_show=0; UPDATE appointment_job_policy SET mark_no_show=1;')
+    expect(await finishLocalNoShow(firstStore,beforePolicy!)).toBe(false)
+    const retry = await claimLocalNoShow(secondStore)
+    expect(await finishLocalNoShow(secondStore,retry!,'retry')).toBe(true)
+    expect(db.prepare('SELECT failures FROM local_system_job_grants').get()?.failures).toBe(1)
+    db.exec('UPDATE local_system_job_grants SET next_at=0; INSERT INTO restore_quarantine VALUES(1,\'review\',printf(\'%064d\',0),0)')
+    expect(await claimLocalNoShow(firstStore)).toBeUndefined()
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+  } finally { db.close() }
+})

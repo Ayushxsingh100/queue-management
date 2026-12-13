@@ -164,7 +164,8 @@ test('bounded appointment jobs use branch opt-in, grace and private offers', asy
     expect(cursor).toBe('unmatched-11')
     expect((await post(owner.request,jobs)).status()).toBe(200)
     const selected=await db.prepare('SELECT waitlist_id FROM booking_waitlist_offers WHERE business_id=? AND cancelled_id=?').bind(businessId,late.id).first<string>('waitlist_id')
-    expect(selected).toBe(lateGuest.id)
+    expect(selected).toBe(enrolled.id)
+    expect(selected).not.toBe(lateGuest.id)
   } finally {await owner.context.close()}
 })
 

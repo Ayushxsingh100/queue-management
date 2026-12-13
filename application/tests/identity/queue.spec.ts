@@ -77,7 +77,7 @@ test('hybrid queue, private live pass, opt-in waiting display and guest check-in
     await qr.getByLabel('Destination').selectOption('walk-in')
     await qr.getByRole('combobox', { name: 'Branch', exact: true }).selectOption(branchId)
     await qr.getByRole('combobox', { name: 'Service', exact: true }).selectOption(serviceId)
-    const qrLink = qr.getByRole('link')
+    const qrLink = qr.getByRole('link', { name: /^http:\/\/localhost:/ })
     const visitorLink = await qrLink.getAttribute('href')
     expect(visitorLink).toBe(origin + '/profile/' + slug + '?mode=walk-in&branch=' + branchId + '&service=' + serviceId)
     const [qrFile] = await Promise.all([staffPage.waitForEvent('download'), qr.getByRole('button', { name: 'Download QR code' }).click()])
@@ -116,6 +116,16 @@ test('hybrid queue, private live pass, opt-in waiting display and guest check-in
     const pass = visitorPage.getByRole('region', { name: 'Your queue pass' })
     await expect(pass.getByText('waiting', { exact: true })).toBeVisible()
     await expect(pass.getByText(visitorName, { exact: true })).toHaveCount(0)
+    expect((await stranger.request.get(passPath + '/communications')).status()).toBe(404)
+    await pass.getByText('Visit notifications', { exact: true }).click()
+    const consent = pass.getByRole('checkbox', { name: 'Show updates on this visit page' })
+    await expect(consent).not.toBeChecked()
+    const [changedConsent] = await Promise.all([
+      visitorPage.waitForResponse(response=>response.request().method()==='PUT' && response.url().endsWith('/communications')),
+      consent.click(),
+    ])
+    expect(changedConsent.status()).toBe(200)
+    await expect(consent).toBeChecked()
     await expect(board.getByRole('list', { name: 'Waiting tokens' }).getByText('1', { exact: true })).toBeVisible()
     await expect(board.getByText(visitorName, { exact: true })).toHaveCount(0)
     await expect(board.getByText('Local queue operator', { exact: true })).toHaveCount(0)
@@ -165,6 +175,19 @@ test('hybrid queue, private live pass, opt-in waiting display and guest check-in
     await entry.getByRole('button', { name: 'Complete', exact: true }).click()
     await expect(entry).toHaveCount(0)
     await expect(pass.getByText('completed', { exact: true })).toBeVisible()
+    await staffPage.getByRole('button', { name:'Notifications', exact:true }).click()
+    const desk=staffPage.getByRole('region',{name:'Visit notifications'})
+    await expect(desk.getByText(/Queue token created · pending/)).toHaveCount(1)
+    await desk.getByRole('button',{name:'Process local notifications'}).click()
+    await expect(desk.getByText(/Service completed · recorded in app/)).toHaveCount(1)
+    await desk.getByRole('button',{name:'Process local notifications'}).click()
+    await expect(desk.getByText(/Service completed · recorded in app/)).toHaveCount(1)
+    await pass.getByRole('button',{name:'Refresh notifications'}).click()
+    await expect(pass.getByText(/Service completed ·/)).toHaveCount(1)
+    await consent.click()
+    await expect(consent).not.toBeChecked()
+    await expect(pass.getByText(/Service completed ·/)).toHaveCount(0)
+    await staffPage.getByRole('button', { name:'Queue', exact:true }).click()
 
     const booking = '/public/' + slug + '/booking'
     const minute = 60_000
@@ -238,6 +261,25 @@ test('hybrid queue, private live pass, opt-in waiting display and guest check-in
     }))
     expect(servedBooking.status).toBe('completed')
 
+    const nextDay=from+24*60*minute
+    const laterQuery=new URLSearchParams({branchId,serviceId,staffId,from:String(nextDay),to:String(nextDay+60*minute)})
+    const later=await body<{slots:{start:number}[]}>(await get(visitor.request,booking+'/slots?'+laterQuery))
+    const reminderSlot=later.slots[0]
+    if(!reminderSlot) throw new Error('Reminder fixture slot unavailable')
+    const laterKey=secret()
+    const laterVisit=await body<{id:string}>(await post(visitor.request,booking+'/appointments',{
+      branchId,serviceId,staffId,start:reminderSlot.start,customerName:'Synthetic reminder visit',
+      contact:'',notes:'',answers:[],guestKey:laterKey,
+    },{'Idempotency-Key':crypto.randomUUID()}),201)
+    const laterGuest='/guest/appointments/'+laterVisit.id
+    expect((await post(owner.request,workspace+'/appointments/'+laterVisit.id,{operation:'confirm'})).status()).toBe(200)
+    expect((await put(visitor.request,laterGuest+'/communications',{enabled:true},{'X-Booking-Key':laterKey})).status()).toBe(200)
+    await state(owner.request,'dueSyntheticReminder',laterVisit.id)
+    expect((await post(visitor.request,laterGuest,{operation:'cancel'},{'X-Booking-Key':laterKey})).status()).toBe(200)
+    const processed=await body<{notices:{event:string;state:string}[]}>(await post(owner.request,workspace+'/communications',{operation:'process-local'}))
+    expect(processed.notices.filter(item=>item.event==='appointment_reminder').map(item=>item.state)).toEqual(['stale'])
+
+    await dashboard.getByText('Waiting room display', { exact: true }).click()
     await dashboard.getByLabel('Enable public display').uncheck()
     await dashboard.getByRole('button', { name: 'Save display settings' }).click()
     await expect(board.getByRole('alert')).toContainText('unavailable')

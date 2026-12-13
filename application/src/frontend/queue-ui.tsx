@@ -4,6 +4,7 @@ import { ApiFailure, call, describeError, write } from './identity-client'
 import { useQueueLive } from './use-queue-live'
 import './queue-ui.css'
 import { QueueQr } from './queue-qr'
+import { VisitNotifications } from './communications'
 
 interface Named { id: string; name: string; active?: boolean }
 interface Branch extends Named { timeZone?: string }
@@ -527,6 +528,7 @@ export function QueuePass({ id }: { id: string }) {
       </div>}
     </div>}
     {key && <div className="mt-3"><Button type="button" disabled={loading || busy} onClick={() => { setFeedback(''); refresh() }}>Refresh queue pass</Button></div>}
+    {key && detail && !detail.appointmentId && <VisitNotifications path={path+'/communications'} secret={key} header="X-Queue-Key" />}
   </section>
 }
 

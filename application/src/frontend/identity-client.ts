@@ -24,6 +24,8 @@ export const messages: Readonly<Record<string, string>> = {
   invalid_png: 'Choose a valid, non-animated PNG within the supported dimensions.',
   media_too_large: 'The image is over the upload size limit.',
   local_identity_unavailable: 'The identity service is available only at the configured local address.',
+  communication_unavailable: 'These notification preferences are unavailable.',
+  communication_changed: 'The visit changed. Refresh before updating its notification preferences.',
 }
 
 export function describeError(error: unknown) {

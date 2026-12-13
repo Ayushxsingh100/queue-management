@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import { Button, Input } from './components'
 import { ApiFailure, call, describeError, write } from './identity-client'
 import { AppointmentCheckInQr } from './queue-qr'
+import { VisitNotifications } from './communications'
 import './appointments.css'
 
 interface Branch { id: string; name: string; timeZone: string }
@@ -280,6 +281,7 @@ function exportCalendar(appointment: Appointment) {
     'DTEND:' + iCalendarTime(appointment.end), 'SUMMARY:' + escapeCalendar(appointment.serviceName ?? 'Appointment'),
     ...(appointment.branchName ? ['LOCATION:' + escapeCalendar(appointment.branchName)] : []),
     'STATUS:' + (appointment.status === 'pending' ? 'TENTATIVE' : 'CONFIRMED'),
+    'BEGIN:VALARM', 'ACTION:DISPLAY', 'TRIGGER:-PT15M', 'DESCRIPTION:Appointment reminder', 'END:VALARM',
     'END:VEVENT', 'END:VCALENDAR',
   ].map(foldCalendarLine).join('\r\n') + '\r\n'
   const href = URL.createObjectURL(new Blob([calendar], { type: 'text/calendar;charset=utf-8' }))
@@ -432,6 +434,7 @@ export function GuestAppointment({ id }: { id: string }) {
       </>}
     </div>
     {detail?.status === 'confirmed' && key && <AppointmentCheckInQr privateLink={guestHref(id,key)} />}
+    {detail && key && <VisitNotifications path={path+'/communications'} secret={key} header="X-Booking-Key" />}
   </section>
 }
 

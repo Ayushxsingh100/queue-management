@@ -13,6 +13,8 @@ import { and } from '../identity/authority'
 import { availability } from '../business/availability'
 import { cancelWalkIn, changeQueue, checkIn, queuePass, queueSnapshot, walkIn, walkInCatalog, type QueueNotifier } from '../business/queue'
 import { publicWaiting, setDisplay } from '../business/waiting-display'
+import { changeCommunicationPreference, communicationNotificationAccess, communicationsDesk, guestCommunications,
+  processLocalCommunications } from '../business/communications'
 import { changeOperations, listOperations } from '../business/operations'
 import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
@@ -259,6 +261,19 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   })
   app.get('/public/:slug/waiting/:lane', async c =>
     c.json(await publicWaiting(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))),identifier(c.req.param('lane')))))
+  for(const kind of ['appointment','walk-in'] as const) {
+    const path=kind==='appointment' ? '/guest/appointments/:id/communications' : '/guest/queue/:id/communications'
+    app.get(path,async c=>c.json(await guestCommunications(store,kind,identifier(c.req.param('id')),
+      c.req.header(communicationNotificationAccess[kind]))))
+    app.put(path,async c=>c.json(await changeCommunicationPreference(store,kind,identifier(c.req.param('id')),
+      c.req.header(communicationNotificationAccess[kind]),await input(c))))
+  }
+  app.get('/workspaces/:id/communications',async c=>
+    c.json(await communicationsDesk(store,identifier(c.req.param('id')),await requireSession(c))))
+  app.post('/workspaces/:id/communications',async c=>{
+    if((await input(c)).operation!=='process-local') throw new Rejected(400,'invalid_operation_details')
+    return c.json(await processLocalCommunications(store,identifier(c.req.param('id')),await requireSession(c)))
+  })
   app.notFound(c => errorResponse(c, new Rejected(404, 'route_unavailable')))
   app.onError((error, c) => {
     if (error instanceof Rejected) return errorResponse(c, error)

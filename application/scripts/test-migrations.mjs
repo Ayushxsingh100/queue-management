@@ -91,6 +91,13 @@ try {
   assert.equal(select('SELECT count(*) AS count FROM queue_waiting_displays')[0].count,0)
   assert.deepEqual(select('PRAGMA foreign_key_check'), [])
   console.log('Local D1 v8 to v9 upgrade left public displays disabled and passed foreign_key_check.')
+  const communications = '0010_local_communications.sql'
+  copyFileSync(join('migrations',communications),join(migrations,communications))
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 10)
+  assert.equal(select('SELECT count(*) AS count FROM communication_outbox')[0].count,0)
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  console.log('Local D1 v9 to v10 upgrade retained history with an empty consent-dependent outbox.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

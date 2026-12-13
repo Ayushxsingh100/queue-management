@@ -145,6 +145,8 @@ export function QueueQr({ slug, businessName, lanes, services = [], branches = [
       </label>}
     </div>
     <Code key={value} title={businessName + ' · ' + label} value={value} />
+    <div><a className="text-link" target="_blank" rel="noopener noreferrer"
+      href={'https://wa.me/?text='+encodeURIComponent(businessName+' · '+label+' '+value)}>Share public link on WhatsApp</a></div>
   </section>
 }
 

@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
 const directory = new URL('../../migrations/', import.meta.url)
-const migrations = readdirSync(directory).filter(name => /^000[1-7]_.*\.sql$/.test(name)).sort()
+const migrations = readdirSync(directory).filter(name => /^\d{4}_[a-z0-9_]+\.sql$/.test(name)).sort()
 const guestDigest = 'x'.repeat(43)
 const queueInsert = `
   INSERT INTO queue_entries(business_id,id,lane_id,branch_id,service_id,source,status,token,local_day,customer_name,guest_digest,joined_at)
@@ -150,4 +150,27 @@ test('concurrent completion applies the versioned service transition once', { ti
   assert.ok(outcomes.every(result => result.ok))
   assert.equal(outcomes.flatMap(result => result.rows).length,1)
   assert.equal(db.prepare("SELECT count(*) AS n FROM queue_outbox WHERE entry_id='service' AND kind='entry.completed'").get().n,1)
+})
+
+test('queue event notification intents observe scoped consent and roll back with queue state', t => {
+  const { db } = fresh(t)
+  db.prepare(queueInsert).get(...entry('visitor'))
+  db.prepare(queueInsert).get(...entry('visitor','beta','front'))
+  assert.equal(db.prepare('SELECT count(*) AS n FROM communication_outbox').get().n,0)
+  db.exec("INSERT INTO communication_preferences VALUES('alpha','walk-in','visitor',NULL,'visitor',1,0)")
+  const call = db.prepare("UPDATE queue_entries SET status='called',staff_id='shared',version=2 WHERE business_id=? AND id='visitor'")
+  db.exec("CREATE TRIGGER deny_notification BEFORE INSERT ON communication_outbox BEGIN SELECT RAISE(ABORT,'test_delivery_intent_failure'); END")
+  assert.throws(() => call.run('alpha'), /test_delivery_intent_failure/)
+  assert.equal(db.prepare("SELECT status FROM queue_entries WHERE business_id='alpha' AND id='visitor'").get().status,'waiting')
+  // Identical ids in an independent business do not inherit consent.
+  call.run('beta')
+  db.exec('DROP TRIGGER deny_notification')
+  call.run('alpha')
+  assert.deepEqual(db.prepare('SELECT business_id,event FROM communication_outbox').all().map(row=>[row.business_id,row.event]),
+    [['alpha','turn_called']])
+  db.exec(`UPDATE communication_preferences SET enabled=0 WHERE business_id='alpha';
+    UPDATE queue_entries SET status='serving',started_at=2,version=3 WHERE business_id='alpha' AND id='visitor';
+    UPDATE queue_entries SET status='completed',completed_at=3,version=4 WHERE business_id='alpha' AND id='visitor';`)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM communication_outbox').get().n,1)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
 })

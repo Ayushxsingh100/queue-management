@@ -38,6 +38,9 @@ export default {
         ends_at=ends_at-starts_at+${now}+120000,starts_at=${now}+120000,
         local_day=date('now','+2 minutes'),version=version+1
         WHERE id=? AND status='confirmed' AND business_id IN(SELECT id FROM businesses WHERE slug LIKE 'synthetic-%')`,
+      dueSyntheticReminder: `UPDATE communication_outbox SET due_at=${now}-1
+        WHERE kind='appointment' AND event='appointment_reminder' AND visit_id=?
+          AND business_id IN(SELECT id FROM businesses WHERE slug LIKE 'synthetic-%')`,
     }
     if (payload.action === 'inspectOnboarding') {
       const out = await env.DB.prepare(`SELECT

@@ -6,6 +6,7 @@ import { Members } from './workspace-members'
 import { Operations } from './operations'
 import { Appointments, BookingForm, GuestAppointment } from './appointment'
 import { QueueDashboard, QueuePass, WaitingDisplay, WalkIn } from './queue-ui'
+import { CommunicationsDesk } from './communications'
 import { ProfileCard, ProfileEditor, ProfileFields, profileValues, isAuthenticationFailure, type ProfileSettings, type PublicProfile } from './workspace-profile'
 import { call, describeError, write } from './identity-client'
 
@@ -36,7 +37,7 @@ function WorkspaceScreen() {
   const [active, setActive] = useState('')
   const [detail, setDetail] = useState<WorkspaceDetail>()
   const [branch, setBranch] = useState('')
-  const [tab, setTab] = useState<'workspace' | 'account' | 'members' | 'create' | 'accept' | 'operations' | 'appointments' | 'queue'>('workspace')
+  const [tab, setTab] = useState<'workspace' | 'account' | 'members' | 'create' | 'accept' | 'operations' | 'appointments' | 'queue' | 'communications'>('workspace')
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const [revision, setRevision] = useState(0)
@@ -119,6 +120,7 @@ function WorkspaceScreen() {
         {manager && <Button aria-pressed={tab === 'operations'} onClick={() => setTab('operations')}>Operations</Button>}
         {manager && <Button aria-pressed={tab === 'appointments'} onClick={() => setTab('appointments')}>Appointments</Button>}
         {manager && <Button aria-pressed={tab === 'queue'} onClick={() => setTab('queue')}>Queue</Button>}
+        {manager && <Button aria-pressed={tab === 'communications'} onClick={() => setTab('communications')}>Notifications</Button>}
         <Button aria-pressed={tab === 'account'} onClick={() => setTab('account')}>Account security</Button>
         <Button aria-pressed={tab === 'create'} onClick={() => setTab('create')}>New business</Button>
         <Button aria-pressed={tab === 'accept'} onClick={() => setTab('accept')}>Accept invitation</Button>
@@ -145,6 +147,7 @@ function WorkspaceScreen() {
       {tab === 'appointments' && active && manager && <Appointments key={active} id={active} canCreate />}
       {tab === 'queue' && active && manager && <QueueDashboard key={active} id={active}
         slug={detail?.published ? detail.slug : undefined} businessName={detail?.preview.name} />}
+      {tab === 'communications' && active && manager && <CommunicationsDesk key={active} business={active} />}
       {tab === 'workspace' && !active &&
         <section className="panel"><h2 className="phase-section-heading">No businesses yet</h2><p className="muted mt-2">Create a business or accept an invitation to get started.</p></section>}
       {tab === 'workspace' && active && !detail && !status && <p role="status">Loading business…</p>}

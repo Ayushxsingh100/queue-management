@@ -433,7 +433,7 @@ async function changeVisitor(store:Store,business:string,lane:Lane,scope:Query,s
   return {id:entry.id}
 }
 
-async function guestAccess(entryId:string,key:string|undefined) {
+export async function guestAccess(entryId:string,key:string|undefined) {
   if(!validSecret(key)) throw inaccessible()
   return query('e.id=? AND e.guest_digest=? AND e.joined_at>'+DB_NOW+'-604800000 AND '+
     "EXISTS(SELECT 1 FROM businesses t WHERE t.id=e.business_id AND t.status='active') AND "+

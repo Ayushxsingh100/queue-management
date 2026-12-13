@@ -8,7 +8,9 @@ if (!persistTo || acknowledgement !== '--synthetic-local' || !statSync(resolve(p
   throw new Error('Supply an existing disposable Wrangler persistence directory and --synthetic-local')
 }
 
-const proxy = await getPlatformProxy({ configPath: 'wrangler.local.jsonc', persist: { path: resolve(persistTo) } })
+const storage = resolve(persistTo, 'v3')
+if (!statSync(storage).isDirectory()) throw new Error('Run local migrations in this disposable directory first')
+const proxy = await getPlatformProxy({ configPath: 'wrangler.local.jsonc', persist: { path: storage } })
 const vite = await createServer({ configFile: false, server: { middlewareMode: true }, appType: 'custom' })
 try {
   const { runLocalScheduler } = await vite.ssrLoadModule('/src/business/local-system-jobs.ts')

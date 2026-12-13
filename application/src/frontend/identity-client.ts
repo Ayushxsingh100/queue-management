@@ -37,6 +37,9 @@ export const messages: Readonly<Record<string, string>> = {
   synthetic_destination_required: 'Use a synthetic address such as demo-merchant@sandbox.invalid.',
   finance_plan_limit: 'This subscription does not allow another resource of this type.',
   financial_claim_limit: 'You have reached the claim limit. Ask the business to review an existing claim.',
+  platform_unavailable: 'Your current account does not have platform authority.',
+  platform_state_conflict: 'The platform state changed or this action is not currently available.',
+  platform_admission_limit: 'New business onboarding is paused by the pilot policy.',
 }
 
 export function describeError(error: unknown) {

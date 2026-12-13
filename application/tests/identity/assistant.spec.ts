@@ -1,7 +1,7 @@
 import { expect,test } from '@playwright/test'
 import { body,device,get,measure,onboard,post,profile,put,signup,uniqueSlug } from './helpers'
 
-test('mobile booking assistant uses real availability and private confirmation',async ({browser})=>{
+test('mobile booking assistant uses real availability and private confirmation',async ({browser},testInfo)=>{
   const owner=await device(browser,'assistant-owner')
   const guest=await browser.newContext({baseURL:'http://localhost:8793',viewport:{width:390,height:844},isMobile:true,hasTouch:true})
   const page=await guest.newPage()
@@ -57,6 +57,7 @@ test('mobile booking assistant uses real availability and private confirmation',
     await assistant.getByRole('button',{name:'Find matching times'}).click()
     await expect(page.getByRole('radio').first()).toBeVisible()
     await expect(page.getByRole('radio').first()).not.toBeChecked()
+    await page.screenshot({path:testInfo.outputPath('booking-assistant.png'),animations:'disabled',fullPage:true})
     const stored=await body<{appointments:{id:string}[]}>(await get(owner.request,workspace+'/appointments'))
     expect(stored.appointments).toHaveLength(0)
     const slot=(await page.getByRole('radio').first().getAttribute('value'))?.split(':')

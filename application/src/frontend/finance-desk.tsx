@@ -3,6 +3,8 @@ import { Button, Input } from './components'
 import { call, describeError, signInWithPasskey } from './identity-client'
 import { FinanceForm, inr, useFinanceWrite, type FinanceSubmit } from './payment'
 import { FinancialReports, Invoices, Subscription } from './finance-views'
+import { CommercialPlans } from './commercial-plans'
+import { IntegrationSettings } from './integration-settings'
 import './finance.css'
 
 interface Obligation {
@@ -239,6 +241,7 @@ export function FinanceDesk({ business, branch, capabilities }: {business:string
       {can('settings.manage') && <Button aria-pressed={tab==='settings'} onClick={()=>setTab('settings')}>Payment settings</Button>}
       {(can('invoice.read')||can('invoice.issue')) && <Button aria-pressed={tab==='invoices'} onClick={()=>setTab('invoices')}>Invoices</Button>}
       {can('settings.manage') && <Button aria-pressed={tab==='subscription'} onClick={()=>setTab('subscription')}>Subscription</Button>}
+      {can('settings.manage') && <Button aria-pressed={tab==='integrations'} onClick={()=>setTab('integrations')}>Integrations</Button>}
       {(can('report.read')||can('report.export')) && <Button aria-pressed={tab==='reports'} onClick={()=>setTab('reports')}>Financial reporting</Button>}
     </nav>
     <div className="phase-actions"><Button disabled={busy} onClick={()=>void authenticate()}>Verify finance passkey</Button></div>
@@ -261,7 +264,8 @@ export function FinanceDesk({ business, branch, capabilities }: {business:string
       </>}
       {tab==='cash' && <section className="panel"><h3>Record cash for this branch</h3><CashReceipt submit={submit} /></section>}
       {tab==='invoices' && <Invoices branchPath={branchPath} revision={revision} target={visit} can={can} submit={submit} />}
-      {tab==='subscription' && <Subscription path={path} revision={revision} submit={submit} />}
+      {tab==='subscription' && <><CommercialPlans business={business}/><Subscription path={path} revision={revision} submit={submit} /></>}
+      {tab==='integrations' && <IntegrationSettings business={business}/>}
       {tab==='reports' && <FinancialReports branchPath={branchPath} can={can} />}
     </fieldset>
   </section>

@@ -145,6 +145,6 @@ function Shell() {
 
 const root = document.getElementById('root')
 if (!root) throw new Error('Application root missing')
-const phaseTwoPath = /^\/(auth|workspace|profile|appointment|queue-pass|waiting|waitlist-pass)(\/|$)/.test(location.pathname)
+const phaseTwoPath = /^\/(auth|workspace|profile|appointment|queue-pass|waiting|waitlist-pass|platform)(\/|$)/.test(location.pathname)
 registerQueueOffline()
 createRoot(root).render(<StrictMode><ShellBoundary>{phaseTwoPath ? <PhaseTwo brand={brand} /> : <Shell />}</ShellBoundary></StrictMode>)

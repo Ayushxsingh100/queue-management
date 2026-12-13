@@ -9,6 +9,9 @@ import { QueueDashboard, QueuePass, WaitingDisplay, WalkIn } from './queue-ui'
 import { CommunicationsDesk } from './communications'
 import { CustomerScreen, OperationsReport } from './customer-ops'
 import { FinanceDesk } from './finance-desk'
+import { PlatformDashboard } from './platform-dashboard'
+import { BookingWidget } from './booking-widget'
+import './finance.css'
 import { ProfileCard, ProfileEditor, ProfileFields, profileValues, isAuthenticationFailure, type ProfileSettings, type PublicProfile } from './workspace-profile'
 import { call, describeError, signInWithPasskey, write } from './identity-client'
 
@@ -190,6 +193,7 @@ function WorkspaceScreen() {
         <section className="panel"><h2 className="phase-section-heading">No businesses yet</h2><p className="muted mt-2">Create a business or accept an invitation to get started.</p></section>}
       {tab === 'workspace' && active && !detail && !status && <p role="status">Loading business…</p>}
       {tab === 'workspace' && detail && <>
+        {manager && detail.published && <BookingWidget key={detail.slug} slug={detail.slug} />}
         {detail.branches.length > 0 && <section className="panel">
           <label htmlFor="branch-picker" className="phase-field">Authorised branch
             <select id="branch-picker" className="ui-input workspace-picker" value={branch} onChange={event => setBranch(event.target.value)}>
@@ -253,7 +257,7 @@ export function PhaseTwo({ brand }: { brand: string }) {
           {(mode === 'booking' || mode === 'walk-in') && <a className="text-link" href={'/profile/' + encodeURIComponent(slug)}>View all booking options</a>}
         </>
           : <p role="status">{error || 'Loading business profile…'}</p>
-          : path.startsWith('/auth') ? <AuthScreen /> : <WorkspaceScreen />)}
+          : path.startsWith('/auth') ? <AuthScreen /> : path==='/platform' ? <PlatformDashboard /> : <WorkspaceScreen />)}
       </main>
     </div>
   )

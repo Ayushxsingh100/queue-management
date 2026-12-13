@@ -92,7 +92,9 @@ function planName(value: unknown) {
 export async function subscriptionCommand(store: Store, session: Session, business: string, key: string, data: Record<string,unknown>) {
   requireFresh(session)
   const action = choice(data.action,['plan','period','request-plan'])
-  const guard = financeGuard(session,business,'subscription.manage',undefined,true)
+  const guard = and(financeGuard(session,business,'subscription.manage',undefined,true),
+    query(`EXISTS(SELECT 1 FROM platform_demo_allowlist WHERE business_id=?)
+      AND NOT EXISTS(SELECT 1 FROM commercial_access_periods WHERE business_id=?)`,business,business))
   if (!(await store.first(query('SELECT 1 WHERE '+guard.text,...guard.values)))) throw new Rejected(404,'financial_resource_unavailable')
   if (action==='plan') {
     const plan = resource(data.plan)
@@ -142,5 +144,7 @@ export async function subscriptionView(store: Store, session: Session, business:
     o.amount_minor AS obligationMinor FROM platform_subscription_periods s LEFT JOIN platform_subscription_obligations o
     ON o.business_id=s.business_id AND o.version=s.version WHERE s.business_id=? AND ${guard.text} ORDER BY s.version DESC LIMIT 50`,
   business,...guard.values))
-  return { current,plans,history }
+  const demoEnabled=Boolean(await store.first(query(`SELECT 1 FROM platform_demo_allowlist WHERE business_id=? AND ${guard.text}
+    AND NOT EXISTS(SELECT 1 FROM commercial_access_periods WHERE business_id=?)`,business,...guard.values,business)))
+  return { current,plans,history,demoEnabled }
 }

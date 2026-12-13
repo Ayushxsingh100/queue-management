@@ -568,3 +568,57 @@ test('independent creation and rescheduling compete for one destination-day enti
   assert.equal(db.prepare("SELECT count(*) AS n FROM appointments WHERE local_day='1970-01-02'").get().n,1)
   if(!result[0].ok) assert.equal(db.prepare("SELECT local_day FROM appointments WHERE id='paid-a'").get().local_day,'1970-01-01')
 })
+
+test('platform bootstrap is explicit, single-use and independently scoped from an ordinary owner',t=>{
+  const {db,file}=fresh(t)
+  db.exec(`UPDATE businesses SET slug='synthetic-'||id;
+    INSERT INTO users VALUES('synthetic-platform','active');
+    INSERT INTO account_profiles(user_id,login_name,user_handle,created_at) VALUES
+      ('synthetic-platform','synthetic-platform-local','platform-fixture',0);
+    INSERT INTO credentials(id,user_id,public_key,created_at) VALUES('platform-credential','synthetic-platform',x'00',0);`)
+  const args=['scripts/bootstrap-local-platform.mjs',file,'synthetic-platform-local','--confirm-isolated-synthetic']
+  const first=spawnSync(process.execPath,args,{encoding:'utf8'})
+  assert.equal(first.status,0,first.stderr)
+  assert.equal(JSON.parse(first.stdout).reverifyPasskey,true)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM memberships').get().n,0)
+  assert.equal(db.prepare('SELECT role FROM platform_authorities').get().role,'operator')
+  const replay=spawnSync(process.execPath,args,{encoding:'utf8'})
+  assert.notEqual(replay.status,0)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM platform_audit').get().n,1)
+})
+
+test('independent workers serialize webhook leasing and stale generation expires safely',async t=>{
+  const {db,file,command}=financeFixture(t)
+  const now=Date.now()
+  command('integration-plan')
+  command('integration-period')
+  db.exec("INSERT INTO platform_plan_versions VALUES('alpha','integrated','integration-plan','Demo Integration','Synthetic','monthly',0,1,4,4,4,4,1,1,1)")
+  db.prepare("INSERT INTO platform_subscription_periods VALUES('alpha',1,'integration-period','integrated',NULL,'active',?,?)").run(now,now+86400000)
+  db.exec(`INSERT INTO local_webhook_endpoints VALUES('alpha','mock-accept',1);
+    INSERT INTO appointment_events VALUES('alpha','paid-a',1,'confirmed',NULL,1);`)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM integration_event_outbox').get().n,1)
+  const claim=lease=>({query:`UPDATE integration_event_outbox SET lease=?,lease_until=30001 WHERE business_id='alpha'
+    AND status='pending' AND expires_at>1 AND due_at<=1 AND (lease_until IS NULL OR lease_until<=1)
+    AND generation=(SELECT generation FROM local_webhook_endpoints WHERE business_id='alpha') RETURNING id`,params:[lease]})
+  const replies=await concurrent(file,[claim('first-worker'),claim('second-worker')])
+  assert.equal(replies.flatMap(result=>result.rows??[]).length,1)
+  db.exec("UPDATE local_webhook_endpoints SET generation=generation+1 WHERE business_id='alpha'")
+  assert.throws(()=>db.exec("INSERT INTO integration_delivery_log VALUES('beta','appointment:paid-a:1',1,20,'accepted')"),/FOREIGN KEY/)
+  db.exec(`UPDATE integration_event_outbox SET status='expired' WHERE generation<>(SELECT generation FROM local_webhook_endpoints WHERE business_id='alpha')`)
+  assert.equal(db.prepare('SELECT status FROM integration_event_outbox').get().status,'expired')
+})
+
+test('a tenant mutation racing suspension can only commit while its business is active',async t=>{
+  const {db,file}=financeFixture(t)
+  const mutation={query:`UPDATE appointments SET version=version+1 WHERE business_id='alpha' AND id='paid-a'
+    AND EXISTS(SELECT 1 FROM businesses WHERE id='alpha' AND status='active') RETURNING version`,params:[]}
+  const suspension={query:`UPDATE businesses SET status='suspended' WHERE id='alpha' AND status='active'
+    AND NOT EXISTS(SELECT 1 FROM queue_entries WHERE business_id='alpha' AND status IN ('waiting','called','serving'))
+    RETURNING status`,params:[]}
+  const [write,hold]=await concurrent(file,[mutation,suspension])
+  assert.equal(hold.rows?.[0]?.status,'suspended')
+  const version=db.prepare("SELECT version FROM appointments WHERE business_id='alpha' AND id='paid-a'").get().version
+  assert.equal(version,write.rows?.length===1?2:1)
+  assert.equal(db.prepare(mutation.query).all().length,0)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM finance_obligations WHERE business_id='alpha'").get().n,2)
+})

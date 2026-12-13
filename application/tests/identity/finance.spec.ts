@@ -8,6 +8,7 @@ test('synthetic browser journey records claims, receipts, invoices, refunds and 
     await signup(owner)
     const slug=uniqueSlug()
     const { businessId }=await onboard(owner,'Synthetic Finance Studio',slug)
+    await state(owner.request,'enableSyntheticDemoBilling',businessId)
     const workspace='/workspaces/'+businessId
     expect((await put(owner.request,workspace+'/profile',{...profile('Synthetic Finance Studio',slug),timezone:'UTC',published:true})).status()).toBe(204)
     const operations=workspace+'/operations'

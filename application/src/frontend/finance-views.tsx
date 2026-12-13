@@ -79,6 +79,7 @@ export function Invoices({ branchPath, revision, target, can, submit }: {
 }
 
 interface SubView {
+  demoEnabled:boolean;
   current?:{ effective_state:string;version:number;plan_id:string;proposed_plan_id:string|null;period_end:number;
     staff_limit:number;branch_limit:number;service_limit:number;booking_limit:number;queue_feature:number;
     analytics_feature:number;integration_feature:number };
@@ -112,7 +113,7 @@ export function Subscription({path,revision,submit}:{path:string;revision:number
         <li>Advanced analytics {view.current.analytics_feature?'included':'excluded'} · Integrations {view.current.integration_feature?'included':'excluded'}</li>
       </ul>
     </div> : <p>No subscription configured. Existing operational defaults apply.</p>}
-    {view.plans.length>0 && <section className="panel">
+    {view.demoEnabled && view.plans.length>0 && <section className="panel">
       <h4>Record a subscription change</h4>
       <FinanceForm submit={mutate} label="Save subscription change" confirmation="Record this synthetic subscription change?"
         action={f=>({action:f.get('action'),plan:f.get('plan'),state:f.get('state'),version:view.current?.version??0,reason:f.get('reason')})}>
@@ -128,7 +129,7 @@ export function Subscription({path,revision,submit}:{path:string;revision:number
         <Input id="subscription-reason" name="reason" label="Subscription change reason" required minLength={3} />
       </FinanceForm>
     </section>}
-    <details className="panel"><summary>Create a demo plan</summary>
+    {view.demoEnabled && <details className="panel"><summary>Create a demo plan</summary>
       <FinanceForm submit={mutate} label="Save demo plan" action={f=>({action:'plan',plan:f.get('plan'),name:f.get('name'),
         description:f.get('description'),interval:f.get('interval'),amount:Number(f.get('amount')),trialDays:Number(f.get('trialDays')),
         ...Object.fromEntries(fields.map(field=>[field,Number(f.get(field))])),reason:f.get('reason')})}>
@@ -145,7 +146,7 @@ export function Subscription({path,revision,submit}:{path:string;revision:number
           type="number" min={0} max={fields.indexOf(field)<4?1000:1} defaultValue={fields.indexOf(field)<4?20:1} required />)}
         <Input id="plan-reason" name="reason" label="Plan configuration reason" required minLength={3} />
       </FinanceForm>
-    </details>
+    </details>}
     {view.history.length>0 && <ul>{view.history.map(h=><li key={h.version}>
       Version {h.version} · {h.state} · {h.plan_id}{h.obligationMinor!=null && ' · Synthetic obligation '+inr(h.obligationMinor)}
     </li>)}</ul>}

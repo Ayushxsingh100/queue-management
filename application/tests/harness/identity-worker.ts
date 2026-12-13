@@ -24,6 +24,9 @@ export default {
     const now = "(CAST(unixepoch('subsec')*1000 AS INTEGER))"
     const identity = '(SELECT user_id FROM account_profiles WHERE login_name=?)'
     const operations: Record<string, string> = {
+      enableSyntheticDemoBilling: `INSERT INTO platform_demo_allowlist
+        SELECT id FROM businesses WHERE id=? AND slug LIKE 'synthetic-%'`,
+      revokeSyntheticPlatform: `UPDATE platform_authorities SET revoked_at=${now} WHERE user_id=${identity}`,
       expireChallenge: `UPDATE webauthn_challenges SET expires_at=${now}-1 WHERE id=?`,
       expireInvite: `UPDATE invitations SET expires_at=${now}-1 WHERE id=?`,
       expireRecovery: `UPDATE recovery_credentials SET expires_at=${now}-1 WHERE user_id=${identity}`,
@@ -50,6 +53,19 @@ export default {
         (SELECT count(*) FROM onboarding_receipts WHERE slug=?) AS receipts,
         (SELECT count(*) FROM branches WHERE business_id IN(SELECT id FROM businesses WHERE slug=?)) AS branches`).bind(id,id,id).first()
       return Response.json(out)
+    }
+    if (payload.action==='bootstrapSyntheticPlatform' && /^synthetic-platform-/.test(id)) {
+      const audit=crypto.randomUUID()
+      const authority=`SELECT p.user_id FROM account_profiles p JOIN users u ON u.id=p.user_id
+        WHERE p.login_name=? AND u.status='active' AND EXISTS(
+          SELECT 1 FROM credentials c WHERE c.user_id=u.id AND c.revoked_at IS NULL)`
+      const result=await env.DB.batch([
+        env.DB.prepare(`INSERT INTO platform_audit SELECT ?,p.user_id,NULL,'platform.bootstrap','Isolated browser harness',${now}
+          FROM (${authority}) p WHERE NOT EXISTS(SELECT 1 FROM platform_bootstrap)`).bind(audit,id),
+        env.DB.prepare('INSERT INTO platform_bootstrap SELECT 1,id FROM platform_audit WHERE id=?').bind(audit),
+        env.DB.prepare("INSERT INTO platform_authorities SELECT actor_id,'operator',at,NULL FROM platform_audit WHERE id=?").bind(audit),
+      ])
+      return new Response(null,{status:result[0]?.meta.changes===1?204:409})
     }
     const statement = Object.hasOwn(operations, payload.action) ? operations[payload.action] : undefined
     if (!statement) return new Response(null, { status: 400 })

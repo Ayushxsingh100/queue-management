@@ -139,6 +139,15 @@ try {
   assert.deepEqual(select('PRAGMA foreign_key_check'),[])
   assert.equal(select('SELECT count(*) AS count FROM assistant_service_aliases')[0].count,0)
   console.log('Local D1 v23 to v24 upgrade passed foreign_key_check and left publication opt-in.')
+  for (const migration of ['0025_platform_authority.sql','0026_local_integrations.sql']) {
+    copyFileSync(join('migrations',migration),join(migrations,migration))
+  }
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version,26)
+  assert.deepEqual(select('PRAGMA foreign_key_check'),[])
+  assert.equal(select('SELECT count(*) AS count FROM platform_authorities')[0].count,0)
+  assert.equal(select('SELECT count(*) AS count FROM local_webhook_endpoints')[0].count,0)
+  console.log('Local D1 v24 to v26 upgrade passed foreign_key_check with platform and delivery authority closed by default.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

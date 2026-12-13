@@ -22,6 +22,9 @@ import { operationalReport } from '../business/reporting'
 import { financeDesk, financeNavigation, financeSettings, guestFinance, manageFinance } from '../business/finance'
 import { invoiceCommand, invoices, subscriptionCommand, subscriptionView } from '../business/billing'
 import { financialReport } from '../business/financial-report'
+import { changePlatform, platformDashboard, tenantPlanRequest, tenantPlans } from '../business/platform'
+import { changeIntegration, integrationAppointments, integrationView } from '../business/integrations'
+import { readIndustryTemplate, saveIndustryTemplate } from '../business/industry-templates'
 import { readAssistantConfiguration, saveAssistantConfiguration } from '../business/assistant-configuration'
 import { appointmentGuard } from '../business/operational-permissions'
 import { admit } from './public-admission'
@@ -350,6 +353,18 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
 
   const finance = '/workspaces/:id/finance'
   const keyOf = (c: RequestContext) => c.req.header('Idempotency-Key') ?? ''
+  app.get('/platform',async c=>c.json(await platformDashboard(store,await requireSession(c))))
+  app.post('/platform',async c=>c.json(await changePlatform(store,await requireSession(c),await input(c))))
+  app.get('/workspaces/:id/commercial-plans',async c=>c.json(await tenantPlans(store,await requireSession(c),identifier(c.req.param('id')))))
+  app.post('/workspaces/:id/commercial-plans',async c=>c.json(await tenantPlanRequest(store,await requireSession(c),
+    identifier(c.req.param('id')),keyOf(c),await input(c))))
+  app.get('/workspaces/:id/integrations',async c=>c.json(await integrationView(store,await requireSession(c),identifier(c.req.param('id')))))
+  app.post('/workspaces/:id/integrations',async c=>c.json(await changeIntegration(store,await requireSession(c),
+    identifier(c.req.param('id')),await input(c))))
+  app.get('/integrations/v1/appointments',async c=>c.json({appointments:await integrationAppointments(store,c.req.header('Authorization'))}))
+  app.get('/workspaces/:id/industry-template',async c=>c.json(await readIndustryTemplate(store,await requireSession(c),identifier(c.req.param('id')))))
+  app.post('/workspaces/:id/industry-template',async c=>c.json(await saveIndustryTemplate(store,await requireSession(c),
+    identifier(c.req.param('id')),await input(c))))
   app.get(finance+'/settings',async c=>c.json(await financeSettings(store,await requireSession(c),identifier(c.req.param('id')))))
   app.get(finance+'/branch/:branch/capabilities',async c=>c.json(await financeNavigation(store,await requireSession(c),
     identifier(c.req.param('id')),identifier(c.req.param('branch')))))
@@ -383,6 +398,8 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.onError((error, c) => {
     if (error instanceof Rejected) return errorResponse(c, error)
     if (error.message.includes('finance_plan_limit')) return errorResponse(c,new Rejected(409,'finance_plan_limit'))
+    if (error.message.includes('platform_admission_limit')) return errorResponse(c,new Rejected(409,'platform_admission_limit'))
+    if (error.message.includes('platform_public_hold')) return errorResponse(c,new Rejected(409,'platform_public_hold'))
     diagnostic({ event: 'phase2_request_failed', requestId: c.var.requestId })
     return c.json({ error: { code: 'service_unavailable', requestId: c.var.requestId } }, 503)
   })

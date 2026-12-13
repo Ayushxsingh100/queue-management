@@ -29,6 +29,13 @@ export const messages: Readonly<Record<string, string>> = {
   customer_unavailable: 'This customer profile is unavailable.',
   customer_changed: 'The customer record or visit link changed. Refresh before trying again.',
   report_unavailable: 'This report is unavailable for your workspace.',
+  financial_resource_unavailable: 'This record or permission is unavailable in your current workspace.',
+  financial_state_conflict: 'The record changed or the amount exceeds the eligible balance. Refresh before retrying.',
+  financial_command_conflict: 'This retry uses different financial details. Start a new action.',
+  financial_report_too_large: 'Choose a shorter date range for this report.',
+  synthetic_reference_required: 'Use a synthetic reference starting with DEMO-.',
+  synthetic_destination_required: 'Use a synthetic address such as demo-merchant@sandbox.invalid.',
+  finance_plan_limit: 'This subscription does not allow another resource of this type.',
 }
 
 export function describeError(error: unknown) {

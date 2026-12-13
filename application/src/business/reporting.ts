@@ -1,5 +1,5 @@
 import { isCivilDate } from '../domain/availability'
-import { type Session } from '../identity/authority'
+import { and, type Session } from '../identity/authority'
 import { Rejected } from '../identity/protocol'
 import { query, type Query, type Store } from '../persistence/d1/store'
 import { id, invalid } from './operations-input'
@@ -18,7 +18,9 @@ export async function operationalReport(store:Store,business:string,session:Sess
   if(!start || !end || !isCivilDate(start) || !isCivilDate(end)) return invalid()
   const span=(Date.parse(end)-Date.parse(start))/day
   if(!Number.isInteger(span) || span<0 || span>30) return invalid()
-  const scope=workspaceReadGuard(session,business,true)
+  const scope=and(workspaceReadGuard(session,business,true),query(
+    'NOT EXISTS(SELECT 1 FROM platform_entitlements WHERE business_id=? AND (NOT effective OR NOT analytics_feature))',
+    business))
   if(!await store.first(query('SELECT 1 WHERE '+scope.text,...scope.values))) throw new Rejected(404,'report_unavailable')
   const filters=['branch','service','staff'].flatMap(field=>{
     const selection=params.get(field)

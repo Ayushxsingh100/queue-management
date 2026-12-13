@@ -113,6 +113,17 @@ try {
   assert.deepEqual(select('PRAGMA foreign_key_check'), [])
   assert.deepEqual(select("SELECT branch_id FROM operation_defaults WHERE business_id='upgrade-tenant'"), [{branch_id:'main'}])
   console.log('Local D1 v11 to v18 upgrade preserved the tenant and passed foreign_key_check.')
+  for (const migration of ['0019_restore_quarantine.sql','0020_payment_subledger.sql','0021_invoices_and_subscriptions.sql']) {
+    copyFileSync(join('migrations',migration),join(migrations,migration))
+  }
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version,21)
+  assert.deepEqual(select('PRAGMA foreign_key_check'),[])
+  assert.deepEqual(select("SELECT id FROM businesses WHERE id='upgrade-tenant'"),[{id:'upgrade-tenant'}])
+  for(const table of ['restore_quarantine','finance_obligations','finance_ledger','finance_invoices','platform_subscription_periods']) {
+    assert.equal(select('SELECT count(*) AS count FROM '+table)[0].count,0)
+  }
+  console.log('Local D1 v18 to v21 upgrade preserved the tenant, passed foreign_key_check and did not invent historical payments.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

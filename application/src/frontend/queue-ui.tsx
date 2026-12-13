@@ -5,6 +5,7 @@ import { useQueueLive } from './use-queue-live'
 import './queue-ui.css'
 import { QueueQr } from './queue-qr'
 import { VisitNotifications } from './communications'
+import { GuestPayment } from './payment'
 
 interface Named { id: string; name: string; active?: boolean }
 interface Branch extends Named { timeZone?: string }
@@ -603,6 +604,8 @@ export function QueuePass({ id }: { id: string }) {
     </div>}
     {key && <div className="mt-3"><Button type="button" disabled={loading || busy} onClick={() => { setFeedback(''); refresh() }}>Refresh queue pass</Button></div>}
     {key && detail && !detail.appointmentId && <VisitNotifications path={path+'/communications'} secret={key} header="X-Queue-Key" />}
+    {key && detail?.status==='completed' && !detail.appointmentId &&
+      <GuestPayment key={id+':'+key} path={path+'/payment'} secret={key} header="X-Queue-Key" />}
   </section>
 }
 

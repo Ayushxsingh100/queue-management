@@ -3,6 +3,7 @@ import { Button, Input } from './components'
 import { ApiFailure, call, describeError, write } from './identity-client'
 import { AppointmentCheckInQr } from './queue-qr'
 import { VisitNotifications } from './communications'
+import { GuestPayment } from './payment'
 import './appointments.css'
 
 interface Branch { id: string; name: string; timeZone: string }
@@ -484,6 +485,7 @@ export function GuestAppointment({ id }: { id: string }) {
     </div>
     {detail?.status === 'confirmed' && key && <AppointmentCheckInQr privateLink={guestHref(id,key)} />}
     {detail && key && <VisitNotifications path={path+'/communications'} secret={key} header="X-Booking-Key" />}
+    {detail && key && <GuestPayment key={id+':'+key} path={path+'/payment'} secret={key} header="X-Booking-Key" />}
   </section>
 }
 

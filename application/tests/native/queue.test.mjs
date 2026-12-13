@@ -224,8 +224,12 @@ test('synthetic backup verifies an isolated restore, history preservation, upgra
     INSERT INTO account_profiles(user_id,login_name,user_handle,created_at) VALUES
       ('synthetic-account','synthetic-restore','synthetic-handle',0);
     INSERT INTO credentials(id,user_id,public_key,created_at) VALUES('synthetic-credential','synthetic-account',x'00',0);
-    INSERT INTO sessions(token_digest,user_id,created_at,expires_at) VALUES
-      ('synthetic-test-digest','synthetic-account',0,1);
+    INSERT INTO sessions(token_digest,user_id,created_at,expires_at,public_id,auth_at,idle_until,touched_at) VALUES
+      ('synthetic-test-digest','synthetic-account',0,9999999999999,'synthetic-session',0,9999999999999,0);
+    INSERT INTO roles(business_id,id,name) VALUES('alpha','owner','Owner'),('alpha','staff','Staff');
+    INSERT INTO memberships(business_id,user_id,role_id,status) VALUES('alpha','synthetic-account','owner','active');
+    INSERT INTO invitations(id,code_digest,business_id,branch_id,role_id,issuer_id,expires_at)
+      VALUES('old-invite','synthetic-invite-digest','alpha','main','staff','synthetic-account',9999999999999);
     INSERT INTO recovery_credentials(secret_digest,user_id,issued_at,expires_at) VALUES
       ('synthetic-recovery-digest','synthetic-account',0,9999999999999);
     INSERT INTO webauthn_challenges(id,kind,challenge,origin,rp_id,user_id,expires_at)
@@ -252,6 +256,7 @@ test('synthetic backup verifies an isolated restore, history preservation, upgra
     assert.ok(replica.prepare('SELECT revoked_at FROM sessions').get().revoked_at>0)
     assert.ok(replica.prepare('SELECT revoked_at FROM recovery_credentials').get().revoked_at>0)
     assert.ok(replica.prepare('SELECT claimed_at FROM webauthn_challenges').get().claimed_at>0)
+    assert.ok(replica.prepare('SELECT revoked_at FROM invitations').get().revoked_at>0)
     assert.equal(replica.prepare('SELECT recovery_epoch FROM account_profiles').get().recovery_epoch,1)
     assert.notEqual(replica.prepare("SELECT epoch FROM queue_lanes WHERE business_id='alpha' AND id='front'").get().epoch,'epoch-alpha-front')
     assert.equal(replica.prepare("SELECT status FROM queue_entries WHERE id='restore-visitor'").get().status,'waiting')
@@ -289,4 +294,168 @@ test('concurrent transfer and cancellation, and priority and call, reject stale 
   ])
   assert.equal(outcome.flatMap(result=>result.rows).length,1)
   assert.equal(db.prepare("SELECT version FROM queue_entries WHERE id='priority-race'").get().version,2)
+})
+
+function financeFixture(t) {
+  const {db,file}=fresh(t)
+  db.exec(`UPDATE operation_services SET price_minor=10000,currency='INR';
+    INSERT INTO finance_service_policy VALUES ('alpha','service','advance',5000);
+    INSERT INTO appointments VALUES
+      ('alpha','paid-a','main','service','shared',0,1800000,0,1800000,
+        '1970-01-01','confirmed','Synthetic payer','','','{}','${guestDigest}',0,1),
+      ('alpha','paid-b','main','service','shared',1800000,3600000,1800000,3600000,
+        '1970-01-01','confirmed','Second synthetic payer','','','{}','${guestDigest}',0,1);`)
+  const command = (id,target='a-paid-a') => db.prepare(
+    "INSERT INTO finance_commands VALUES('alpha',?,NULL,'synthetic',?,'fingerprint','native-fixture',?,'Synthetic fixture',1,'[]')"
+  ).run(id,id,target)
+  const evidence = (id, amount, ref, target='a-paid-a') => {
+    command(id,target)
+    db.prepare("INSERT INTO finance_attempts VALUES('alpha',?,?,'bank',NULL,?)").run(id,target,amount)
+    db.prepare("INSERT INTO finance_evidence VALUES('alpha',?,?,?,'customer-claim')").run(id,id,ref)
+  }
+  const ack = (id,claim) => {
+    command(id)
+    return { query:"INSERT INTO finance_evidence_events VALUES('alpha',?,?,1,'merchant-acknowledged') RETURNING id",params:[id,claim] }
+  }
+  const balances = () => [...db.prepare('SELECT due_minor,settled_minor,refunded_minor FROM finance_obligations ORDER BY id').all()]
+    .map(row=>[row.due_minor,row.settled_minor,row.refunded_minor])
+  return { db,file,command,evidence,ack,balances }
+}
+
+test('v18 upgrade preserves existing rows and quotes snapshot the booking price', t=>{
+  const {db}=fresh(t,18)
+  db.exec("INSERT INTO users VALUES('synthetic-upgrade','active')")
+  for(const name of migrations.filter(name=>Number(name.slice(0,4))>18)) db.exec(readFileSync(new URL(name,directory),'utf8'))
+  assert.equal(db.prepare("SELECT status FROM users WHERE id='synthetic-upgrade'").get().status,'active')
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+  const fixture=financeFixture(t)
+  fixture.db.exec("UPDATE operation_services SET price_minor=8000 WHERE business_id='alpha'")
+  assert.deepEqual(fixture.balances(),[[10000,0,0],[10000,0,0]])
+  assert.equal(fixture.db.prepare("SELECT required_minor FROM finance_obligations WHERE id='a-paid-a'").get().required_minor,5000)
+  assert.throws(()=>fixture.db.exec("UPDATE finance_obligations SET original_minor=1"),/finance_immutable/)
+})
+
+test('concurrent duplicate reconciliation reserves one tenant-method reference, with no credit from claims alone', async t=>{
+  const {db,file,evidence,ack,balances}=financeFixture(t)
+  evidence('claim-one',2500,'DEMO-DUPLICATE')
+  evidence('claim-two',2500,'DEMO-DUPLICATE','a-paid-b')
+  assert.deepEqual(balances(),[[10000,0,0],[10000,0,0]])
+  const outcomes=await concurrent(file,[ack('ack-one','claim-one'),ack('ack-two','claim-two')])
+  assert.equal(outcomes.filter(result=>result.ok).length,1)
+  assert.equal(balances().reduce((total,row)=>total+row[1],0),2500)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM finance_claimed_references").get().n,1)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM finance_ledger").get().n,1)
+})
+
+test('concurrent partial settlements fit the balance and competing overpayment rolls back evidence and ledger', async t=>{
+  const {db,file,evidence,ack,balances}=financeFixture(t)
+  for(const [id,amount] of [['part-a',2000],['part-b',3000],['excess-a',4000],['excess-b',4000]]) evidence(id,amount,'DEMO-'+id)
+  const partial=await concurrent(file,[ack('part-ack-a','part-a'),ack('part-ack-b','part-b')])
+  assert.equal(partial.filter(result=>result.ok).length,2)
+  const competing=await concurrent(file,[ack('excess-ack-a','excess-a'),ack('excess-ack-b','excess-b')])
+  assert.equal(competing.filter(result=>result.ok).length,1)
+  assert.deepEqual(balances(),[[10000,9000,0],[10000,0,0]])
+  assert.equal(db.prepare('SELECT count(*) AS n FROM finance_evidence_events').get().n,3)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM finance_claimed_references').get().n,3)
+  assert.throws(()=>db.exec("DELETE FROM finance_ledger WHERE business_id='alpha'"),/finance_immutable/)
+})
+
+test('refund reservation races against another refund and against receipt correction', async t=>{
+  const {db,file,evidence,ack,command,balances}=financeFixture(t)
+  evidence('refund-claim',8000,'DEMO-REFUND-PAYMENT')
+  const posted=ack('original-receipt','refund-claim')
+  db.prepare(posted.query).all(...posted.params)
+  const reserve = (id,amount) => {
+    command(id)
+    return {query:"INSERT INTO finance_refunds(business_id,id,obligation_id,amount_minor) VALUES('alpha',?,'a-paid-a',?) RETURNING id",
+      params:[id,amount]}
+  }
+  const reserved=await concurrent(file,[reserve('refund-a',3000),reserve('refund-b',3000),reserve('refund-c',3000)])
+  assert.equal(reserved.filter(result=>result.ok).length,2)
+  command('correction')
+  const corrected=await concurrent(file,[reserve('refund-d',1000),{
+    query:"INSERT INTO finance_ledger VALUES('alpha','correction','a-paid-a','receipt-reversal',8000,NULL,NULL,'original-receipt',1) RETURNING id",
+    params:[],
+  }])
+  assert.equal(corrected[0].ok,true)
+  assert.equal(corrected[1].ok,false)
+  const refund=db.prepare('SELECT id FROM finance_refunds ORDER BY id LIMIT 1').get().id
+  const update=db.prepare("INSERT INTO finance_refund_events VALUES('alpha',?,?,?,?,?)")
+  assert.throws(()=>{command('invalid-refund');update.run('invalid-refund',refund,0,'merchant-recorded','DEMO-INVALID')},/finance_transition/)
+  for(const [version,state] of ['under-review','approved','external-pending','merchant-recorded','reversed'].entries()){
+    const id='refund-step-'+version
+    command(id)
+    update.run(id,refund,version,state,state==='merchant-recorded'?'DEMO-END':null)
+    if(state==='merchant-recorded') assert.deepEqual(balances()[0],[7000,5000,3000])
+  }
+  assert.deepEqual(balances()[0],[10000,8000,0])
+})
+
+test('concurrent invoice issuance has one winner per draft and allocates sequential numbers across visits', async t=>{
+  const {db,file,command}=financeFixture(t)
+  const draft=db.prepare(`INSERT INTO finance_invoices VALUES('alpha',?,?,'draft',NULL,'{"unitMinor":10000}',10000,0,0,0,10000,1)`)
+  for(const suffix of ['a','b']) {command('draft-'+suffix,'a-paid-'+suffix);draft.run('a-paid-'+suffix,'draft-'+suffix)}
+  const issue=(id,target)=>{
+    command(id,target)
+    return {query:`INSERT INTO finance_invoices
+      SELECT business_id,obligation_id,?,'issued',(SELECT coalesce(max(number),0)+1 FROM finance_invoices WHERE business_id='alpha'),
+        document,subtotal_minor,discount_minor,tax_bps,tax_minor,total_minor,2
+      FROM finance_invoices WHERE business_id='alpha' AND obligation_id=? AND stage='draft' RETURNING number`,params:[id,target]}
+  }
+  const results=await concurrent(file,[issue('issue-a','a-paid-a'),issue('issue-retry','a-paid-a'),issue('issue-b','a-paid-b')])
+  assert.deepEqual(results.filter(r=>r.ok).map(r=>r.rows[0].number).sort(),[1,2])
+  assert.throws(()=>db.exec("UPDATE finance_invoices SET document='{}' WHERE stage='issued'"),/finance_immutable/)
+})
+
+test('concurrent subscription renewal and downgrade-versus-creation retain history and obey the committed plan', async t=>{
+  const {db,file,command}=financeFixture(t)
+  const now=Date.now()
+  const makePlan=db.prepare("INSERT INTO platform_plan_versions VALUES('alpha',?,?,?,'Synthetic plan','monthly',8000,14,2,2,2,20,1,1,0)")
+  command('plan-plus');makePlan.run('plus','plan-plus','Demo Plus')
+  command('plan-lower')
+  db.exec("INSERT INTO platform_plan_versions VALUES('alpha','lower','plan-lower','Demo Lower','Synthetic plan','monthly',0,1,1,1,1,2,0,0,0)")
+  command('old-trial')
+  db.prepare("INSERT INTO platform_subscription_periods VALUES('alpha',1,'old-trial','plus',NULL,'trial',?,?)").run(now-2000,now-1000)
+  assert.equal(db.prepare("SELECT effective_state FROM platform_entitlements WHERE business_id='alpha'").get().effective_state,'expired')
+  const renew=id=>{
+    command(id)
+    return {query:"INSERT INTO platform_subscription_periods VALUES('alpha',2,?,'plus',NULL,'active',?,?) RETURNING version",
+      params:[id,now,now+86400000]}
+  }
+  const renewals=await concurrent(file,[renew('renewal-1'),renew('renewal-2')])
+  assert.equal(renewals.filter(r=>r.ok).length,1)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM platform_subscription_obligations').get().n,1)
+  command('downgrade')
+  const result=await concurrent(file,[
+    {query:"INSERT INTO platform_subscription_periods VALUES('alpha',3,'downgrade','lower',NULL,'active',?,?) RETURNING version",
+      params:[now+1,now+86400001]},
+    {query:`INSERT INTO operation_staff(business_id,id,name,designation,bio,skills,specialisations,active)
+      VALUES('alpha','race-worker','Synthetic racer','','','[]','[]',1) RETURNING id`,params:[]},
+  ])
+  assert.equal(result[0].ok,true)
+  const count=db.prepare("SELECT count(*) AS n FROM operation_staff WHERE business_id='alpha'").get().n
+  assert.equal(count,result[1].ok?2:1)
+  assert.throws(()=>db.exec(`INSERT INTO operation_staff(business_id,id,name,designation,bio,skills,specialisations,active)
+    VALUES('alpha','blocked-worker','Synthetic blocker','','','[]','[]',1)`),/finance_plan_limit/)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM appointments WHERE business_id='alpha'").get().n,2)
+})
+
+test('transaction failure rolls back command, reference reservation, receipt, and financial balance', t=>{
+  const {db,evidence,ack,balances}=financeFixture(t)
+  evidence('proof-fixture',2500,'DEMO-ROLLBACK')
+  assert.throws(()=>{
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const operation=ack('atomic-proof','proof-fixture')
+      db.prepare(operation.query).all(...operation.params)
+      db.exec("INSERT INTO finance_ledger VALUES('alpha','atomic-proof','a-paid-a','adjustment',-500,NULL,NULL,NULL,1)")
+      db.exec('COMMIT')
+    } catch(error) {db.exec('ROLLBACK');throw error}
+  },/constraint/i)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM finance_commands WHERE id='atomic-proof'").get().n,0)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM finance_claimed_references").get().n,0)
+  assert.deepEqual(balances()[0],[10000,0,0])
+  assert.throws(()=>db.exec(`INSERT INTO finance_attempts VALUES('beta','proof-fixture','a-paid-a','bank',NULL,100)`),/FOREIGN KEY/)
+  db.exec("UPDATE appointments SET status='cancelled',version=version+1 WHERE business_id='alpha' AND id='paid-a'")
+  assert.equal(balances()[0][0],0)
 })

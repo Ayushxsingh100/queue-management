@@ -24,10 +24,10 @@ export default {
       if (config.mode === 'test') throw new Error('Unsupported production mode')
       const path = new URL(request.url).pathname
       if (path === '/api/v2' || path.startsWith('/api/v2/')) {
-        if (await env.DB.prepare('SELECT id FROM restore_quarantine WHERE id=1').first()) {
+        const identity=loopbackConfig(config.mode, config.origin, env.WEBAUTHN_RP_ID)
+        if (identity && await env.DB.prepare('SELECT id FROM restore_quarantine WHERE id=1').first()) {
           return Response.json({ error: { code: 'restore_quarantined' } }, { status: 503, headers: securityHeaders })
         }
-        const identity=loopbackConfig(config.mode, config.origin, env.WEBAUTHN_RP_ID)
         if (isQueueLivePath(path)) return openQueueLive(request,{db:env.DB,rooms:env.QUEUE_ROOMS,config:identity,context})
         return createIdentityApi(env.DB,identity,standardDiagnostics,
           identity ? queueNotifier(env.DB,env.QUEUE_ROOMS,context) : undefined).fetch(request)

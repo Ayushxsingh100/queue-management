@@ -19,6 +19,9 @@ import { changeCommunicationPreference, communicationNotificationAccess, communi
   processLocalCommunications } from '../business/communications'
 import { changeCustomerVisit, customerDetails, listCustomers, saveCustomer, visitCandidates } from '../business/crm'
 import { operationalReport } from '../business/reporting'
+import { financeDesk, financeNavigation, financeSettings, guestFinance, manageFinance } from '../business/finance'
+import { invoiceCommand, invoices, subscriptionCommand, subscriptionView } from '../business/billing'
+import { financialReport } from '../business/financial-report'
 import { appointmentGuard } from '../business/operational-permissions'
 import { admit } from './public-admission'
 import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, waitlistDesk } from '../business/waitlist'
@@ -337,9 +340,42 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     await requireSession(c),identifier(c.req.param('customer')),await input(c))))
   app.get('/workspaces/:id/reports',async c=>c.json(await operationalReport(store,identifier(c.req.param('id')),
     await requireSession(c),new URL(c.req.url).searchParams)))
+
+  const finance = '/workspaces/:id/finance'
+  const keyOf = (c: RequestContext) => c.req.header('Idempotency-Key') ?? ''
+  app.get(finance+'/settings',async c=>c.json(await financeSettings(store,await requireSession(c),identifier(c.req.param('id')))))
+  app.get(finance+'/branch/:branch/capabilities',async c=>c.json(await financeNavigation(store,await requireSession(c),
+    identifier(c.req.param('id')),identifier(c.req.param('branch')))))
+  app.get(finance+'/branch/:branch',async c=>c.json(await financeDesk(store,await requireSession(c),
+    identifier(c.req.param('id')),identifier(c.req.param('branch')))))
+  app.get(finance+'/branch/:branch/obligations/:target',async c=>c.json(await financeDesk(store,await requireSession(c),
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),identifier(c.req.param('target')))))
+  app.post(finance,async c=>c.json(await manageFinance(store,await requireSession(c),identifier(c.req.param('id')),keyOf(c),await input(c))))
+  app.post(finance+'/invoices',async c=>c.json(await invoiceCommand(store,await requireSession(c),identifier(c.req.param('id')),keyOf(c),await input(c))))
+  app.get(finance+'/branch/:branch/invoices',async c=>c.json(await invoices(store,await requireSession(c),
+    identifier(c.req.param('id')),identifier(c.req.param('branch')))))
+  app.get(finance+'/subscription',async c=>c.json(await subscriptionView(store,await requireSession(c),identifier(c.req.param('id')))))
+  app.post(finance+'/subscription',async c=>c.json(await subscriptionCommand(store,await requireSession(c),
+    identifier(c.req.param('id')),keyOf(c),await input(c))))
+  app.get(finance+'/branch/:branch/report',async c=>{
+    const period=new URL(c.req.url).searchParams
+    const exporting=period.get('format')==='csv'
+    const result=await financialReport(store,await requireSession(c),identifier(c.req.param('id')),
+      identifier(c.req.param('branch')),period,exporting)
+    return typeof result==='string' ? c.body(result,200,{'Content-Type':'text/csv; charset=utf-8',
+      'Content-Disposition':'attachment; filename="financial-report.csv"'}) : c.json(result)
+  })
+  for (const visit of ['appointment','walk-in'] as const) {
+    const path = visit==='appointment' ? '/guest/appointments/:id/payment' : '/guest/queue/:id/payment'
+    const header = visit==='appointment' ? 'X-Booking-Key' : 'X-Queue-Key'
+    app.get(path,async c=>c.json(await guestFinance(store,visit,identifier(c.req.param('id')),c.req.header(header))))
+    app.post(path,async c=>c.json(await guestFinance(store,visit,identifier(c.req.param('id')),c.req.header(header),
+      { key:keyOf(c),data:await input(c) })))
+  }
   app.notFound(c => errorResponse(c, new Rejected(404, 'route_unavailable')))
   app.onError((error, c) => {
     if (error instanceof Rejected) return errorResponse(c, error)
+    if (error.message.includes('finance_plan_limit')) return errorResponse(c,new Rejected(409,'finance_plan_limit'))
     diagnostic({ event: 'phase2_request_failed', requestId: c.var.requestId })
     return c.json({ error: { code: 'service_unavailable', requestId: c.var.requestId } }, 503)
   })

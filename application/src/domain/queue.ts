@@ -168,20 +168,29 @@ export function chooseQueueDispatch(input: QueueInput) {
 }
 
 function simulate(input: QueueInput, horizon: number, factor: number, limit: number) {
+  const candidates = input.entries.map(entry => ({
+    entry, earliest: eligibilityTime(entry), length: duration(entry, factor),
+  }))
   const staff = input.staff.map(member => ({
     ...member, working: ordered(member.working), blocked: ordered(member.blocked ?? []), free: input.now,
-    eligible: input.entries.filter(entry => compatible(entry, member)),
+    eligible: candidates.filter(candidate => compatible(candidate.entry, member)).map(candidate => ({ ...candidate, fit: Infinity })),
   }))
   const served = new Map<string, number>()
+  function refreshFits(member: typeof staff[number]) {
+    for (const candidate of member.eligible) {
+      candidate.fit = served.has(candidate.entry.id) ? Infinity :
+        earliestFit(member.working, member.blocked, Math.max(member.free, candidate.earliest), candidate.length, horizon)
+    }
+    member.eligible.sort((a,b) => a.fit-b.fit)
+  }
+  for (const member of staff) refreshFits(member)
   let streak = input.appointmentStreak ?? 0
   while (served.size < limit) {
     let chosen: { member: typeof staff[number]; entry: QueueCandidate; time: number; length: number } | undefined
     for (const member of staff) {
-      for (const entry of member.eligible) {
+      for (const { entry, length, fit: time } of member.eligible) {
+        if (!Number.isFinite(time) || (chosen && time > chosen.time)) break
         if (served.has(entry.id)) continue
-        const length = duration(entry, factor)
-        const time = earliestFit(member.working, member.blocked, Math.max(member.free, eligibilityTime(entry)), length, horizon)
-        if (!Number.isFinite(time)) continue
         const order = chosen ? time - chosen.time ||
           compareEntries(entry, chosen.entry, time, input.policy, streak) || compareIds(member.id, chosen.member.id) : -1
         if (order < 0) chosen = { member, entry, time, length }
@@ -190,6 +199,8 @@ function simulate(input: QueueInput, horizon: number, factor: number, limit: num
     if (!chosen) break
     served.set(chosen.entry.id, chosen.time)
     chosen.member.free = chosen.time + chosen.length
+    // Only the chosen worker's availability changed. Rank and ties are still evaluated at selection time.
+    refreshFits(chosen.member)
     streak = chosen.entry.source === 'appointment' ? streak + 1 : 0
   }
   return served

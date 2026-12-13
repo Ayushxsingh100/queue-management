@@ -8,6 +8,7 @@ import { Appointments, BookingForm, GuestAppointment, WaitlistPass } from './app
 import { QueueDashboard, QueuePass, WaitingDisplay, WalkIn } from './queue-ui'
 import { CommunicationsDesk } from './communications'
 import { CustomerScreen, OperationsReport } from './customer-ops'
+import { FinanceDesk } from './finance-desk'
 import { ProfileCard, ProfileEditor, ProfileFields, profileValues, isAuthenticationFailure, type ProfileSettings, type PublicProfile } from './workspace-profile'
 import { call, describeError, signInWithPasskey, write } from './identity-client'
 
@@ -40,11 +41,22 @@ function WorkspaceScreen() {
   const [detail, setDetail] = useState<WorkspaceDetail>()
   const [branch, setBranch] = useState('')
   const [tab, setTab] = useState<'workspace' | 'account' | 'members' | 'create' | 'accept' | 'operations' | 'appointments' |
-    'queue' | 'communications' | 'customers' | 'reports'>('workspace')
+    'queue' | 'communications' | 'customers' | 'reports' | 'finance'>('workspace')
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const [revision, setRevision] = useState(0)
   const [key, setKey] = useState(() => crypto.randomUUID())
+  const [finance,setFinance] = useState<{ scope:string; capabilities:string[] }>()
+  const financeScope=active+'/'+branch
+  const capabilities=finance?.scope===financeScope ? finance.capabilities : []
+  useEffect(()=>{
+    if (!active || !branch) return
+    const controller=new AbortController()
+    void call<string[]>('/workspaces/'+active+'/finance/branch/'+branch+'/capabilities',{signal:controller.signal})
+      .then(result=>{if (!controller.signal.aborted) setFinance({scope:active+'/'+branch,capabilities:result})})
+      .catch(()=>{if (!controller.signal.aborted) setFinance(undefined)})
+    return ()=>controller.abort()
+  },[active,branch,revision])
 
   function signOut() { location.assign('/auth') }
   const refresh = () => setRevision(value => value + 1)
@@ -129,6 +141,7 @@ function WorkspaceScreen() {
         {manager && <Button aria-pressed={tab === 'communications'} onClick={() => setTab('communications')}>Notifications</Button>}
         {manager && <Button aria-pressed={tab === 'customers'} onClick={() => setTab('customers')}>Customers</Button>}
         {manager && <Button aria-pressed={tab === 'reports'} onClick={() => setTab('reports')}>Reports</Button>}
+        {capabilities.length>0 && <Button aria-pressed={tab === 'finance'} onClick={() => setTab('finance')}>Finance</Button>}
         <Button aria-pressed={tab === 'account'} onClick={() => setTab('account')}>Account security</Button>
         <Button aria-pressed={tab === 'create'} onClick={() => setTab('create')}>New business</Button>
         <Button aria-pressed={tab === 'accept'} onClick={() => setTab('accept')}>Accept invitation</Button>
@@ -164,6 +177,15 @@ function WorkspaceScreen() {
       {tab === 'communications' && active && manager && <CommunicationsDesk key={active} business={active} />}
       {tab === 'customers' && active && manager && <CustomerScreen key={active} business={active} />}
       {tab === 'reports' && active && manager && <OperationsReport key={active} business={active} />}
+      {tab === 'finance' && detail && <>
+        {detail.branches.length>1 && <label className="phase-field">Finance branch
+          <select className="ui-input" value={branch} onChange={event=>setBranch(event.target.value)}>
+            {detail.branches.map(option=><option key={option.id} value={option.id}>{option.name}</option>)}
+          </select>
+        </label>}
+        {capabilities.length>0 ? <FinanceDesk key={financeScope} business={active} branch={branch} capabilities={capabilities}/> :
+          <p>Finance is unavailable for this branch.</p>}
+      </>}
       {tab === 'workspace' && !active &&
         <section className="panel"><h2 className="phase-section-heading">No businesses yet</h2><p className="muted mt-2">Create a business or accept an invitation to get started.</p></section>}
       {tab === 'workspace' && active && !detail && !status && <p role="status">Loading business…</p>}

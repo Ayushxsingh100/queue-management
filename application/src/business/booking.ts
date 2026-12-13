@@ -119,6 +119,7 @@ export async function createBooking(store: Store, business: string, data: Record
     JOIN appointments a ON a.business_id=o.business_id AND a.id=o.cancelled_id
     WHERE o.business_id=? AND o.cancelled_id=? AND o.waitlist_id=? AND o.accepted_id IS NULL
     AND o.starts_at=? AND o.expires_at>${DB_NOW} AND w.guest_digest=? AND a.status='cancelled'
+    AND NOT EXISTS(SELECT 1 FROM booking_waitlist_withdrawals x WHERE x.business_id=w.business_id AND x.waitlist_id=w.id)
     AND a.branch_id=? AND a.service_id=? AND a.staff_id=?)`,
     business,offer.cancelledId,offer.waitlistId,start,secret,branchId,serviceId,staffId)) : gate
   const service=await store.first<{questions:string}>(query('SELECT questions FROM operation_services WHERE business_id=? AND id=?',business,serviceId))

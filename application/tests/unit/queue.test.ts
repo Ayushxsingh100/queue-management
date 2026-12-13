@@ -29,6 +29,16 @@ describe('hybrid queue dispatch', () => {
     })).toBe('walk-in')
   })
 
+  it('uses service priority for eligible peers without displacing overdue walk-ins or appointment precedence', () => {
+    const high = {...walkIn,id:'priority',serviceId:'fast',servicePriority:3,joinedAt:time(-1),eligibleAt:time(-1)}
+    const input = {...fixture,staff:[{...staff,compatibleServiceIds:['consult','fast']}],entries:[walkIn,high]}
+    expect(choose({...input,policy:policy('balanced')})).toBe('priority')
+    expect(choose(input)).toBe('walk-in')
+    expect(choose({...input,policy:policy('balanced'),entries:[{...walkIn,joinedAt:time(-46),eligibleAt:time(-46)},high]})).toBe('walk-in')
+    expect(choose({...input,policy:policy('balanced'),entries:[appointment,high]})).toBe('booked')
+    expect(choose({...input,policy:policy('balanced'),entries:[{...walkIn,manualPriority:1},high]})).toBe('walk-in')
+  })
+
   it('promotes an eligible wait over normal priority, while keeping explicit manual priority first', () => {
     const longWait = { ...walkIn, joinedAt: time(-45), eligibleAt: time(-45) }
     expect(choose({ ...fixture, entries: [appointment, longWait], policy: policy('appointment-priority') })).toBe('walk-in')

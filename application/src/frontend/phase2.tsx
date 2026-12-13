@@ -5,6 +5,7 @@ import { AccountScreen, AuthScreen } from './workspace-access'
 import { Members } from './workspace-members'
 import { Operations } from './operations'
 import { Appointments, BookingForm, GuestAppointment, WaitlistPass } from './appointment'
+import { GuestExchange } from './guest-exchange'
 import { QueueDashboard, QueuePass, WaitingDisplay, WalkIn } from './queue-ui'
 import { CommunicationsDesk } from './communications'
 import { CustomerScreen, OperationsReport } from './customer-ops'
@@ -211,6 +212,7 @@ function WorkspaceScreen() {
 
 export function PhaseTwo({ brand }: { brand: string }) {
   const path = location.pathname
+  const exchange = /^\/guest-access\/(appointment|queue)\/([a-z0-9-]{1,64})\/?$/.exec(path)
   const slug = path.startsWith('/profile/') ? path.slice('/profile/'.length).replace(/\/$/,'') : undefined
   const guestId = /^\/appointment\/([a-z0-9-]+)\/?$/.exec(path)?.[1]
   const queueId = /^\/queue-pass\/([a-z0-9-]+)\/?$/.exec(path)?.[1]
@@ -249,7 +251,8 @@ export function PhaseTwo({ brand }: { brand: string }) {
         {available === undefined && <p role="status">Loading…</p>}
         {available === false && <section className="panel"><h1 className="phase-title">Workspace unavailable</h1>
           <p className="muted mt-3">Identity and business profiles are available only at the configured local address.</p></section>}
-        {available && (queueId ? <QueuePass key={queueId} id={queueId} /> : guestId ? <GuestAppointment key={guestId} id={guestId} /> :
+        {available && (exchange ? <GuestExchange kind={exchange[1]==='queue'?'queue':'appointment'} id={exchange[2]!} /> :
+          queueId ? <QueuePass key={queueId} id={queueId} /> : guestId ? <GuestAppointment key={guestId} id={guestId} /> :
           waitlistId ? <WaitlistPass key={waitlistId} id={waitlistId} /> : waiting ? <WaitingDisplay slug={waiting[1]!} laneId={waiting[2]!} /> : slug ? profile ? <>
           <ProfileCard profile={profile} mediaBase={'/api/v2/public/' + slug + '/media/'} />
           {mode !== 'walk-in' && <BookingForm slug={slug} {...bookingTarget} />}

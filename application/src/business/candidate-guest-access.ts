@@ -15,6 +15,7 @@ export async function issueCandidateExchange(store: Store, kind: GuestVisit, vis
   const result = await store.batch([query(`INSERT INTO candidate_guest_access
     SELECT ${row}.business_id,?,${row}.id,${kind === 'appointment' ? 'a.id,NULL' : 'NULL,e.id'},?,${DB_NOW}+300000,NULL,NULL
     FROM ${table} WHERE ${access.text} AND NOT EXISTS(SELECT 1 FROM restore_quarantine)
+      AND EXISTS(SELECT 1 FROM operation_branches b WHERE b.business_id=${row}.business_id AND b.id=${row}.branch_id AND b.active=1)
     ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET exchange_digest=excluded.exchange_digest,
     exchange_expires=excluded.exchange_expires,session_digest=NULL,session_expires=NULL`,
   kind, await digest(exchange), ...access.values)])
@@ -28,7 +29,10 @@ export async function consumeCandidateExchange(store: Store, kind: GuestVisit, v
   const consumed = await store.first(query(`UPDATE candidate_guest_access AS g SET session_digest=?,session_expires=${DB_NOW}+43200000
     WHERE kind=? AND visit_id=? AND exchange_digest=? AND exchange_expires>${DB_NOW} AND session_expires IS NULL
     AND NOT EXISTS(SELECT 1 FROM restore_quarantine)
-    AND EXISTS(SELECT 1 FROM businesses t WHERE t.id=g.business_id AND t.status='active') RETURNING visit_id`,
+    AND EXISTS(SELECT 1 FROM businesses t JOIN operation_branches b ON b.business_id=t.id AND b.active=1
+      LEFT JOIN appointments a ON a.business_id=g.business_id AND a.id=g.appointment_id
+      LEFT JOIN queue_entries e ON e.business_id=g.business_id AND e.id=g.entry_id AND e.joined_at>${DB_NOW}-604800000
+      WHERE t.id=g.business_id AND t.status='active' AND b.id=coalesce(a.branch_id,e.branch_id)) RETURNING visit_id`,
   await digest(token), kind, visit, await digest(exchange)))
   if (!consumed) throw unavailable()
   return token
@@ -54,6 +58,13 @@ export async function candidateGuestPass(store: Store, kind: GuestVisit, visit: 
   const scope = await sessionScope(kind, visit, token)
   if (kind === 'appointment') return bookingDetails(store, scope)
   return queuePass(store, visit, undefined, and(scope, query(`e.joined_at>${DB_NOW}-604800000`)))
+}
+
+export async function candidateLinkedQueue(store:Store,visit:string,entry:string,token:string|undefined) {
+  const appointment = await sessionScope('appointment',visit,token)
+  return queuePass(store,entry,undefined,query(`e.id=? AND e.joined_at>${DB_NOW}-604800000 AND EXISTS(
+    SELECT 1 FROM appointments a WHERE a.business_id=e.business_id AND a.id=e.appointment_id
+      AND a.branch_id=e.branch_id AND ${appointment.text})`,entry,...appointment.values))
 }
 
 export async function changeCandidateAppointment(store: Store, visit: string, token: string | undefined, data: Record<string, unknown>) {

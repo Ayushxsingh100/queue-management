@@ -12,7 +12,7 @@ import { authorizedBookingCatalog, authorizedBookingSlots, bookingDetails, booki
   publicSlots, recurringBooking, rescheduleBooking, seriesDetails, updateBookingPolicy } from '../business/booking'
 import { and } from '../identity/authority'
 import { availability } from '../business/availability'
-import { cancelWalkIn, changeQueue, checkIn, queuePass, queueSnapshot, repairQueuePublication, walkIn, walkInCatalog,
+import { cancelWalkIn, changeQueue, checkIn, publicQueueEstimate, queuePass, queueSnapshot, repairQueuePublication, walkIn, walkInCatalog,
   type QueueNotifier } from '../business/queue'
 import { publicWaiting, setDisplay } from '../business/waiting-display'
 import { changeCommunicationPreference, communicationNotificationAccess, communicationsDesk, guestCommunications,
@@ -30,10 +30,10 @@ import { appointmentJobPolicy, runAppointmentJobs, updateAppointmentJobs } from 
 import { readIndustryTemplate, saveIndustryTemplate } from '../business/industry-templates'
 import { readAssistantConfiguration, saveAssistantConfiguration } from '../business/assistant-configuration'
 import { appointmentGuard } from '../business/operational-permissions'
-import { admit, type AdmissionAction, type AdmissionVerifier } from './public-admission'
-import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, waitlistDesk } from '../business/waitlist'
+import { admit, localAdmission, type AdmissionAction, type AdmissionVerifier } from './public-admission'
+import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, waitlistDesk, withdrawWaitlist } from '../business/waitlist'
 import { changeOperations, listOperations } from '../business/operations'
-import { candidateGuestPass, changeCandidateAppointment, consumeCandidateExchange, issueCandidateExchange,
+import { candidateGuestPass, candidateLinkedQueue, changeCandidateAppointment, consumeCandidateExchange, issueCandidateExchange,
   revokeCandidateGuest, type GuestVisit } from '../business/candidate-guest-access'
 import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
@@ -135,6 +135,10 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     app.get(pass, async c => {
       const kind = visit(c), id = identifier(c.req.param('id'))
       return c.json(await candidateGuestPass(store, kind, id, getCookie(c, guestCookie(kind,id))))
+    })
+    app.get('/guest-access/appointment/:id/queue/:entry',async c=>{
+      const id=identifier(c.req.param('id'))
+      return c.json(await candidateLinkedQueue(store,id,identifier(c.req.param('entry')),getCookie(c,guestCookie('appointment',id))))
     })
     app.post(pass, async c => {
       const kind = visit(c), id = identifier(c.req.param('id'))
@@ -318,6 +322,10 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     return c.json(await acceptOffer(store,identifier(c.req.param('id')),c.req.header('X-Booking-Key'),
       await input(c),c.req.header('Idempotency-Key') ?? ''),201)
   })
+  app.post('/guest/waitlist/:id/withdraw',async c=>{
+    await admitPublic('waitlist',c)
+    return c.json(await withdrawWaitlist(store,identifier(c.req.param('id')),c.req.header('X-Booking-Key')))
+  })
   app.get('/guest/appointments/:id', async c =>
     c.json(await bookingDetails(store,await guestScope(identifier(c.req.param('id')),c.req.header('X-Booking-Key')))))
   app.post('/guest/appointments/:id', async c => {
@@ -404,8 +412,13 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     await admitPublic('track',c)
     return c.json(await recordVisitFeedback(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key'),await input(c)))
   })
-  app.get('/public/:slug/waiting/:lane', async c =>
-    c.json(await publicWaiting(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))),identifier(c.req.param('lane')))))
+  app.get('/public/:slug/waiting/:lane', async c => {
+    const business=await publishedBusiness(store,publicSlug(c.req.param('slug'))), lane=identifier(c.req.param('lane'))
+    const snapshot=await publicWaiting(store,business,lane)
+    if(c.req.header('X-Public-Wait-Estimate')!=='1') return c.json(snapshot)
+    const allowed=await (candidate?.admission ?? localAdmission).allows('public-estimate',c.req.raw)
+    return c.json({...snapshot,estimate:allowed ? await publicQueueEstimate(store,business,lane,snapshot) : null})
+  })
   for(const kind of ['appointment','walk-in'] as const) {
     const path=kind==='appointment' ? '/guest/appointments/:id/communications' : '/guest/queue/:id/communications'
     app.get(path,async c=>c.json(await guestCommunications(store,kind,identifier(c.req.param('id')),

@@ -1,9 +1,9 @@
 import { Rejected } from '../identity/protocol'
 
-type LocalAction = 'reserve' | 'walk-in' | 'slots' | 'track' | 'socket' | 'waitlist'
+type LocalAction = 'reserve' | 'walk-in' | 'slots' | 'track' | 'socket' | 'waitlist' | 'public-estimate'
 export type AdmissionAction = LocalAction | 'enroll' | 'sign-in' | 'recover' | 'onboard'
 const limits:Record<LocalAction, readonly [number,number]> = {
-  reserve:[8,60_000], 'walk-in':[12,60_000], slots:[55,60_000], track:[110,60_000], socket:[35,60_000],waitlist:[12,60_000],
+  reserve:[8,60_000], 'walk-in':[12,60_000], slots:[55,60_000], track:[110,60_000], socket:[35,60_000],waitlist:[12,60_000], 'public-estimate':[30,60_000],
 }
 
 export interface AdmissionVerifier {

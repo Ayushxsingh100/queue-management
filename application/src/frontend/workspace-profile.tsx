@@ -4,15 +4,18 @@ import { ApiFailure, call, describeError, write } from './identity-client'
 
 export interface ProfileSettings {
   name: string; category: string; description: string; address: string; email: string; phone: string
+  highlights?: string[]
   website: string; social: string; map: string; region: string; timezone: string
   colour: string; layout: 'standard' | 'feature'; publishContact: boolean
 }
-export type PublicProfile = Pick<ProfileSettings, 'name' | 'category' | 'description' | 'address' | 'website' | 'social' | 'map' | 'colour' | 'layout'> &
+export type PublicProfile = Pick<ProfileSettings, 'name' | 'category' | 'description' | 'highlights' | 'address' | 'website' | 'social' | 'map' | 'colour' | 'layout'> &
   { slug: string; email?: string; phone?: string; logo?: boolean; cover?: boolean }
 
 export function profileValues(form: HTMLFormElement) {
   const formData = new FormData(form)
-  return { ...Object.fromEntries(formData), publishContact: formData.has('publishContact'), published: formData.has('published') }
+  const values = Object.fromEntries(formData)
+  const highlights = String(values.highlights ?? '').split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  return { ...values, highlights, publishContact: formData.has('publishContact'), published: formData.has('published') }
 }
 
 export function ProfileFields({ initial, create = false }: { initial?: ProfileSettings; create?: boolean }) {
@@ -25,6 +28,11 @@ export function ProfileFields({ initial, create = false }: { initial?: ProfileSe
       <Input label="Region code" id="business-region" name="region" maxLength={2} defaultValue={initial?.region ?? 'IN'} required />
       <label className="phase-field wide" htmlFor="description">Description
         <textarea id="description" name="description" className="ui-input" rows={3} maxLength={600} defaultValue={initial?.description} />
+      </label>
+      <label className="phase-field wide" htmlFor="business-highlights">Business highlights
+        <textarea id="business-highlights" name="highlights" className="ui-input" maxLength={504} rows={4}
+          aria-describedby="business-highlights-help" defaultValue={initial?.highlights?.join('\n')} />
+        <span id="business-highlights-help" className="muted">Up to five highlights, one per line, with up to 100 characters each.</span>
       </label>
       <Input label="Address" id="business-address" name="address" maxLength={220} defaultValue={initial?.address} />
       <Input label="Email (unverified)" id="business-email" name="email" type="email" maxLength={120} defaultValue={initial?.email} />
@@ -62,6 +70,9 @@ export function ProfileCard({ profile, mediaBase, preview = false }: { profile: 
           <div><p className="eyebrow">{profile.category}</p><h1 className="phase-title">{profile.name}</h1></div>
         </div>
         {profile.description && <p className="mt-5 whitespace-pre-wrap">{profile.description}</p>}
+        {Boolean(profile.highlights?.length) && <ul aria-label="Business highlights" className="mt-4 list-disc pl-5">
+          {profile.highlights?.map((highlight, index) => <li key={index}>{highlight}</li>)}
+        </ul>}
         {profile.address && <p className="muted mt-3">{profile.address}</p>}
         {profile.email && <p className="mt-3">{profile.email}</p>}
         {profile.phone && <p>{profile.phone}</p>}

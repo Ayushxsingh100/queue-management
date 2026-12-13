@@ -64,6 +64,7 @@ export async function runAppointmentJobs(store:Store,session:Session,business:st
   const appointments=query(`SELECT a.business_id,a.id,a.starts_at,
       (SELECT w.id FROM booking_waitlist w WHERE w.business_id=a.business_id AND w.branch_id=a.branch_id
         AND w.service_id=a.service_id AND w.created_at>${DB_NOW}-604800000
+        AND NOT EXISTS(SELECT 1 FROM booking_waitlist_withdrawals x WHERE x.business_id=w.business_id AND x.waitlist_id=w.id)
         AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=w.business_id AND o.waitlist_id=w.id
           AND (o.accepted_id IS NOT NULL OR o.expires_at>${DB_NOW}))
         AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id

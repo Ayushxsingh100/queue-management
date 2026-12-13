@@ -32,7 +32,7 @@ function newer(cursor: Cursor, current?: Cursor) {
   return !current || cursor.epoch !== current.epoch || cursor.version > current.version
 }
 
-export function useQueueLive<T extends Cursor>(endpoint: string, key?: string, enabled = true) {
+export function useQueueLive<T extends Cursor>(endpoint: string, key?: string, enabled = true, publicEstimate = false) {
   const [view, setView] = useState<View<T>>({ endpoint, key, loading: enabled, connection: 'connecting' })
   const requestRefresh = useRef<() => void>(() => undefined)
   const refresh = useCallback(() => requestRefresh.current(), [])
@@ -95,6 +95,7 @@ export function useQueueLive<T extends Cursor>(endpoint: string, key?: string, e
       pending = undefined
       const options: RequestInit = { signal: lifetime.signal }
       if (key) options.headers = { 'X-Queue-Key': key }
+      if (publicEstimate) options.headers = { 'X-Public-Wait-Estimate': '1' }
       try {
         const data = await call<T>(endpoint, options)
         if (!active()) return
@@ -254,7 +255,7 @@ export function useQueueLive<T extends Cursor>(endpoint: string, key?: string, e
       window.clearTimeout(reconnect)
       window.clearTimeout(debounce)
     }
-  }, [endpoint, key, enabled])
+  }, [endpoint, key, enabled, publicEstimate])
 
   const current = view.endpoint === endpoint && view.key === key ? view : undefined
   return { data: current?.data, error: current?.error, loading: current?.loading ?? enabled,

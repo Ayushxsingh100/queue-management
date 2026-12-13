@@ -629,6 +629,8 @@ export function WaitlistPass({id}:{id:string}) {
   const key=new URLSearchParams(location.hash.slice(1)).get('key') ?? ''
   const path='/guest/waitlist/'+encodeURIComponent(id)
   const [offers,setOffers]=useState<SlotOffer[]>()
+  const [withdrawn,setWithdrawn]=useState(false)
+  const [confirmWithdrawal,setConfirmWithdrawal]=useState(false)
   const [questions,setQuestions]=useState<string[]>([])
   const [error,setError]=useState('')
   const [revision,setRevision]=useState(0)
@@ -637,11 +639,20 @@ export function WaitlistPass({id}:{id:string}) {
   useEffect(()=>{
     if(!key)return
     const controller=new AbortController()
-    void call<{offers:SlotOffer[];questions:string[]}>(path,{signal:controller.signal,headers:{'X-Booking-Key':key}})
-      .then(result=>{if(!controller.signal.aborted){setOffers(result.offers);setQuestions(result.questions);setError('')}})
+    void call<{offers:SlotOffer[];questions:string[];withdrawn:boolean}>(path,{signal:controller.signal,headers:{'X-Booking-Key':key}})
+      .then(result=>{if(!controller.signal.aborted){setOffers(result.offers);setQuestions(result.questions);setWithdrawn(result.withdrawn);setError('')}})
       .catch((reason:unknown)=>{if(!controller.signal.aborted){setOffers(undefined);setError(bookingError(reason))}})
     return ()=>controller.abort()
   },[path,key,revision])
+  async function withdraw() {
+    if (busy || withdrawn) return
+    setBusy(true);setError('')
+    try {
+      await write(path+'/withdraw',{},'POST',{'X-Booking-Key':key})
+      setWithdrawn(true);setConfirmWithdrawal(false);setRevision(value=>value+1)
+    } catch (reason) {setError(bookingError(reason))}
+    finally {setBusy(false)}
+  }
   async function accept(event:FormEvent<HTMLFormElement>,offer:SlotOffer) {
     event.preventDefault()
     if(busy)return
@@ -662,11 +673,17 @@ export function WaitlistPass({id}:{id:string}) {
     {!key && <p>Open the complete private waitlist link.</p>}
     {error && <p role="alert">{error}</p>}
     {key && <Button type="button" disabled={busy} onClick={()=>setRevision(value=>value+1)}>Check for offers</Button>}
-    {offers?.length===0 && <p>No active offers. Check back later.</p>}
+    {withdrawn && <p role="status">You left the waitlist. Any appointment you already accepted is unchanged.</p>}
+    {offers?.length===0 && !withdrawn && <p>No active offers. Check back later.</p>}
+    {offers && !withdrawn && (confirmWithdrawal ? <div className="booking-notice">
+      <p>Leave the waitlist and decline any outstanding offers?</p>
+      <Button type="button" disabled={busy} onClick={()=>void withdraw()}>Confirm leaving waitlist</Button>
+      <Button type="button" disabled={busy} onClick={()=>setConfirmWithdrawal(false)}>Stay on waitlist</Button>
+    </div> : <Button type="button" disabled={busy} onClick={()=>setConfirmWithdrawal(true)}>Leave waitlist</Button>)}
     {offers?.map(offer=><div key={offer.id} className="booking-notice">
       <p>Appointment at {formattedDate(offer.start)}</p>
       {offer.appointmentId ? <a className="text-link" href={guestHref(offer.appointmentId,key)}>Manage accepted appointment</a> :
-        <form className="booking-form" onSubmit={event=>void accept(event,offer)}>
+        !withdrawn && <form className="booking-form" onSubmit={event=>void accept(event,offer)}>
           <p>Offer expires at {formattedDate(offer.expiresAt)}. Availability is checked when you accept.</p>
           {questions.map((question,index)=><Field key={index} label={question}>
             <input className="ui-input" name={'answer-'+index} maxLength={350} />

@@ -11,6 +11,7 @@ export interface BusinessProfile {
   name: string
   category: string
   description: string
+  highlights?: string[]
   email: string
   phone: string
   address: string
@@ -43,6 +44,12 @@ function website(data: Record<string, unknown>, key: string): string {
   throw new Rejected(400, 'invalid_external_url')
 }
 
+function profileHighlights(value: unknown): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value) || value.length > 5) throw new Rejected(400, 'invalid_business_details')
+  return value.map(item => field({ highlight: item }, 'highlight', 100)).filter(Boolean)
+}
+
 export function profileInput(data: Record<string, unknown>): BusinessProfile {
   const timezone = field(data, 'timezone', 64) || 'UTC'
   const name = field(data, 'name', 80)
@@ -57,7 +64,8 @@ export function profileInput(data: Record<string, unknown>): BusinessProfile {
       (phone && !/^[+0-9() .-]+$/.test(phone))) throw new Rejected(400, 'invalid_business_details')
   try { new Intl.DateTimeFormat('en', { timeZone: timezone }) } catch { throw new Rejected(400, 'invalid_timezone') }
   return {
-    name, category, description: field(data, 'description', 600), email, phone,
+    name, category, description: field(data, 'description', 600),
+    ...(data.highlights === undefined ? {} : { highlights: profileHighlights(data.highlights) }), email, phone,
     address: field(data, 'address', 220), website: website(data, 'website'), social: website(data, 'social'),
     map: website(data, 'map'), timezone, region, colour, layout, publishContact: data.publishContact === true,
   }
@@ -216,7 +224,9 @@ export async function saveProfile(store: Store, session: Session, business: stri
   if (typeof published !== 'boolean') throw new Rejected(400, 'invalid_publication_status')
   const saved = await guardedWrite(store, { type: published ? 'profile.published_or_updated' : 'profile.unpublished_or_updated',
     actor: session.userId, business }, workspaceGuard(session, business, 'manager'), gate => [
-    query(`UPDATE business_profiles SET profile_json=?,published=?,updated_at=${DB_NOW},version=version+1
+    query(`UPDATE business_profiles SET profile_json=json_patch(
+        json_object('highlights',coalesce(json_extract(profile_json,'$.highlights'),json('[]'))),?),
+        published=?,updated_at=${DB_NOW},version=version+1
       WHERE business_id=? AND ${gate.text}`, JSON.stringify(profile), Number(published), business, ...gate.values),
   ])
   if (!saved) throw new Rejected(404, 'workspace_unavailable')
@@ -226,6 +236,7 @@ export function publicProjection(slug: string, profile: BusinessProfile) {
   return {
     slug, name: profile.name, category: profile.category, description: profile.description, address: profile.address,
     website: profile.website, social: profile.social, map: profile.map, colour: profile.colour, layout: profile.layout,
+    ...(profile.highlights?.length ? { highlights: profile.highlights } : {}),
     ...(profile.publishContact ? { email: profile.email, phone: profile.phone } : {}),
   }
 }

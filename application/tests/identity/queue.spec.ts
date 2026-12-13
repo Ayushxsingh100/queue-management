@@ -404,6 +404,22 @@ test('hybrid queue, private tracking, local notices and tenant operational repor
       await staffPage.screenshot({path:'../engineering/autonomous/report-preview.png',animations:'disabled'})
     }
     expect((await get(stranger.request,workspace+'/reports?'+reportTime)).status()).toBe(401)
+    const laneVersion=await isolatedIdentity.prepare('SELECT version FROM queue_lanes WHERE business_id=? AND id=?')
+      .bind(businessId,laneId).first<number>('version')
+    expect((await post(owner.request,queue,{operation:'display',laneId,version:laneVersion,enabled:true,announcement:'',instructions:''})).status()).toBe(200)
+    for(const label of ['Synthetic estimate visitor one','Synthetic estimate visitor two']) {
+      expect((await post(owner.request,queue,{operation:'join',laneId,serviceId,customerName:label,guestKey:secret()},
+        {'Idempotency-Key':crypto.randomUUID()})).ok()).toBe(true)
+    }
+    const aggregate=await body<{estimate:{min:number;max:number}}>(await stranger.request.get('/api/v2'+displayPath,
+      {headers:{'X-Public-Wait-Estimate':'1'}}))
+    expect(aggregate.estimate).toEqual({min:expect.any(Number),max:expect.any(Number)})
+    expect(aggregate.estimate.max).toBeGreaterThan(aggregate.estimate.min)
+    expect(aggregate.estimate.max%5).toBe(0)
+    expect(JSON.stringify(aggregate)).not.toContain('Synthetic estimate visitor')
+    const estimateBoard=await stranger.newPage()
+    await estimateBoard.goto('/waiting/'+slug+'/'+laneId)
+    await expect(estimateBoard.getByText(/Estimated wait across current waiting visits/)).toBeVisible()
   } finally {
     await Promise.allSettled([owner.context.close(), visitor.close(), stranger.close()])
   }

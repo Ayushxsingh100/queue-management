@@ -183,6 +183,15 @@ try {
   assert.equal(select('SELECT version FROM foundation_config')[0].version,34)
   assert.deepEqual(select('PRAGMA foreign_key_check'),[])
   assert.equal(select('SELECT count(*) AS count FROM local_system_job_grants')[0].count,0)
+  copyFileSync(join('migrations','0035_waitlist_withdrawal.sql'),join(migrations,'0035_waitlist_withdrawal.sql'))
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version,35)
+  assert.deepEqual(select('PRAGMA foreign_key_check'),[])
+  console.log('Local D1 v34 to v35 upgrade passed foreign_key_check.')
+  copyFileSync(join('migrations','0036_service_queue_priority.sql'),join(migrations,'0036_service_queue_priority.sql'))
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version,36)
+  assert.deepEqual(select('PRAGMA foreign_key_check'),[])
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

@@ -166,6 +166,16 @@ test('bounded appointment jobs use branch opt-in, grace and private offers', asy
     const selected=await db.prepare('SELECT waitlist_id FROM booking_waitlist_offers WHERE business_id=? AND cancelled_id=?').bind(businessId,late.id).first<string>('waitlist_id')
     expect(selected).toBe(enrolled.id)
     expect(selected).not.toBe(lateGuest.id)
+    const withdraw=()=>owner.request.post(offerPath+'/withdraw',{headers:{Origin:'http://localhost:8793','X-Booking-Key':guestKey},data:{}})
+    expect((await withdraw()).status()).toBe(200)
+    expect((await withdraw()).status()).toBe(200)
+    const rejected=await owner.request.post(offerPath,{headers:{Origin:'http://localhost:8793','X-Booking-Key':guestKey,...key()},
+      data:{offerId:late.id,answers:[]}})
+    expect(rejected.status()).toBe(404)
+    expect(await readOffers()).toMatchObject({withdrawn:true,offers:[]})
+    expect((await post(owner.request,jobs)).status()).toBe(200)
+    expect((await post(owner.request,jobs)).status()).toBe(200)
+    expect(await db.prepare('SELECT waitlist_id FROM booking_waitlist_offers WHERE business_id=? AND cancelled_id=?').bind(businessId,late.id).first('waitlist_id')).toBe(lateGuest.id)
   } finally {await owner.context.close()}
 })
 

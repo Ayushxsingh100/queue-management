@@ -8,7 +8,7 @@ import { isConstraint } from '../identity/passkeys'
 import { query, type Query, type Store } from '../persistence/d1/store'
 import { chooseQueueDispatch, estimateQueue, type QueueCandidate, type QueuePolicy, type QueueStaff } from '../domain/queue'
 import { findAvailability, type Calendar, type InstantRange, type WeeklyWindow } from '../domain/availability'
-import { displayPreferences } from './waiting-display'
+import { displayPreferences, publicWaitingTarget } from './waiting-display'
 import { appointmentGuard, operationalGuard, permissionIsSensitive, type OperationalPermission } from './operational-permissions'
 
 const minute=60_000
@@ -23,7 +23,7 @@ type Lane={id:string;branchId:string;serviceId:string|null;staffId:string|null;n
   arrivalMinutes:number;earlyMinutes:number;lateMinutes:number;fairnessMinutes:number;burstLimit:number;weeklyHours:string|null}
 type Entry={id:string;laneId:string;branchId:string;serviceId:string;staffId:string|null;appointmentId:string|null;
   source:QueueCandidate['source'];status:string;token:number;day:string;joinedAt:number;priority:number;version:number;
-  startedAt:number|null;durationMinutes:number;bufferMinutes:number;appointmentAt:number|null;customerName:string}
+  startedAt:number|null;durationMinutes:number;bufferMinutes:number;appointmentAt:number|null;customerName:string;servicePriority:number}
 
 const laneSelect=`SELECT q.id,q.branch_id AS branchId,q.service_id AS serviceId,q.staff_id AS staffId,q.name,q.status,q.mode,
   q.daily_limit AS dailyLimit,q.epoch,q.event_version AS eventVersion,q.version,q.appointment_streak AS appointmentStreak,
@@ -34,7 +34,7 @@ const laneSelect=`SELECT q.id,q.branch_id AS branchId,q.service_id AS serviceId,
   LEFT JOIN queue_lane_policies p ON p.business_id=q.business_id AND p.lane_id=q.id`
 const entrySelect=`SELECT e.id,e.lane_id AS laneId,e.branch_id AS branchId,e.service_id AS serviceId,e.staff_id AS staffId,
   e.appointment_id AS appointmentId,e.source,e.status,e.token,e.local_day AS day,e.joined_at AS joinedAt,e.started_at AS startedAt,e.priority,
-  e.version,e.customer_name AS customerName,
+  e.version,e.customer_name AS customerName,s.queue_priority AS servicePriority,
   s.duration_minutes+s.before_minutes+s.after_minutes AS durationMinutes,s.before_minutes+s.after_minutes AS bufferMinutes,a.starts_at AS appointmentAt
   FROM queue_entries e JOIN operation_services s ON s.business_id=e.business_id AND s.id=e.service_id
   LEFT JOIN appointments a ON a.business_id=e.business_id AND a.id=e.appointment_id`
@@ -52,7 +52,7 @@ function laneAdmission(lane:Lane,stamp:number):Query {
 const candidates=(entries:Entry[],lane:Lane):QueueCandidate[]=>entries.filter(e=>e.status==='waiting').map(e=>({
   id:e.id,laneId:e.laneId,serviceId:e.serviceId,source:e.source,joinedAt:e.joinedAt,
   eligibleAt:e.appointmentAt===null ? e.joinedAt : Math.max(e.joinedAt,e.appointmentAt-lane.earlyMinutes*minute),
-  appointmentAt:e.appointmentAt ?? undefined,manualPriority:e.priority,
+  appointmentAt:e.appointmentAt ?? undefined,manualPriority:e.priority,servicePriority:e.servicePriority,
   assignedStaffId:e.staffId ?? undefined,durationMinutes:e.durationMinutes,
 }))
 
@@ -158,6 +158,28 @@ async function queueEstimates(store:Store,business:string,lane:Lane,scope:Query,
       ...(usable.length>=12 ? {durationRange:{lower:quantile(.25),upper:quantile(.75)}} : {})}
   })
   return estimateQueue({now,policy:policy(lane),staff,entries:forecast,appointmentStreak:lane.appointmentStreak})
+}
+
+export function publicWaitRange(ranges: readonly (ReturnType<typeof waitRange>)[]) {
+  if (ranges.length < 2 || ranges.some(range => !range)) return null
+  const known = ranges.filter(range => range !== null)
+  return {min:Math.floor(Math.min(...known.map(range=>range.min))/5)*5,
+    max:Math.ceil(Math.max(...known.map(range=>range.max))/5)*5}
+}
+
+export async function publicQueueEstimate(store:Store,business:string,laneId:string,snapshot:{epoch:string;version:number;day:string}) {
+  const scope=publicAuthority(business)
+  const lane=await laneById(store,business,laneId,scope)
+  if(lane.status!=='open' || lane.epoch!==snapshot.epoch || lane.eventVersion!==snapshot.version) return null
+  const entries=await laneEntries(store,business,laneId,scope)
+  const waiting=entries.filter(entry=>entry.day===snapshot.day && entry.status==='waiting')
+  if(entries.length>=65 || waiting.length<2) return null
+  const now=Date.now()
+  if(bookingDay(lane.timeZone,now)!==snapshot.day) return null
+  const estimates=new Map((await queueEstimates(store,business,lane,scope,now,entries)).map(result=>[result.entryId,result]))
+  const target=await publicWaitingTarget(store,business,laneId)
+  if(target.epoch!==snapshot.epoch || target.eventVersion!==snapshot.version) return null
+  return publicWaitRange(waiting.map(entry=>waitRange(estimates.get(entry.id),now)))
 }
 
 export async function queueSnapshot(store:Store,business:string,session:Session,requested?:string) {

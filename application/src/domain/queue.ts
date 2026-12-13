@@ -21,6 +21,7 @@ export interface QueueCandidate {
   readonly eligibleAt: number
   readonly appointmentAt?: number
   readonly manualPriority: number
+  readonly servicePriority?: number
   readonly assignedStaffId?: string
   readonly durationMinutes: number
   readonly durationRange?: Readonly<{lower:number;upper:number}>
@@ -72,6 +73,11 @@ function compareEntries(a: QueueCandidate, b: QueueCandidate, now: number, polic
   if (policy.mode !== 'fcfs' && isOnTimeAppointment(a, now, policy) && isOnTimeAppointment(b, now, policy)) {
     const appointmentOrder = a.appointmentAt! - b.appointmentAt!
     if (appointmentOrder) return appointmentOrder
+  }
+  if (policy.mode !== 'fcfs' && rank(a, now, policy, streak) !== 0) {
+    const servicePriority = (entry:QueueCandidate) => isOnTimeAppointment(entry,now,policy) ? 0 : entry.servicePriority ?? 0
+    const serviceOrder = servicePriority(b) - servicePriority(a)
+    if (serviceOrder) return serviceOrder
   }
   return a.joinedAt - b.joinedAt || compareIds(a.id, b.id)
 }

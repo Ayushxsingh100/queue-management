@@ -15,7 +15,7 @@ interface Staff extends Named {
 interface Service extends Named {
   description: string; categoryId: string | null; mode: 'appointment' | 'walk-in' | 'hybrid'
   durationMinutes: number; beforeMinutes: number; afterMinutes: number; priceMinor: number; currency: string
-  dailyLimit: number | null; noticeMinutes: number; advanceMinutes: number; instructions: string
+  dailyLimit: number | null; noticeMinutes: number; advanceMinutes: number; instructions: string; queuePriority?: number
   questions: string[]; branchIds: string[]; staffIds: string[]
 }
 interface Window { startMinute: number; endMinute: number }
@@ -125,6 +125,7 @@ function ServiceFields({ item, view }: { item?: Service; view: OperationsView })
       <input className="ui-input" name="currency" required pattern="[A-Za-z]{3}" maxLength={3} defaultValue={item?.currency ?? 'INR'} />
     </Field>
     <NumericField label="Daily booking limit (optional)" name="dailyLimit" min={1} max={1000} required={false} value={item?.dailyLimit ?? undefined} />
+    <NumericField label="Queue service priority (0–3)" name="queuePriority" min={0} max={3} value={item?.queuePriority ?? 0} />
     <NumericField label="Minimum notice (minutes)" name="noticeMinutes" max={43200} value={item?.noticeMinutes ?? 60} />
     <NumericField label="Advance window (minutes)" name="advanceMinutes" min={1} max={525600} value={item?.advanceMinutes ?? 43200} />
     <TextArea label="Description" name="description" value={item?.description} maxLength={600} />
@@ -154,6 +155,7 @@ function readForm(kind: Entity, form: FormData) {
     durationMinutes: Number(string('durationMinutes')), beforeMinutes: Number(string('beforeMinutes')),
     afterMinutes: Number(string('afterMinutes')), priceMinor: Number(string('priceMinor')), currency: string('currency').toUpperCase(),
     dailyLimit: string('dailyLimit') ? Number(string('dailyLimit')) : null, noticeMinutes: Number(string('noticeMinutes')),
+    queuePriority: Number(string('queuePriority')),
     advanceMinutes: Number(string('advanceMinutes')), instructions: string('instructions'),
     questions: strings('questions', '\n'), branchIds: ids('branchIds'), staffIds: ids('staffIds'),
   }

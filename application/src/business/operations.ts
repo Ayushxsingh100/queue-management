@@ -36,6 +36,7 @@ export async function listOperations(store: Store, session: Session, business: s
     list(`SELECT s.id,s.name,s.description,s.category_id AS categoryId,s.mode,s.duration_minutes AS durationMinutes,
       s.before_minutes AS beforeMinutes,s.after_minutes AS afterMinutes,s.price_minor AS priceMinor,s.currency,s.daily_limit AS dailyLimit,
       s.notice_minutes AS noticeMinutes,s.advance_minutes AS advanceMinutes,s.instructions,s.questions,s.active,s.version,
+      s.queue_priority AS queuePriority,
       (SELECT json_group_array(branch_id) FROM operation_service_branches a WHERE a.business_id=s.business_id AND a.service_id=s.id) AS branchIds,
       (SELECT json_group_array(staff_id) FROM operation_service_staff a WHERE a.business_id=s.business_id AND a.service_id=s.id) AS staffIds
       FROM operation_services s WHERE s.business_id=?`),
@@ -143,7 +144,8 @@ export async function changeOperations(store: Store, session: Session, business:
         after_minutes:integer(input.afterMinutes,0,120),price_minor:integer(input.priceMinor,0,100_000_000),currency,
         daily_limit:input.dailyLimit == null ? null : integer(input.dailyLimit,1,1000),notice_minutes:notice,
         advance_minutes:integer(input.advanceMinutes,notice+1,525600),instructions:text(input.instructions,600),
-        questions:strings(input.questions,10,180),active:flag(input.active)}
+        questions:strings(input.questions,10,180),active:flag(input.active),
+        ...(input.queuePriority===undefined ? {} : {queue_priority:integer(input.queuePriority,0,3)})}
       commands = gate => [entity(fields,gate),...associate('operation_service_branches','service_id','branch_id',branchIds,gate),
         ...associate('operation_service_staff','service_id','staff_id',staffIds,gate)]
       break

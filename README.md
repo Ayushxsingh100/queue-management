@@ -66,7 +66,9 @@ To verify packaging locally, run `npm run build:worker` followed by `npm run che
 
 ## Current limitations
 
-Production identity remains disabled in the shipping Worker. Guest credential exchange is available in the isolated HTTPS candidate, with browser handoff and recovery still open. Unattended execution currently covers locally authorised appointment no-show processing. Service priority, compatible queue consolidation and public waiting estimates remain incomplete. Payments, provider messaging and integration delivery use local synthetic workflows or disabled adapters. Hosted capacity and comprehensive accessibility acceptance remain unverified.
+Production identity remains disabled in the shipping Worker. The isolated HTTPS candidate includes guest credential exchange and a linked queue snapshot. Recovery after losing both credentials and live socket handoff remain open. Unattended execution currently covers locally authorised appointment no-show processing. Compatible queue consolidation and expanded recurrence remain incomplete. Payments, provider messaging and integration delivery use local synthetic workflows or disabled adapters. Hosted capacity and comprehensive accessibility acceptance remain unverified.
+
+Public waiting estimates use bounded simulation and report unavailable when the lane lacks a usable aggregate range. Staff can set service priority in hybrid scheduling modes while appointment precedence and aging rules still apply. See the [architecture overview](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md) and [release limitations](docs/LIMITATIONS.md).
 
 ## Contributing and security
 

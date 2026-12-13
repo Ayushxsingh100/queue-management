@@ -16,7 +16,7 @@ export function hashFile(file) {
 }
 
 const quoted = name => '"' + name.replaceAll('"', '""') + '"'
-const snapshotTables = /^(appointments|appointment_events|booking_series(_members)?|booking_waitlist(_offers|_offer_attempts)?|queue_entries|queue_counters|queue_events|queue_outbox|queue_priority_history|crm_\w+|finance_\w+|platform_\w+|commercial_\w+|integration_\w+|local_webhook_endpoints|local_system_job_runs|communication_\w+|security_events)$/
+const snapshotTables = /^(appointments|appointment_events|booking_series(_members)?|booking_waitlist(_offers|_offer_attempts|_withdrawals)?|queue_entries|queue_counters|queue_events|queue_outbox|queue_priority_history|crm_\w+|finance_\w+|platform_\w+|commercial_\w+|integration_\w+|local_webhook_endpoints|local_system_job_runs|communication_\w+|security_events)$/
 
 export function tableFingerprint(db, name, omittedEpoch) {
   const columns = db.prepare('SELECT name FROM pragma_table_info(?) ORDER BY cid').all(name)

@@ -38,6 +38,7 @@ interface GuestPass extends Pass {
 interface WaitingSnapshot {
   businessName: string; branchName: string; laneStatus: string; serving: number[]; upcoming: number[]
   announcement?: string; instructions?: string; delayMinutes?: number | null; epoch: string; version: number
+  estimate?: {min:number;max:number}|null
 }
 interface Appointment {
   id: string; branchId: string; serviceId: string; staffId: string; customerName?: string; status: string; start: number
@@ -650,7 +651,7 @@ function DisplayTokens({ title, tokens, empty }: { title: string; tokens: number
 
 export function WaitingDisplay({ slug, laneId }: { slug: string; laneId: string }) {
   const path = '/public/' + encodeURIComponent(slug) + '/waiting/' + encodeURIComponent(laneId)
-  const { data, error, loading, connection, refresh } = useQueueLive<WaitingSnapshot>(path)
+  const { data, error, loading, connection, refresh } = useQueueLive<WaitingSnapshot>(path,undefined,true,true)
   return <section className="panel queue-ui waiting-display" aria-labelledby="waiting-heading">
     <header className="waiting-heading">
       <div>
@@ -662,6 +663,9 @@ export function WaitingDisplay({ slug, laneId }: { slug: string; laneId: string 
     {loading && <p role="status" className="muted mt-3">Loading waiting room…</p>}
     {Boolean(error) && <p role="alert" className="queue-message mt-3">{queueError(error)}</p>}
     {data && <div className="queue-form mt-3">
+      <p aria-live="polite">{data.estimate && !error && connection==='live'
+        ? `Estimated wait across current waiting visits: ${data.estimate.min}–${data.estimate.max} minutes.`
+        : 'An estimated wait range is currently unavailable.'}</p>
       <div className="waiting-grid" aria-live="polite">
         <DisplayTokens title="Now serving" tokens={data.serving} empty="No token is being served." />
         <DisplayTokens title="Waiting tokens" tokens={data.upcoming} empty="No tokens are waiting." />

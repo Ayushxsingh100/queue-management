@@ -158,6 +158,12 @@ try {
   assert.equal(select('SELECT count(*) AS count FROM platform_demo_allowlist')[0].count,0)
   assert.equal(select('SELECT count(*) AS count FROM appointment_job_policy')[0].count,0)
   console.log('Local D1 v26 to v29 upgrade passed foreign_key_check; demo grants and appointment automation are inactive.')
+  copyFileSync(join('migrations','0030_waitlist_offer_attempts.sql'),join(migrations,'0030_waitlist_offer_attempts.sql'))
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version,30)
+  assert.deepEqual(select('PRAGMA foreign_key_check'),[])
+  assert.equal(select('SELECT count(*) AS count FROM booking_waitlist_offer_attempts')[0].count,0)
+  console.log('Local D1 v29 to v30 upgrade passed foreign_key_check and introduced waitlist attempt history.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

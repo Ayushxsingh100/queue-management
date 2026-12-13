@@ -50,6 +50,8 @@ export default {
         occupied_to=occupied_to-starts_at+${now}-7200000,ends_at=ends_at-starts_at+${now}-7200000,
         starts_at=${now}-7200000,local_day=date('now','-2 hours'),version=version+1
         WHERE id=? AND status='confirmed' AND business_id IN(SELECT id FROM businesses WHERE slug LIKE 'synthetic-%')`,
+      expireSyntheticWaitlistOffer: `UPDATE booking_waitlist_offers SET expires_at=${now}-1
+        WHERE cancelled_id=? AND accepted_id IS NULL AND business_id IN(SELECT id FROM businesses WHERE slug LIKE 'synthetic-%')`,
     }
     if (payload.action === 'inspectOnboarding') {
       const out = await env.DB.prepare(`SELECT

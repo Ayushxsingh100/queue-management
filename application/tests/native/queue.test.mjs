@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { recheckBusinessHistory, tableFingerprint } from '../../scripts/recovery-integrity.mjs'
 
 const directory = new URL('../../migrations/', import.meta.url)
 const migrations = readdirSync(directory).filter(name => /^\d{4}_[a-z0-9_]+\.sql$/.test(name)).sort()
@@ -785,4 +786,95 @@ test('recovery compares nonempty financial, notification and customer history an
   assert.match(rejectedForLedger.stderr,/Financial projection disagrees with ledger/)
   t.diagnostic(JSON.stringify({sourceVersion:proof.sourceVersion,targetVersion:proof.targetVersion,
     snapshotBytes:proof.backupBytes,candidateBytes:proof.restoredBytes,timingsMs:proof.elapsedMs,verifiedHistoryTables:Object.keys(proof.history).length}))
+})
+
+test('upgrades v29 waitlist offers with backfilled tenant-scoped attempt history', t=>{
+  const {db}=financeFixture(t,29)
+  db.exec(`INSERT INTO booking_waitlist VALUES
+    ('alpha','first','main','service','${guestDigest}','First synthetic offer',10),
+    ('alpha','second','main','service','${'y'.repeat(43)}','Second synthetic offer',11);
+    INSERT INTO booking_waitlist_offers VALUES('alpha','paid-a','first',100,50,NULL);`)
+  db.exec(readFileSync(new URL('0030_waitlist_offer_attempts.sql',directory),'utf8'))
+  const history=()=>db.prepare('SELECT business_id,cancelled_id,waitlist_id FROM booking_waitlist_offer_attempts ORDER BY waitlist_id')
+    .all().map(row=>[row.business_id,row.cancelled_id,row.waitlist_id])
+  assert.deepEqual(history(),[['alpha','paid-a','first']])
+  db.exec("UPDATE booking_waitlist_offers SET waitlist_id='second' WHERE business_id='alpha' AND cancelled_id='paid-a'")
+  assert.deepEqual(history(),[['alpha','paid-a','first'],['alpha','paid-a','second']])
+  assert.equal(db.prepare('SELECT version FROM foundation_config').get().version,30)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+})
+
+test('exports one synthetic tenant into a quarantined SQLite partition and reconciles its ledger', t=>{
+  const {db,file,evidence,ack}=financeFixture(t)
+  evidence('partition-claim',5000,'DEMO-PARTITION-POSTING')
+  const posting=ack('partition-receipt','partition-claim')
+  db.prepare(posting.query).all(...posting.params)
+  const pages=db.prepare('PRAGMA page_count'), pageSize=db.prepare('PRAGMA page_size').get().page_size
+  const emptyWorkloadBytes=pages.get().page_count*pageSize
+  const visits=360
+  for(let index=0;index<visits;index++) {
+    const day='2027-01-'+String(1+Math.floor(index/30)).padStart(2,'0')
+    db.prepare(queueInsert).get(...entry('partition-visit-'+index,'alpha','front',day))
+  }
+  const populatedBytes=pages.get().page_count*pageSize
+  db.prepare(queueInsert).get(...entry('other-tenant-visit','beta'))
+  const quoted=name=>'"'+name.replaceAll('"','""')+'"'
+  const tables=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()
+    .map(({name})=>name).filter(name=>name==='businesses'||db.prepare(
+      "SELECT 1 FROM pragma_table_info(?) WHERE name='business_id'").get(name))
+    .filter(name=>!['integration_credentials','platform_demo_allowlist'].includes(name))
+  const source=db.prepare('SELECT status FROM businesses WHERE id=?')
+  const records=tables.map(table=>{
+    const fields=db.prepare('SELECT name FROM pragma_table_info(?) ORDER BY cid').all(table).map(({name})=>name)
+    const pk=db.prepare('SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk').all(table).map(({name})=>quoted(name))
+    const sql=`SELECT * FROM ${quoted(table)} WHERE ${table==='businesses'?'id':'business_id'}=?`
+    const rows=db.prepare(sql+(pk.length?' ORDER BY '+pk.join(','):'')).all('alpha')
+    return {table,fields,rows}
+  })
+  const envelope=JSON.stringify({format:1,tenant:'alpha',records})
+  const hash=value=>createHash('sha256').update(value).digest('hex')
+  const manifest={tenant:'alpha',sha256:hash(envelope),bytes:Buffer.byteLength(envelope)}
+  assert.equal(hash(envelope),manifest.sha256)
+  assert.notEqual(hash(envelope+' '),manifest.sha256)
+  const target=new DatabaseSync(resolve(file,'..','tenant-partition.sqlite'))
+  try {
+    target.exec(migrations.map(name=>readFileSync(new URL(name,directory),'utf8')).join('\n'))
+    const triggers=target.prepare("SELECT name,sql FROM sqlite_schema WHERE type='trigger' ORDER BY name").all()
+    target.exec('BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON;')
+    try {
+      for(const {name} of triggers)target.exec(`DROP TRIGGER ${quoted(name)}`)
+      for(const {table,fields,rows} of JSON.parse(envelope).records) {
+        const insert=target.prepare(`INSERT INTO ${quoted(table)} (${fields.map(quoted).join(',')}) VALUES (${fields.map(()=>'?').join(',')})`)
+        for(const row of rows)insert.run(...fields.map(name=>row[name]))
+      }
+      for(const {sql} of triggers)target.exec(sql)
+      target.prepare('INSERT INTO restore_quarantine VALUES(1,?,?,?)').run('partition-review',manifest.sha256,Date.now())
+      target.exec('COMMIT')
+    } catch(error) {target.exec('ROLLBACK');throw error}
+    const proof=recheckBusinessHistory(target)
+    assert.equal(proof.counts.businesses,1)
+    assert.equal(proof.counts.queue_entries,visits)
+    assert.equal(proof.counts.restore_quarantine,1)
+    assert.equal(target.prepare('SELECT settled_minor FROM finance_obligations WHERE id=?').get('a-paid-a').settled_minor,5000)
+    assert.deepEqual(proof.history.finance_ledger,tableFingerprint(db,'finance_ledger'))
+    assert.equal(target.prepare('SELECT 1 FROM queue_entries WHERE business_id=?').get('beta'),undefined)
+    assert.equal(source.get('beta').status,'active')
+
+    const placements=new Map([['alpha',{generation:1,route:'source'}],['beta',{generation:1,route:'source'}]])
+    const prepare=(tenant,expected)=>{
+      const placed=placements.get(tenant)
+      if(placed?.generation!==expected||tenant!==manifest.tenant)return false
+      placements.set(tenant,{generation:expected+1,route:'quarantined'})
+      return true
+    }
+    assert.equal(prepare('alpha',1),true)
+    assert.equal(prepare('alpha',1),false)
+    assert.equal(prepare('beta',1),false)
+    const route=tenant=>placements.get(tenant)?.route==='source'?db:undefined
+    assert.equal(route('alpha'),undefined)
+    assert.equal(route('beta'),db)
+    t.diagnostic(JSON.stringify({tenants:2,visits,sourceAllocatedDeltaBytes:populatedBytes-emptyWorkloadBytes,
+      partitionAllocatedBytes:target.prepare('PRAGMA page_count').get().page_count*pageSize,exportBytes:manifest.bytes,
+      verifiedFinancialRows:proof.history.finance_ledger.rows,quarantined:true}))
+  } finally {target.close()}
 })

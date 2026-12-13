@@ -30,7 +30,7 @@ import { appointmentJobPolicy, runAppointmentJobs, updateAppointmentJobs } from 
 import { readIndustryTemplate, saveIndustryTemplate } from '../business/industry-templates'
 import { readAssistantConfiguration, saveAssistantConfiguration } from '../business/assistant-configuration'
 import { appointmentGuard } from '../business/operational-permissions'
-import { admit } from './public-admission'
+import { admit, type AdmissionAction, type AdmissionVerifier } from './public-admission'
 import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, waitlistDesk } from '../business/waitlist'
 import { changeOperations, listOperations } from '../business/operations'
 import { query, Store } from '../persistence/d1/store'
@@ -54,16 +54,26 @@ function identifier(value: string | undefined): string {
   return value
 }
 
+export interface CandidateIdentityPolicy {
+  admission: AdmissionVerifier
+  cookieName: '__Host-queue_candidate_session'
+}
+
 export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | undefined, diagnostic: DiagnosticSink,
-  notifyQueue?: QueueNotifier) {
+  notifyQueue?: QueueNotifier, candidate?: CandidateIdentityPolicy) {
   const app = new Hono<ApiEnv>().basePath('/api/v2')
   // This composition is created per request. No tenant or principal is shared between requests.
   const store = new Store(db)
   const attrs = { httpOnly: true, sameSite: 'Strict', path: '/', secure: config?.origin.startsWith('https:') ?? false } as const
-  const service = config ? new Passkeys(store, config, 'local-loopback') : undefined
+  const cookieName = candidate?.cookieName ?? LOCAL_COOKIE
+  const service = config ? new Passkeys(store, config, candidate ? 'isolated-candidate' : 'local-loopback') : undefined
   const errorResponse = (c: RequestContext, error: Rejected) =>
     c.json({ error: { code: error.code, requestId: c.var.requestId } }, error.status)
-  const getSession = (c: RequestContext, touch = false) => readSession(store, getCookie(c, LOCAL_COOKIE), touch)
+  const getSession = (c: RequestContext, touch = false) => readSession(store, getCookie(c, cookieName), touch)
+  const admitPublic = (action: AdmissionAction, c: RequestContext) => admit(action, c.req.raw, candidate?.admission)
+  const admitAuthority = async (action: AdmissionAction, c: RequestContext) => {
+    if (candidate) await admitPublic(action, c)
+  }
 
   async function requireSession(c: RequestContext, touch = false): Promise<Session> {
     const session = await getSession(c, touch)
@@ -72,7 +82,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   }
 
   function cookie(c: RequestContext, issued: { token: string; maxAge: number } | undefined) {
-    if (issued) setCookie(c, LOCAL_COOKIE, issued.token, { ...attrs, maxAge: issued.maxAge })
+    if (issued) setCookie(c, cookieName, issued.token, { ...attrs, maxAge: issued.maxAge })
   }
 
   app.use('*', async (c, next) => {
@@ -88,7 +98,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
       return errorResponse(c, new Rejected(403, 'origin_rejected'))
     }
     await next()
-    if (store.usage.statements) {
+    if (!candidate && store.usage.statements) {
       const rows = store.usage
       c.res.headers.set('X-Local-D1-Usage', [rows.statements,rows.metadataStatements,rows.rowsRead,rows.rowsWritten].join(','))
     }
@@ -98,27 +108,35 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   if (!service) return app
 
   app.post('/auth/signup/options', async c => {
+    await admitAuthority('enroll', c)
     if (await getSession(c)) throw new Rejected(403, 'sign_out_first')
     return c.json(await service.signupOptions((await input(c)).loginName))
   })
   app.post('/auth/signup/verify', async c => {
+    await admitAuthority('enroll', c)
     if (await getSession(c)) throw new Rejected(403, 'sign_out_first')
     const data = await input(c)
     cookie(c, await service.register('signup', data.id, data.response))
     return c.json({ ok: true }, 201)
   })
-  app.post('/auth/signin/options', async c => c.json(await service.signInOptions(await getSession(c))))
+  app.post('/auth/signin/options', async c => {
+    await admitAuthority('sign-in', c)
+    return c.json(await service.signInOptions(await getSession(c)))
+  })
   app.post('/auth/signin/verify', async c => {
+    await admitAuthority('sign-in', c)
     const data = await input(c)
     cookie(c, await service.authenticate(data.id, data.response, await getSession(c)))
     return c.json({ ok: true })
   })
   app.post('/auth/recover/options', async c => {
+    await admitAuthority('recover', c)
     if (await getSession(c)) throw new Rejected(403, 'sign_out_first')
     const data = await input(c)
     return c.json(await service.recoveryOptions(data.loginName, data.code))
   })
   app.post('/auth/recover/verify', async c => {
+    await admitAuthority('recover', c)
     if (await getSession(c)) throw new Rejected(403, 'sign_out_first')
     const data = await input(c)
     await service.register('recover', data.id, data.response)
@@ -136,19 +154,19 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     const id = c.req.param('id')
     if (!/^[A-Za-z0-9_-]{1,2048}$/.test(id)) throw new Rejected(404, 'credential_unavailable')
     await revokePasskey(store, await requireSession(c), id)
-    deleteCookie(c, LOCAL_COOKIE, attrs)
+    deleteCookie(c, cookieName, attrs)
     return c.body(null, 204)
   })
   app.post('/account/recovery-codes', async c => c.json({ codes: await service.issueRecoveryCodes(await requireSession(c)) }))
   app.post('/account/logout', async c => {
     const session = await getSession(c)
     if (session) await revokeSessions(store, session, 'current')
-    deleteCookie(c, LOCAL_COOKIE, attrs)
+    deleteCookie(c, cookieName, attrs)
     return c.body(null, 204)
   })
   app.post('/account/logout-all', async c => {
     await revokeSessions(store, await requireSession(c), 'all')
-    deleteCookie(c, LOCAL_COOKIE, attrs)
+    deleteCookie(c, cookieName, attrs)
     return c.body(null, 204)
   })
   app.delete('/account/sessions/:id', async c => {
@@ -156,17 +174,18 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     const id = identifier(c.req.param('id'))
     if (!/^[a-f0-9-]{36}$/.test(id)) throw new Rejected(404, 'session_unavailable')
     await revokeSessions(store, session, id)
-    if (id === session.id) deleteCookie(c, LOCAL_COOKIE, attrs)
+    if (id === session.id) deleteCookie(c, cookieName, attrs)
     return c.body(null, 204)
   })
   app.post('/account/deactivate', async c => {
     await deactivateAccount(store, await requireSession(c))
-    deleteCookie(c, LOCAL_COOKIE, attrs)
+    deleteCookie(c, cookieName, attrs)
     return c.body(null, 204)
   })
   app.get('/workspaces', async c => c.json(await workspaces(store, await requireSession(c, true))))
   app.post('/workspaces', async c => {
     const session = await requireSession(c)
+    await admitAuthority('onboard', c)
     await abuseBudget(store, 'onboard', session.userId, 10)
     const result = await onboard(store, session, await input(c), c.req.header('Idempotency-Key') ?? '')
     cookie(c, result.issued)
@@ -231,11 +250,11 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     return c.body(null,204)
   })
   app.get('/public/:slug/booking/slots', async c => {
-    await admit('slots',c.req.raw)
+    await admitPublic('slots',c)
     return c.json(await publicSlots(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))),new URL(c.req.url).searchParams))
   })
   app.post('/public/:slug/booking/appointments', async c => {
-    await admit('reserve',c.req.raw)
+    await admitPublic('reserve',c)
     const key=c.req.header('Idempotency-Key') ?? '',data=await input(c)
     if(!identifierKey(key) || !validSecret(data.guestKey)) throw new Rejected(400,'invalid_operation_details')
     const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
@@ -243,16 +262,16 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     return c.json(await createBooking(store,business,data,key),201)
   })
   app.post('/public/:slug/booking/waitlist',async c=>{
-    await admit('waitlist',c.req.raw)
+    await admitPublic('waitlist',c)
     const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
     return c.json(await enrolWaitlist(store,business,await input(c),c.req.header('Idempotency-Key') ?? ''),201)
   })
   app.get('/guest/waitlist/:id',async c=>{
-    await admit('track',c.req.raw)
+    await admitPublic('track',c)
     return c.json(await privateOffers(store,identifier(c.req.param('id')),c.req.header('X-Booking-Key')))
   })
   app.post('/guest/waitlist/:id',async c=>{
-    await admit('waitlist',c.req.raw)
+    await admitPublic('waitlist',c)
     return c.json(await acceptOffer(store,identifier(c.req.param('id')),c.req.header('X-Booking-Key'),
       await input(c),c.req.header('Idempotency-Key') ?? ''),201)
   })
@@ -318,7 +337,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.get('/public/:slug/walk-in', async c =>
     c.json(await walkInCatalog(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))))))
   app.post('/public/:slug/walk-in', async c => {
-    await admit('walk-in',c.req.raw)
+    await admitPublic('walk-in',c)
     const key=c.req.header('Idempotency-Key') ?? '',data=await input(c)
     if(!identifierKey(key) || !validSecret(data.guestKey)) throw new Rejected(400,'invalid_operation_details')
     const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
@@ -326,7 +345,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     return c.json(await walkIn(store,business,data,key,undefined,notifyQueue),201)
   })
   app.get('/guest/queue/:id', async c => {
-    await admit('track',c.req.raw)
+    await admitPublic('track',c)
     return c.json(await queuePass(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key')))
   })
   app.post('/guest/queue/:id', async c => {
@@ -334,7 +353,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     return c.json(await cancelWalkIn(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key'),notifyQueue))
   })
   app.post('/guest/queue/:id/feedback', async c => {
-    await admit('track',c.req.raw)
+    await admitPublic('track',c)
     return c.json(await recordVisitFeedback(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key'),await input(c)))
   })
   app.get('/public/:slug/waiting/:lane', async c =>

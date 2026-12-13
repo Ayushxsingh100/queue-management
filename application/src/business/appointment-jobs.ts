@@ -54,24 +54,32 @@ export async function runAppointmentJobs(store:Store,session:Session,business:st
     query(`INSERT INTO appointment_events SELECT ?,?,?,'no-show',?,${DB_NOW} WHERE changes()=1`,
       business,item.id,item.version+1,session.userId),
   ])
-  // A cancellation has at most one automatic offer. Staff may replace expired offers through the existing desk.
+  // The current offer row is the acceptance fence. History prevents reoffering the same slot to the same customer.
   const appointments=query(`SELECT a.business_id,a.id,a.starts_at,
       (SELECT w.id FROM booking_waitlist w WHERE w.business_id=a.business_id AND w.branch_id=a.branch_id
         AND w.service_id=a.service_id AND w.created_at>${DB_NOW}-604800000
         AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=w.business_id AND o.waitlist_id=w.id
           AND (o.accepted_id IS NOT NULL OR o.expires_at>${DB_NOW}))
+        AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id
+          AND h.cancelled_id=a.id AND h.waitlist_id=w.id)
         ORDER BY w.created_at,w.id LIMIT 1) AS candidate
     FROM appointments a WHERE a.business_id=? AND a.branch_id=? AND a.status='cancelled'
       AND a.starts_at>${DB_NOW}+60000 AND a.starts_at<${DB_NOW}+604800000
-      AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=a.business_id AND o.cancelled_id=a.id)
+      AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=a.business_id AND o.cancelled_id=a.id
+        AND (o.accepted_id IS NOT NULL OR o.expires_at>${DB_NOW}))
+      AND (SELECT count(*) FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id AND h.cancelled_id=a.id)<3
     ORDER BY a.starts_at,a.id LIMIT 12`,business,branch)
-  const canMatch=await store.first(query('SELECT 1 WHERE '+match.text,...match.values))
+  const canMatch=await store.first(query(`SELECT 1 FROM (${appointments.text})
+    WHERE candidate IS NOT NULL AND ${match.text} AND ${scope.text} LIMIT 1`,
+  ...appointments.values,...match.values,...scope.values))
   if(!candidates.length&&!canMatch) return {processed:false,noShowCandidates:0}
   const committed=await guardedWrite(store,{type:'appointments.jobs.run',actor:session.userId,business},scope,gate=>[
     ...commands(gate),
     query(`INSERT INTO booking_waitlist_offers SELECT business_id,id,candidate,starts_at,min(starts_at,${DB_NOW}+900000),NULL
       FROM (${appointments.text}) WHERE candidate IS NOT NULL AND ${match.text} AND ${gate.text}
-      ORDER BY starts_at,id LIMIT 1 ON CONFLICT(business_id,cancelled_id) DO NOTHING`,
+      ORDER BY starts_at,id LIMIT 1 ON CONFLICT(business_id,cancelled_id) DO UPDATE SET
+        waitlist_id=excluded.waitlist_id,expires_at=excluded.expires_at
+      WHERE booking_waitlist_offers.accepted_id IS NULL AND booking_waitlist_offers.expires_at<=${DB_NOW}`,
     ...appointments.values,...match.values,...gate.values),
   ])
   if(!committed) throw new Rejected(409,'appointment_change_unavailable')

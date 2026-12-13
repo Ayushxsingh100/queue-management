@@ -6,7 +6,7 @@ import { publicWaitingTarget } from '../../business/waiting-display'
 import { digest, type LocalIdentityConfig } from '../../identity/protocol'
 import { query, Store } from '../../persistence/d1/store'
 import type { QueueInvalidationRoom } from './queue-room'
-import { localAdmission } from '../../api/public-admission'
+import { localAdmission, type AdmissionVerifier } from '../../api/public-admission'
 
 type Rooms = DurableObjectNamespace<QueueInvalidationRoom>
 type DeliveryTarget = { businessId: string; laneId: string }
@@ -26,7 +26,7 @@ function unavailable(status = 404) {
 }
 
 export async function openQueueLive(request: Request, options: {
-  db: D1Database; rooms?: Rooms; config?: LocalIdentityConfig; context: ExecutionContext
+  db: D1Database; rooms?: Rooms; config?: LocalIdentityConfig; context: ExecutionContext; admission?: AdmissionVerifier
 }) {
   const url = new URL(request.url)
   if (!options.config || !options.rooms || request.method !== 'GET' ||
@@ -35,7 +35,7 @@ export async function openQueueLive(request: Request, options: {
       request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return unavailable()
   const offered = (request.headers.get('Sec-WebSocket-Protocol') ?? '').split(',').map(value => value.trim())
   if (offered[0] !== 'queue-v1') return unavailable()
-  if (!await localAdmission.allows('socket',request)) return unavailable(429)
+  if (!await (options.admission ?? localAdmission).allows('socket',request)) return unavailable(429)
   const guest = guestPath.exec(url.pathname)
   const display = publicPath.exec(url.pathname)
   const store = new Store(options.db)

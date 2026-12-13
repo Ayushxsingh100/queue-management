@@ -116,6 +116,27 @@ test('bounded appointment jobs use branch opt-in, grace and private offers', asy
     const list=await body<{appointments:{id:string;status:string}[]}>(await get(owner.request,base+'/appointments'))
     expect(list.appointments.find(item=>item.id===missed.id)?.status).toBe('no-show')
     expect(list.appointments.find(item=>item.id===cancelled.id)?.status).toBe('cancelled')
+
+    const replacementKey=secret()
+    const replacement=await body<{id:string}>(await post(owner.request,'/public/'+slug+'/booking/waitlist',{
+      branchId:'main',serviceId:svc.id,customerName:'Synthetic replacement visitor',guestKey:replacementKey,consent:true,
+    },key()),201)
+    const replacementPath='/api/v2/guest/waitlist/'+replacement.id
+    const replacementHeaders={Origin:'http://localhost:8793','X-Booking-Key':replacementKey}
+    const replacementOffers=async()=>body<{offers:{id:string}[]}>(await owner.request.get(replacementPath,{headers:replacementHeaders}))
+    const expiry=await owner.request.post('/api/_phase2-controls',{headers:{Origin:'http://localhost:8793'},
+      data:{action:'expireSyntheticWaitlistOffer',value:cancelled.id}})
+    expect(expiry.status()).toBe(204)
+    const retries=await Promise.all([post(owner.request,jobs),post(owner.request,jobs)])
+    expect(retries.every(response=>response.status()===200)).toBe(true)
+    expect((await readOffers()).offers).toHaveLength(0)
+    expect((await replacementOffers()).offers.map(offer=>offer.id)).toEqual([cancelled.id])
+    const accept=(guestPath:string,guestSecret:string)=>owner.request.post(guestPath,{
+      headers:{Origin:'http://localhost:8793','X-Booking-Key':guestSecret,...key()},data:{offerId:cancelled.id,answers:[]},
+    })
+    expect((await accept(offerPath,guestKey)).status()).toBe(404)
+    const claims=await Promise.all([accept(replacementPath,replacementKey),accept(replacementPath,replacementKey)])
+    expect(claims.filter(response=>response.status()===201)).toHaveLength(1)
   } finally {await owner.context.close()}
 })
 

@@ -1,12 +1,13 @@
 import { Rejected } from '../identity/protocol'
 
-type Action = 'reserve' | 'walk-in' | 'slots' | 'track' | 'socket' | 'waitlist'
-const limits:Record<Action, readonly [number,number]> = {
+type LocalAction = 'reserve' | 'walk-in' | 'slots' | 'track' | 'socket' | 'waitlist'
+export type AdmissionAction = LocalAction | 'enroll' | 'sign-in' | 'recover' | 'onboard'
+const limits:Record<LocalAction, readonly [number,number]> = {
   reserve:[8,60_000], 'walk-in':[12,60_000], slots:[55,60_000], track:[110,60_000], socket:[35,60_000],waitlist:[12,60_000],
 }
 
 export interface AdmissionVerifier {
-  allows(action:Action,request:Request):Promise<boolean>
+  allows(action:AdmissionAction,request:Request):Promise<boolean>
 }
 
 export class LocalAdmission implements AdmissionVerifier {
@@ -14,7 +15,8 @@ export class LocalAdmission implements AdmissionVerifier {
 
   constructor(private readonly clock=Date.now,private readonly bound=512) {}
 
-  async allows(action:Action,request:Request) {
+  async allows(action:AdmissionAction,request:Request) {
+    if (action === 'enroll' || action === 'sign-in' || action === 'recover' || action === 'onboard') return false
     // This adapter runs on loopback. Forwarded address headers are not trusted here.
     let origin:string
     try { origin=new URL(request.url).origin } catch { return false }
@@ -39,6 +41,6 @@ export class LocalAdmission implements AdmissionVerifier {
 
 export const localAdmission=new LocalAdmission()
 
-export async function admit(action:Action,request:Request,verifier:AdmissionVerifier=localAdmission) {
+export async function admit(action:AdmissionAction,request:Request,verifier:AdmissionVerifier=localAdmission) {
   if(!await verifier.allows(action,request)) throw new Rejected(429,'attempt_limit')
 }

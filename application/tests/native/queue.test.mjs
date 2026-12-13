@@ -137,6 +137,10 @@ test('confirmed appointments enter the queue once through coordinated state upda
     COMMIT;`)
   assert.equal(db.prepare("SELECT status FROM queue_entries WHERE id='entry'").get().status,'completed')
   assert.equal(db.prepare("SELECT status FROM appointments WHERE id='booking'").get().status,'completed')
+  db.prepare(`INSERT INTO appointments VALUES('alpha','missed','main','service','shared',3600000,5400000,3600000,5400000,
+    '1970-01-01','confirmed','Synthetic missed visitor','','','{}',?,0,1)`).run(guestDigest)
+  db.exec("UPDATE appointments SET status='no-show',version=2 WHERE business_id='alpha' AND id='missed'")
+  assert.equal(db.prepare("SELECT status FROM appointments WHERE id='missed'").get().status,'no-show')
 })
 
 test('concurrent completion applies the versioned service transition once', { timeout: 30_000 }, async t => {
@@ -172,5 +176,21 @@ test('queue event notification intents observe scoped consent and roll back with
     UPDATE queue_entries SET status='serving',started_at=2,version=3 WHERE business_id='alpha' AND id='visitor';
     UPDATE queue_entries SET status='completed',completed_at=3,version=4 WHERE business_id='alpha' AND id='visitor';`)
   assert.equal(db.prepare('SELECT count(*) AS n FROM communication_outbox').get().n,1)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+})
+
+test('CRM links enforce tenant ownership and one profile per canonical visit', t => {
+  const { db } = fresh(t)
+  db.prepare(queueInsert).get(...entry('crm-visit'))
+  db.exec(`INSERT INTO crm_customers VALUES
+    ('alpha','first','Synthetic Visitor','','','[]','none',0,1,0),
+    ('alpha','second','Synthetic Visitor','','','[]','none',0,1,0),
+    ('beta','first','Synthetic Visitor','','','[]','none',0,1,0)`)
+  const link=db.prepare("INSERT INTO crm_visit_links VALUES(?,'walk-in','crm-visit',?,NULL,'crm-visit',0)")
+  assert.throws(()=>link.run('beta','first'),/crm_visit_unavailable|FOREIGN KEY/)
+  link.run('alpha','first')
+  assert.throws(()=>link.run('alpha','second'),/UNIQUE constraint failed/)
+  assert.deepEqual(db.prepare('SELECT customer_id FROM crm_visit_links').all().map(row=>row.customer_id),['first'])
+  assert.equal(db.prepare('SELECT count(*) AS n FROM crm_customers').get().n,3)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
 })

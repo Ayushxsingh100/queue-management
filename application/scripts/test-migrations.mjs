@@ -98,6 +98,13 @@ try {
   assert.equal(select('SELECT count(*) AS count FROM communication_outbox')[0].count,0)
   assert.deepEqual(select('PRAGMA foreign_key_check'), [])
   console.log('Local D1 v9 to v10 upgrade retained history with an empty consent-dependent outbox.')
+  const crm = '0011_crm_and_reporting.sql'
+  copyFileSync(join('migrations',crm),join(migrations,crm))
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 11)
+  assert.equal(select('SELECT count(*) AS count FROM crm_customers')[0].count,0)
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  console.log('Local D1 v10 to v11 upgrade enabled an empty CRM while retaining existing tenant records.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

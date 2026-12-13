@@ -26,6 +26,9 @@ export const messages: Readonly<Record<string, string>> = {
   local_identity_unavailable: 'The identity service is available only at the configured local address.',
   communication_unavailable: 'These notification preferences are unavailable.',
   communication_changed: 'The visit changed. Refresh before updating its notification preferences.',
+  customer_unavailable: 'This customer profile is unavailable.',
+  customer_changed: 'The customer record or visit link changed. Refresh before trying again.',
+  report_unavailable: 'This report is unavailable for your workspace.',
 }
 
 export function describeError(error: unknown) {

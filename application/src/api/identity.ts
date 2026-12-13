@@ -15,6 +15,8 @@ import { cancelWalkIn, changeQueue, checkIn, queuePass, queueSnapshot, walkIn, w
 import { publicWaiting, setDisplay } from '../business/waiting-display'
 import { changeCommunicationPreference, communicationNotificationAccess, communicationsDesk, guestCommunications,
   processLocalCommunications } from '../business/communications'
+import { changeCustomerVisit, customerDetails, listCustomers, saveCustomer, visitCandidates } from '../business/crm'
+import { operationalReport } from '../business/reporting'
 import { changeOperations, listOperations } from '../business/operations'
 import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
@@ -274,6 +276,18 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     if((await input(c)).operation!=='process-local') throw new Rejected(400,'invalid_operation_details')
     return c.json(await processLocalCommunications(store,identifier(c.req.param('id')),await requireSession(c)))
   })
+  app.get('/workspaces/:id/customers',async c=>c.json(await listCustomers(store,identifier(c.req.param('id')),
+    await requireSession(c),new URL(c.req.url).searchParams)))
+  app.post('/workspaces/:id/customers',async c=>c.json(await saveCustomer(store,identifier(c.req.param('id')),
+    await requireSession(c),await input(c),c.req.header('Idempotency-Key') ?? '')))
+  app.get('/workspaces/:id/customers/:customer',async c=>c.json(await customerDetails(store,identifier(c.req.param('id')),
+    await requireSession(c),identifier(c.req.param('customer')))))
+  app.get('/workspaces/:id/customers/:customer/visits',async c=>c.json(await visitCandidates(store,identifier(c.req.param('id')),
+    await requireSession(c),identifier(c.req.param('customer')),new URL(c.req.url).searchParams)))
+  app.post('/workspaces/:id/customers/:customer/visits',async c=>c.json(await changeCustomerVisit(store,identifier(c.req.param('id')),
+    await requireSession(c),identifier(c.req.param('customer')),await input(c))))
+  app.get('/workspaces/:id/reports',async c=>c.json(await operationalReport(store,identifier(c.req.param('id')),
+    await requireSession(c),new URL(c.req.url).searchParams)))
   app.notFound(c => errorResponse(c, new Rejected(404, 'route_unavailable')))
   app.onError((error, c) => {
     if (error instanceof Rejected) return errorResponse(c, error)

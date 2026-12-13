@@ -68,6 +68,17 @@ test('atomic onboarding, scoped profiles and workspace switching retain private 
     await state(winner.request, 'enableBusiness', businessId)
     expect((await put(winner.request, resource + '/profile', { ...input, published: false })).status()).toBe(204)
     expect((await get(outsider.request, '/public/' + sameSlug)).status()).toBe(404)
+
+    const ownCustomer=await body<{id:string}>(await post(winner.request,resource+'/customers',{
+      name:'Synthetic tenant-bound customer',tags:[],archived:false,preference:'none',
+    },{'Idempotency-Key':crypto.randomUUID()}))
+    const otherWorkspace=await onboard(outsider,'Another synthetic business',uniqueSlug())
+    const today=new Date().toISOString().slice(0,10)
+    expect((await get(outsider.request,resource+'/customers')).status()).toBe(404)
+    expect((await get(outsider.request,resource+'/customers/'+ownCustomer.id)).status()).toBe(404)
+    expect((await get(outsider.request,resource+'/reports?'+new URLSearchParams({from:today,to:today}))).status()).toBe(404)
+    const separate=await body<{customers:unknown[]}>(await get(outsider.request,'/workspaces/'+otherWorkspace.businessId+'/customers'))
+    expect(separate.customers).toEqual([])
   } finally { await owner.context.close(); await second.context.close() }
 })
 

@@ -6,7 +6,7 @@ const visitorName = 'Synthetic queue visitor'
 const laneName = 'Reception queue'
 const secret = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')
 
-test('hybrid queue, private live pass, opt-in waiting display and guest check-in', async ({ browser }) => {
+test('hybrid queue, private tracking, local notices and tenant operational reports', async ({ browser }) => {
   const owner = await device(browser, 'queue-owner')
   const visitor = await browser.newContext({ baseURL: origin })
   const stranger = await browser.newContext({ baseURL: origin })
@@ -115,6 +115,9 @@ test('hybrid queue, private live pass, opt-in waiting display and guest check-in
     expect(new URL(passSocket.url()).search).toBe('')
     const pass = visitorPage.getByRole('region', { name: 'Your queue pass' })
     await expect(pass.getByText('waiting', { exact: true })).toBeVisible()
+    await expect(pass.getByText(/People ahead/)).toContainText('0')
+    await expect(pass.getByText(/Estimated wait/)).toBeVisible()
+    await expect(pass.getByText('Your turn is approaching.', { exact: true })).toBeVisible()
     await expect(pass.getByText(visitorName, { exact: true })).toHaveCount(0)
     expect((await stranger.request.get(passPath + '/communications')).status()).toBe(404)
     await pass.getByText('Visit notifications', { exact: true }).click()
@@ -284,6 +287,46 @@ test('hybrid queue, private live pass, opt-in waiting display and guest check-in
     await dashboard.getByRole('button', { name: 'Save display settings' }).click()
     await expect(board.getByRole('alert')).toContainText('unavailable')
     expect((await get(stranger.request,displayPath)).status()).toBe(404)
+
+    await staffPage.getByRole('button',{name:'Customers',exact:true}).click()
+    const customerRegion=staffPage.getByRole('region',{name:'Customers',exact:true})
+    await customerRegion.getByRole('button',{name:'New customer'}).click()
+    const customerEditor=staffPage.getByRole('region',{name:'New customer',exact:true})
+    await customerEditor.getByLabel('Customer name',{exact:true}).fill(visitorName)
+    await customerEditor.getByLabel('Tags (comma separated)').fill('repeat, synthetic')
+    await customerEditor.getByRole('button',{name:'Save customer'}).click()
+    const history=staffPage.getByRole('region',{name:'Customer visit history'})
+    await history.getByRole('button',{name:'Find unlinked visits'}).click()
+    await history.getByRole('button',{name:'Link visit',exact:true}).click()
+    await expect(history.getByText(/^1 completed visit/)).toBeVisible()
+    await history.getByLabel('Name on recent visit').fill(bookingName)
+    await history.getByRole('button',{name:'Find unlinked visits'}).click()
+    await history.getByRole('button',{name:'Link visit',exact:true}).click()
+    await expect(history.getByText(/^2 completed visits/)).toBeVisible()
+    const [customerCsv]=await Promise.all([staffPage.waitForEvent('download'),
+      customerRegion.getByRole('button',{name:'Export customer CSV'}).click()])
+    expect(customerCsv.suggestedFilename()).toBe('customers.csv')
+    expect(await customerCsv.failure()).toBeNull()
+
+    await staffPage.getByRole('button',{name:'Reports',exact:true}).click()
+    const reportRegion=staffPage.getByRole('region',{name:'Operational reports'})
+    const tomorrow=new Date(Date.now()+24*60*minute).toISOString().slice(0,10)
+    await reportRegion.getByLabel('Through',{exact:true}).fill(tomorrow)
+    await reportRegion.getByRole('button',{name:'Run report'}).click()
+    await expect(reportRegion.getByText('Repeat linked customers',{exact:true}).locator('..').getByText('1',{exact:true})).toBeVisible()
+    await expect(reportRegion.getByText('Completed appointments',{exact:true}).locator('..').getByText('1',{exact:true})).toBeVisible()
+    await expect(reportRegion.getByText('Queue visits',{exact:true}).first().locator('..').getByText('2',{exact:true})).toBeVisible()
+    const [reportCsv]=await Promise.all([staffPage.waitForEvent('download'),reportRegion.getByRole('button',{name:'Export report CSV'}).click()])
+    expect(reportCsv.suggestedFilename()).toBe('operational-report.csv')
+    expect(await reportCsv.failure()).toBeNull()
+    const reportTime=new URLSearchParams({from:new Date().toISOString().slice(0,10),to:tomorrow,service:serviceId})
+    const reportSample=await get(owner.request,workspace+'/reports?'+reportTime)
+    measure('local operational report',reportSample)
+    expect(reportSample.status()).toBe(200)
+    if(process.env.QUEUE_CAPTURE_REVIEW==='1') {
+      await staffPage.screenshot({path:'../engineering/autonomous/report-preview.png',animations:'disabled'})
+    }
+    expect((await get(stranger.request,workspace+'/reports?'+reportTime)).status()).toBe(401)
   } finally {
     await Promise.allSettled([owner.context.close(), visitor.close(), stranger.close()])
   }

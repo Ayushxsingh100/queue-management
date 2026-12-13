@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Button, Input } from './components'
 import { ApiFailure, call, describeError, write } from './identity-client'
+import { AppointmentCheckInQr } from './queue-qr'
 import './appointments.css'
 
 interface Branch { id: string; name: string; timeZone: string }
@@ -69,11 +70,13 @@ function guestHref(id: string, key: string) {
   return '/appointment/' + encodeURIComponent(id) + '#key=' + encodeURIComponent(key)
 }
 
-export function BookingForm({ slug }: { slug: string }) {
-  return <BookForm key={slug} endpoint={'/public/' + encodeURIComponent(slug) + '/booking'} guest />
+interface BookingSelection { branch?: string; service?: string }
+export function BookingForm({ slug, branch, service }: BookingSelection & { slug: string }) {
+  return <BookForm key={slug} endpoint={'/public/' + encodeURIComponent(slug) + '/booking'} guest branch={branch} service={service} />
 }
 
-function BookForm({ endpoint, guest, onBooked }: { endpoint: string; guest: boolean; onBooked?: () => void }) {
+function BookForm({ endpoint, guest, onBooked, branch: initialBranch, service: initialService }:
+  BookingSelection & { endpoint: string; guest: boolean; onBooked?: () => void }) {
   const [catalog, setCatalog] = useState<Catalog>()
   const [branchId, setBranch] = useState('')
   const [serviceId, setService] = useState('')
@@ -98,12 +101,20 @@ function BookForm({ endpoint, guest, onBooked }: { endpoint: string; guest: bool
       ? call<Catalog>(endpoint + '/catalog', fetchOptions)
       : call<OperationsCatalog>(endpoint + '/operations', fetchOptions).then(eligibleCatalog)
     void catalogue.then(result => {
-      if (!controller.signal.aborted) setCatalog(result)
+      if (controller.signal.aborted) return
+      setCatalog(result)
+      const preferred=result.services.find(item=>item.id===initialService)
+      const selectedBranch=result.branches.find(item=>item.id===initialBranch) ??
+        (!initialBranch ? result.branches.find(item=>preferred?.branchIds.includes(item.id)) : undefined)
+      if (selectedBranch) {
+        setBranch(selectedBranch.id)
+        if (preferred?.branchIds.includes(selectedBranch.id)) setService(preferred.id)
+      }
     }).catch((error: unknown) => {
       if (!controller.signal.aborted) setStatus(bookingError(error))
     })
     return () => controller.abort()
-  }, [endpoint, guest])
+  }, [endpoint, guest, initialBranch, initialService])
 
   function resetSlots() {
     setSlots(undefined); setSelected(''); setStatus('')
@@ -420,6 +431,7 @@ export function GuestAppointment({ id }: { id: string }) {
         </div>}
       </>}
     </div>
+    {detail?.status === 'confirmed' && key && <AppointmentCheckInQr privateLink={guestHref(id,key)} />}
   </section>
 }
 

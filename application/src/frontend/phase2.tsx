@@ -5,7 +5,7 @@ import { AccountScreen, AuthScreen } from './workspace-access'
 import { Members } from './workspace-members'
 import { Operations } from './operations'
 import { Appointments, BookingForm, GuestAppointment } from './appointment'
-import { QueueDashboard, QueuePass, WalkIn } from './queue-ui'
+import { QueueDashboard, QueuePass, WaitingDisplay, WalkIn } from './queue-ui'
 import { ProfileCard, ProfileEditor, ProfileFields, profileValues, isAuthenticationFailure, type ProfileSettings, type PublicProfile } from './workspace-profile'
 import { call, describeError, write } from './identity-client'
 
@@ -143,7 +143,8 @@ function WorkspaceScreen() {
         loginName={identity.loginName} branches={detail.branches} refreshWorkspace={refresh} />}
       {tab === 'operations' && active && manager && <Operations key={active} id={active} />}
       {tab === 'appointments' && active && manager && <Appointments key={active} id={active} canCreate />}
-      {tab === 'queue' && active && manager && <QueueDashboard key={active} id={active} />}
+      {tab === 'queue' && active && manager && <QueueDashboard key={active} id={active}
+        slug={detail?.published ? detail.slug : undefined} businessName={detail?.preview.name} />}
       {tab === 'workspace' && !active &&
         <section className="panel"><h2 className="phase-section-heading">No businesses yet</h2><p className="muted mt-2">Create a business or accept an invitation to get started.</p></section>}
       {tab === 'workspace' && active && !detail && !status && <p role="status">Loading business…</p>}
@@ -168,6 +169,10 @@ export function PhaseTwo({ brand }: { brand: string }) {
   const slug = path.startsWith('/profile/') ? path.slice('/profile/'.length).replace(/\/$/,'') : undefined
   const guestId = /^\/appointment\/([a-z0-9-]+)\/?$/.exec(path)?.[1]
   const queueId = /^\/queue-pass\/([a-z0-9-]+)\/?$/.exec(path)?.[1]
+  const waiting = /^\/waiting\/([a-z0-9-]+)\/([a-z0-9-]+)\/?$/.exec(path)
+  const query = new URLSearchParams(location.search)
+  const mode = query.get('mode')
+  const bookingTarget = { branch: query.get('branch') ?? undefined, service: query.get('service') ?? undefined }
   const available = useCapability()
   const [profile, setProfile] = useState<PublicProfile>()
   const [error, setError] = useState('')
@@ -198,10 +203,12 @@ export function PhaseTwo({ brand }: { brand: string }) {
         {available === undefined && <p role="status">Loading…</p>}
         {available === false && <section className="panel"><h1 className="phase-title">Workspace unavailable</h1>
           <p className="muted mt-3">Identity and business profiles are available only at the configured local address.</p></section>}
-        {available && (queueId ? <QueuePass key={queueId} id={queueId} /> : guestId ? <GuestAppointment id={guestId} /> : slug ? profile ? <>
+        {available && (queueId ? <QueuePass key={queueId} id={queueId} /> : guestId ? <GuestAppointment key={guestId} id={guestId} /> :
+          waiting ? <WaitingDisplay slug={waiting[1]!} laneId={waiting[2]!} /> : slug ? profile ? <>
           <ProfileCard profile={profile} mediaBase={'/api/v2/public/' + slug + '/media/'} />
-          <BookingForm slug={slug} />
-          <WalkIn slug={slug} />
+          {mode !== 'walk-in' && <BookingForm slug={slug} {...bookingTarget} />}
+          {mode !== 'booking' && <WalkIn slug={slug} {...bookingTarget} />}
+          {(mode === 'booking' || mode === 'walk-in') && <a className="text-link" href={'/profile/' + encodeURIComponent(slug)}>View all booking options</a>}
         </>
           : <p role="status">{error || 'Loading business profile…'}</p>
           : path.startsWith('/auth') ? <AuthScreen /> : <WorkspaceScreen />)}

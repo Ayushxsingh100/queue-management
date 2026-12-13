@@ -21,6 +21,8 @@
   "vars": {
     "APP_MODE": "production"
   },
+  "durable_objects": { "bindings": [{ "name": "QUEUE_ROOMS", "class_name": "QueueInvalidationRoom" }] },
+  "migrations": [{ "tag": "queue-live-v1", "new_sqlite_classes": ["QueueInvalidationRoom"] }],
   "d1_databases": [
     {
       "binding": "DB",

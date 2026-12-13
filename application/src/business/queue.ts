@@ -8,6 +8,7 @@ import { isConstraint } from '../identity/passkeys'
 import { query, type Query, type Store } from '../persistence/d1/store'
 import { chooseQueueDispatch, estimateQueue, type QueueCandidate, type QueuePolicy, type QueueStaff } from '../domain/queue'
 import { findAvailability, type Calendar, type InstantRange } from '../domain/availability'
+import { displayPreferences } from './waiting-display'
 
 const minute=60_000
 const inaccessible=()=>new Rejected(404,'queue_unavailable')
@@ -157,7 +158,9 @@ export async function queueSnapshot(store:Store,business:string,session:Session,
   const now=Date.now()
   const estimates=lane ? await queueEstimates(store,business,lane,scope,now,entries) : []
   const waits=new Map(estimates.map(result=>[result.entryId,waitRange(result,now)]))
-  return {lanes,entries:entries.map(entry=>({...entry,estimate:waits.get(entry.id) ?? null})),
+  const display=lane ? await displayPreferences(store,business,lane.id,scope) : undefined
+  return {lanes:lanes.map(item=>item.id===lane?.id ? {...item,display} : item),
+    entries:entries.map(entry=>({...entry,estimate:waits.get(entry.id) ?? null})),
     branches,staff:decode(staff),services:decode(services),events,appointments}
 }
 
@@ -180,7 +183,9 @@ export async function walkInCatalog(store:Store,business:string) {
 }
 
 type Join={laneId:string;serviceId:string;staffId:string|null;appointmentId:string|null;customerName:string;keyDigest:string}
-async function join(store:Store,business:string,data:Join,requestKey:string,scope:Query, actors: string|null) {
+export type QueueNotifier = (businessId:string,lanes:readonly string[])=>void
+
+async function join(store:Store,business:string,data:Join,requestKey:string,scope:Query, actors: string|null,notify?:QueueNotifier) {
   if(!/^[a-zA-Z0-9-]{16,64}$/.test(requestKey)) return invalid()
   const lane=await laneById(store,business,data.laneId,scope)
   const stamp=Date.now(), day=bookingDay(lane.timeZone,stamp)
@@ -221,21 +226,22 @@ async function join(store:Store,business:string,data:Join,requestKey:string,scop
       ON e.business_id=r.business_id AND e.id=r.entry_id WHERE r.business_id=? AND r.request_key=? AND ${scope.text}`,
     business,requestKey,...scope.values))
   if(!row || row.fingerprint!==fingerprint) throw conflict()
+  notify?.(business,[lane.id])
   return {id:row.id,token:row.token,day:row.day,status:row.status}
 }
 
-export async function walkIn(store:Store,business:string,input:Record<string,unknown>,key:string,session?:Session) {
+export async function walkIn(store:Store,business:string,input:Record<string,unknown>,key:string,session?:Session,notify?:QueueNotifier) {
   if(session) requireFresh(session)
   if(!validSecret(input.guestKey)) return invalid()
   const scope=session?workspaceGuard(session,business,'manager'):publicAuthority(business)
   const lane=await laneById(store,business,id(input.laneId),scope)
   return join(store,business,{laneId:lane.id,serviceId:id(input.serviceId),staffId:session ? nullableId(input.staffId) ?? lane.staffId : lane.staffId,
     appointmentId:null,customerName:text(input.customerName,120,true),keyDigest:await digest(input.guestKey)},
-    key,scope,session?.userId ?? null)
+    key,scope,session?.userId ?? null,notify)
 }
 
 export async function checkIn(store:Store,input:Record<string,unknown>,key:string,bookingKey:string|undefined,
-  owner?:{business:string;session:Session}) {
+  owner?:{business:string;session:Session},notify?:QueueNotifier) {
   const appointmentId=id(input.appointmentId)
   const locator=owner ? and(query('a.business_id=? AND a.id=?',owner.business,appointmentId),
     workspaceGuard(owner.session,owner.business,'manager')) : await guestScope(appointmentId,bookingKey)
@@ -262,7 +268,7 @@ export async function checkIn(store:Store,input:Record<string,unknown>,key:strin
   const laneId=nullableId(input.laneId) ?? lanes[0]?.id
   if(!laneId) throw conflict()
   return join(store,row.businessId,{laneId,serviceId:row.serviceId,staffId:row.staffId,appointmentId,
-    customerName:row.name,keyDigest:row.secret},key,authority,owner?.session.userId ?? null)
+    customerName:row.name,keyDigest:row.secret},key,authority,owner?.session.userId ?? null,notify)
 }
 
 const laneTransitions: Readonly<Record<string, readonly [string,string]>> = {
@@ -279,11 +285,11 @@ function queueConstraint(error:unknown): never {
   throw error
 }
 
-export async function changeQueue(store:Store,business:string,session:Session,input:Record<string,unknown>,key:string) {
+export async function changeQueue(store:Store,business:string,session:Session,input:Record<string,unknown>,key:string,notify?:QueueNotifier) {
   requireFresh(session)
   const operation=text(input.operation,22,true)
-  if(operation==='join') return walkIn(store,business,input,key,session)
-  if(operation==='check-in') return checkIn(store,input,key,undefined,{business,session})
+  if(operation==='join') return walkIn(store,business,input,key,session,notify)
+  if(operation==='check-in') return checkIn(store,input,key,undefined,{business,session},notify)
   const scope=workspaceGuard(session,business,'manager')
   const audit={type:'queue.'+operation,actor:session.userId,business}
 
@@ -321,11 +327,15 @@ export async function changeQueue(store:Store,business:string,session:Session,in
       query('UPDATE queue_lanes SET status=?,version=version+1 WHERE business_id=? AND id=? AND '+approved.text,
         to,business,lane.id,...approved.values),
     ])) throw conflict()
+    notify?.(business,[lane.id])
     return {id:lane.id}
   }
 
-  if(operation==='next' || operation==='call') return callVisitor(store,business,lane,scope,session,operation,input,version)
-  return changeVisitor(store,business,lane,scope,session,operation,input,version)
+  const result=operation==='next' || operation==='call' ?
+    await callVisitor(store,business,lane,scope,session,operation,input,version) :
+    await changeVisitor(store,business,lane,scope,session,operation,input,version)
+  notify?.(business,operation==='transfer' ? [lane.id,id(input.targetLaneId)] : [lane.id])
+  return result
 }
 
 async function callVisitor(store:Store,business:string,lane:Lane,scope:Query,session:Session,operation:string,
@@ -423,26 +433,71 @@ async function changeVisitor(store:Store,business:string,lane:Lane,scope:Query,s
   return {id:entry.id}
 }
 
-export async function queuePass(store:Store,entryId:string,key:string|undefined) {
+async function guestAccess(entryId:string,key:string|undefined) {
   if(!validSecret(key)) throw inaccessible()
-  const hashed=await digest(key)
-  const record=await store.first<Entry & {businessId:string;branchName:string;businessName:string;serviceName:string}>(query(
-    entrySelect.replace('SELECT e.id','SELECT e.business_id AS businessId,s.name AS serviceName,b.display_name AS branchName,json_extract(p.profile_json,\'$.name\') AS businessName,e.id')+
-    ' JOIN businesses t ON t.id=e.business_id JOIN branches b ON b.business_id=e.business_id AND b.id=e.branch_id'+
+  return query('e.id=? AND e.guest_digest=? AND e.joined_at>'+DB_NOW+'-604800000 AND '+
+    "EXISTS(SELECT 1 FROM businesses t WHERE t.id=e.business_id AND t.status='active') AND "+
+    'EXISTS(SELECT 1 FROM operation_branches b WHERE b.business_id=e.business_id AND b.id=e.branch_id AND b.active=1)',
+    entryId,await digest(key))
+}
+
+export async function queueGuestTarget(store:Store,entryId:string,key:string|undefined) {
+  const scope=await guestAccess(entryId,key)
+  return store.first<{businessId:string;laneId:string}>(query(
+    'SELECT business_id AS businessId,lane_id AS laneId FROM queue_entries e WHERE '+scope.text,...scope.values))
+}
+
+export async function cancelWalkIn(store:Store,entryId:string,key:string|undefined,notify?:QueueNotifier) {
+  const scope=await guestAccess(entryId,key)
+  const updated=await store.first<{businessId:string;laneId:string}>(query(
+    "UPDATE queue_entries AS e SET status='cancelled',version=version+1 WHERE e.source='walk-in'"+
+    " AND e.status IN('waiting','skipped') AND "+scope.text+
+    ' RETURNING business_id AS businessId,lane_id AS laneId',...scope.values))
+  if(updated) notify?.(updated.businessId,[updated.laneId])
+  else {
+    const entry=await store.first<{source:string;status:string}>(query(
+      'SELECT source,status FROM queue_entries e WHERE '+scope.text,...scope.values))
+    if(!entry) throw inaccessible()
+    if(entry.status!=='cancelled' || entry.source!=='walk-in') throw conflict()
+  }
+  return {id:entryId,status:'cancelled'}
+}
+
+export async function queuePass(store:Store,entryId:string,key:string|undefined) {
+  const access=await guestAccess(entryId,key)
+  for(let attempt=0;attempt<2;attempt++) {
+    const pass=await readQueuePass(store,access)
+    if(pass) return pass
+  }
+  throw conflict()
+}
+
+async function readQueuePass(store:Store,access:Query) {
+  const record=await store.first<Entry & {businessId:string;branchName:string;businessName:string;serviceName:string;
+    assignedStaffName:string|null;epoch:string;eventVersion:number}>(query(
+    entrySelect.replace('SELECT e.id','SELECT e.business_id AS businessId,s.name AS serviceName,b.display_name AS branchName,'+
+      "json_extract(p.profile_json,'$.name') AS businessName,m.name AS assignedStaffName,q.epoch,q.event_version AS eventVersion,e.id")+
+    ' JOIN branches b ON b.business_id=e.business_id AND b.id=e.branch_id'+
     ' JOIN business_profiles p ON p.business_id=e.business_id'+
-    " WHERE e.id=? AND e.guest_digest=? AND t.status='active' AND e.joined_at>"+DB_NOW+'-604800000',
-    entryId,hashed))
+    ' LEFT JOIN operation_staff m ON m.business_id=e.business_id AND m.id=e.staff_id'+
+    ' JOIN queue_lanes q ON q.business_id=e.business_id AND q.id=e.lane_id'+
+    ' WHERE '+access.text,...access.values))
   if(!record) throw inaccessible()
-  const {businessId,branchName,businessName,serviceName,id,token,day,status}=record
+  const {businessId,branchName,businessName,serviceName,id,token,day,status,appointmentId,assignedStaffName}=record
   const scope=activeBusiness(businessId)
   const lane=await laneById(store,businessId,record.laneId,scope)
+  if(lane.epoch!==record.epoch || lane.eventVersion!==record.eventVersion) return
   const entries=await laneEntries(store,businessId,lane.id,scope)
   const now=Date.now()
-  const numbers=entries.filter(entry=>entry.status==='called' || entry.status==='serving').map(entry=>entry.token)
+  const numbers=entries.filter(entry=>entry.day===day && (entry.status==='called' || entry.status==='serving')).map(entry=>entry.token)
   const simulation=status==='waiting' ? await queueEstimates(store,businessId,lane,scope,now,entries) : []
   const result=simulation.find(entry=>entry.entryId===id)
   const estimate=waitRange(result,now)
   const likely=result?.likelyStart
   const ahead=likely!=null ? simulation.filter(item=>item.likelyStart!=null && item.likelyStart<likely).length : undefined
-  return {id,token,day,status,branchName,businessName,serviceName,ahead,estimate,serving:numbers,laneStatus:lane.status,version:lane.eventVersion}
+  const canCancel=record.source==='walk-in' && ['waiting','skipped'].includes(status)
+  if(!await store.first(query('SELECT 1 FROM queue_entries e JOIN queue_lanes q ON q.business_id=e.business_id AND q.id=e.lane_id'+
+    ' WHERE q.epoch=? AND q.event_version=? AND '+access.text,lane.epoch,lane.eventVersion,...access.values))) return
+  return {id,token,day,status,branchName,businessName,serviceName,appointmentId,assignedStaffName,canCancel,ahead,estimate,
+    appointmentAt:record.appointmentAt,serving:numbers,laneStatus:lane.status,epoch:lane.epoch,version:lane.eventVersion}
 }

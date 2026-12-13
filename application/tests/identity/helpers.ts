@@ -105,7 +105,7 @@ export async function onboard(actor: Actor, name: string, slug: string) {
   return { ...result, response }
 }
 
-export function measure(label: string, response: APIResponse) {
+export function measure(label: string, response: Pick<APIResponse, 'headers'>) {
   const meter = response.headers()['x-local-d1-usage']
   expect(typeof meter).toBe('string')
   // Only the four numeric local D1 metadata counters are placed in the review transcript.

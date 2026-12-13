@@ -15,4 +15,19 @@
 .queue-list { display:grid; gap:.6rem; }
 .queue-entry { display:grid; gap:.6rem; padding:.75rem; border:1px solid var(--border); border-radius:.55rem; }
 .queue-events { padding:.6rem 1rem; list-style:disc; font-size:.875rem; color:var(--secondary); }
+.queue-display-settings { padding:.8rem; border:1px solid var(--border); border-radius:.55rem; }
+.queue-display-settings summary { cursor:pointer; font-weight:600; }
+.queue-toggle { display:flex; align-items:center; gap:.5rem; }
+.queue-toggle input { accent-color:var(--accent); }
+.waiting-heading { display:flex; align-items:center; justify-content:space-between; gap:.85rem; }
+.waiting-state { background:var(--soft); padding:.35rem .65rem; border-radius:.4rem; }
+.waiting-display .queue-heading { font-size:clamp(1.6rem,5vw,3rem); }
+.waiting-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.85rem; }
+.waiting-card { display:grid; align-content:start; gap:.65rem; padding:clamp(.85rem,3vw,1.6rem); border:1px solid var(--border); border-radius:.6rem; }
+.waiting-card h2 { font-size:clamp(1rem,2.5vw,1.45rem); font-weight:650; }
+.waiting-tokens { display:flex; flex-wrap:wrap; gap:.5rem; }
+.waiting-tokens li { min-width:3.3rem; text-align:center; padding:.3rem .65rem; border-radius:.4rem;
+  background:var(--soft); color:var(--accent); font-size:clamp(1.6rem,5vw,3.35rem); font-weight:700; font-variant-numeric:tabular-nums; }
+.waiting-message { display:grid; gap:.4rem; border-left:3px solid var(--accent); background:var(--soft); padding:.85rem; overflow-wrap:anywhere; }
 @media(max-width:620px) { .queue-fields { grid-template-columns:1fr; } }
+@media(max-width:420px) { .waiting-grid { grid-template-columns:1fr; } }

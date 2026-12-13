@@ -1,14 +1,18 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Button } from './components'
 import { ApiFailure, call, describeError, write } from './identity-client'
+import { useQueueLive } from './use-queue-live'
 import './queue-ui.css'
+import { QueueQr } from './queue-qr'
 
 interface Named { id: string; name: string; active?: boolean }
 interface Branch extends Named { timeZone?: string }
 interface Staff extends Named { branchIds?: string[]; availability?: string }
 interface Service extends Named { branchIds?: string[]; staffIds?: string[]; mode?: string }
+interface DisplaySettings { enabled: boolean; announcement?: string; instructions?: string; delayMinutes?: number | null }
 interface Lane extends Named {
   branchId: string; status: string; version: number; mode?: string; serviceId?: string; staffId?: string; dailyLimit?: number
+  display?: DisplaySettings
 }
 interface Entry {
   id: string; laneId: string; customerName?: string; source: string; status: string; token: number; day: string
@@ -20,6 +24,13 @@ interface Dashboard extends Catalog { entries: Entry[]; staff: Staff[]; events: 
 interface Pass { id: string; token: number; day: string; status: string }
 interface GuestPass extends Pass {
   branchName?: string; businessName?: string; serviceName?: string; ahead?: number; estimate?: { min: number; max: number } | null
+  appointmentId?: string | null
+  appointmentAt?: number | null
+  epoch: string; version: number; laneStatus: string; serving: number[]; canCancel?: boolean; assignedStaffName?: string
+}
+interface WaitingSnapshot {
+  businessName: string; branchName: string; laneStatus: string; serving: number[]; upcoming: number[]
+  announcement?: string; instructions?: string; delayMinutes?: number | null; epoch: string; version: number
 }
 interface Appointment {
   id: string; branchId: string; serviceId: string; staffId: string; customerName?: string; status: string; start: number
@@ -50,10 +61,10 @@ function offeringsForLane(services: Service[], lane: Lane) {
     (!service.branchIds || service.branchIds.includes(lane.branchId)) && (!lane.serviceId || lane.serviceId === service.id))
 }
 
-function JoinForm({ path, lane, services, internal, onJoined }: {
-  path: string; lane: Lane; services: Service[]; internal?: boolean; onJoined?: () => void
+function JoinForm({ path, lane, services, internal, onJoined, initialService }: {
+  path: string; lane: Lane; services: Service[]; internal?: boolean; onJoined?: () => void; initialService?: string
 }) {
-  const [serviceId, setServiceId] = useState('')
+  const [serviceId, setServiceId] = useState(initialService ?? '')
   const [customerName, setCustomerName] = useState('')
   const [feedback, setFeedback] = useState('')
   const [busy, setBusy] = useState(false)
@@ -109,7 +120,7 @@ function JoinForm({ path, lane, services, internal, onJoined }: {
   </form>
 }
 
-export function WalkIn({ slug }: { slug: string }) {
+export function WalkIn({ slug, branch, service }: { slug: string; branch?: string; service?: string }) {
   const heading = useId()
   const path = '/public/' + encodeURIComponent(slug) + '/walk-in'
   const [data, setData] = useState<Catalog>()
@@ -123,7 +134,8 @@ export function WalkIn({ slug }: { slug: string }) {
     return () => controller.abort()
   }, [path])
 
-  const lanes = data?.lanes ?? []
+  const lanes = data?.lanes.filter(lane=>(!branch || lane.branchId===branch) &&
+    (!service || offeringsForLane(data.services,lane).some(item=>item.id===service))) ?? []
   const lane = lanes.find(item => item.id === laneId) ?? (lanes.length === 1 ? lanes[0] : undefined)
   return <section className="panel queue-ui" aria-labelledby={heading}>
     <h2 id={heading} className="queue-heading">Join a walk-in queue</h2>
@@ -137,7 +149,7 @@ export function WalkIn({ slug }: { slug: string }) {
           {lanes.map(item => <option key={item.id} value={item.id}>{data.branches.find(branch => branch.id === item.branchId)?.name} · {item.name}</option>)}
         </select>
       </Field>
-      {lane && <JoinForm key={lane.id} path={path} lane={lane} services={data.services} />}
+      {lane && <JoinForm key={lane.id} path={path} lane={lane} services={data.services} initialService={service} />}
     </div>}
   </section>
 }
@@ -283,8 +295,42 @@ function QueueEntry({ entry, lane, data, staffId, busy, submit }: {
   </li>
 }
 
-function LanePanel({ data, lane, path, busy, reload, submit }: {
-  data: Dashboard; lane: Lane; path: string; busy: boolean; reload: () => void; submit: (command: Command) => Promise<boolean>
+function DisplayForm({ lane, slug, busy, submit }: {
+  lane: Lane; slug?: string; busy: boolean; submit: (command: Command) => Promise<boolean>
+}) {
+  const display = lane.display
+  const [saved, setSaved] = useState(false)
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const values = new FormData(event.currentTarget)
+    const delay = values.get('delay')
+    setSaved(false)
+    setSaved(await submit({ operation: 'display', laneId: lane.id, version: lane.version,
+      enabled: values.has('enabled'), announcement: String(values.get('announcement') ?? '').trim(),
+      instructions: String(values.get('instructions') ?? '').trim(), delayMinutes: delay ? Number(delay) : null }))
+  }
+  const href = slug && display?.enabled ? '/waiting/' + encodeURIComponent(slug) + '/' + encodeURIComponent(lane.id) : undefined
+
+  return <details className="queue-display-settings">
+    <summary>Waiting room display</summary>
+    <form className="queue-form mt-3" key={JSON.stringify(display)} onSubmit={event => void save(event)} onChange={() => setSaved(false)}>
+      <label className="queue-toggle"><input type="checkbox" name="enabled" defaultChecked={display?.enabled} /> Enable public display</label>
+      <Field label="Announcement"><textarea className="ui-input" name="announcement" rows={2} maxLength={200} defaultValue={display?.announcement} /></Field>
+      <Field label="Visitor instructions"><textarea className="ui-input" name="instructions" rows={2} maxLength={280} defaultValue={display?.instructions} /></Field>
+      <Field label="Expected delay in minutes (optional)">
+        <input className="ui-input" name="delay" type="number" min={1} max={180} defaultValue={display?.delayMinutes ?? ''} />
+      </Field>
+      <div className="queue-actions">
+        <Button type="submit" disabled={busy}>Save display settings</Button>
+        {href && <a className="text-link" href={href} target="_blank" rel="noopener noreferrer">Open public waiting display</a>}
+      </div>
+      {saved && <p role="status" className="muted">Display settings saved.</p>}
+    </form>
+  </details>
+}
+
+function LanePanel({ data, lane, path, slug, busy, reload, submit }: {
+  data: Dashboard; lane: Lane; path: string; slug?: string; busy: boolean; reload: () => void; submit: (command: Command) => Promise<boolean>
 }) {
   const [staffId, setStaffId] = useState(lane.staffId ?? '')
   const [view, setView] = useState<'active' | 'all'>('active')
@@ -345,10 +391,11 @@ function LanePanel({ data, lane, path, busy, reload, submit }: {
         </li>)}
       </ul>
     </details>}
+    <DisplayForm lane={lane} slug={slug} busy={busy} submit={submit} />
   </div>
 }
 
-export function QueueDashboard({ id }: { id: string }) {
+export function QueueDashboard({ id, slug, businessName }: { id: string; slug?: string; businessName?: string }) {
   const path = '/workspaces/' + encodeURIComponent(id) + '/queue'
   const heading = useId()
   const [data, setData] = useState<Dashboard>()
@@ -392,7 +439,7 @@ export function QueueDashboard({ id }: { id: string }) {
     } finally { setBusy(false) }
   }
 
-  return <section className="panel queue-ui" aria-labelledby={heading}>
+  return <><section className="panel queue-ui" aria-labelledby={heading}>
     <h2 id={heading} className="queue-heading">Hybrid queue</h2>
     <div className="queue-actions mt-2">
       {data && <Button type="button" disabled={busy} aria-expanded={creating} onClick={() => setCreating(value => !value)}>
@@ -408,51 +455,117 @@ export function QueueDashboard({ id }: { id: string }) {
       <Field label="Queue lane"><select className="ui-input" value={lane.id} onChange={event => setLaneId(event.target.value)}>
         {data.lanes.map(item => <option key={item.id} value={item.id}>{data.branches.find(branch => branch.id === item.branchId)?.name} · {item.name}</option>)}
       </select></Field>
-      <LanePanel key={lane.id} data={data} lane={lane} path={path} busy={busy} reload={reload} submit={submit} />
+      <LanePanel key={lane.id} data={data} lane={lane} path={path} slug={slug} busy={busy} reload={reload} submit={submit} />
     </div>}
   </section>
+    {slug && businessName && data && <QueueQr slug={slug} businessName={businessName}
+      lanes={data.lanes} branches={data.branches} services={data.services} />}
+  </>
 }
 
 export function QueuePass({ id }: { id: string }) {
   const [key, setKey] = useState(() => new URLSearchParams(location.hash.slice(1)).get('key') ?? '')
-  const [detail, setDetail] = useState<GuestPass>()
   const [feedback, setFeedback] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [revision, setRevision] = useState(0)
+  const [confirm, setConfirm] = useState(false)
+  const [busy, setBusy] = useState(false)
   const path = '/guest/queue/' + encodeURIComponent(id)
+  const { data: detail, error, loading, connection, refresh } = useQueueLive<GuestPass>(path, key, Boolean(key))
+
   useEffect(() => {
     function updateKey() {
       setKey(new URLSearchParams(location.hash.slice(1)).get('key') ?? '')
-      setDetail(undefined)
       setFeedback('')
+      setConfirm(false)
     }
     window.addEventListener('hashchange', updateKey)
     return () => window.removeEventListener('hashchange', updateKey)
   }, [])
-  useEffect(() => {
-    if (!key) return
-    const controller = new AbortController()
-    setLoading(true)
+
+  async function cancel() {
+    if (busy || !key || !detail?.canCancel) return
+    setBusy(true)
     setFeedback('')
-    void call<GuestPass>(path, { signal: controller.signal, headers: { 'X-Queue-Key': key } })
-      .then(result => { if (!controller.signal.aborted) setDetail(result) })
-      .catch((error: unknown) => { if (!controller.signal.aborted) { setDetail(undefined); setFeedback(queueError(error)) } })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
-    return () => controller.abort()
-  }, [path, key, revision])
+    try {
+      await write(path, { operation: 'cancel' }, 'POST', { 'X-Queue-Key': key })
+      setConfirm(false)
+      refresh()
+    } catch (error) { setFeedback(queueError(error)); refresh() }
+    finally { setBusy(false) }
+  }
 
   return <section className="panel queue-ui" aria-labelledby="queue-pass-heading">
     <h1 id="queue-pass-heading" className="queue-heading">Your queue pass</h1>
     {!key && <p className="muted mt-3">Open the complete private link from your queue confirmation.</p>}
     {key && loading && <p role="status" className="muted mt-3">Updating your queue pass…</p>}
-    {feedback && <p role="alert" className="queue-message mt-3">{feedback}</p>}
+    {(feedback || Boolean(error)) && <p role="alert" className="queue-message mt-3">{feedback || queueError(error)}</p>}
     {detail && key && <div className="queue-form mt-3">
       <p>{[detail.businessName, detail.branchName, detail.serviceName].filter(Boolean).join(' · ')}</p>
-      <div className="queue-lane-title"><p>Token <strong>{detail.token}</strong> · {detail.day}</p><span className="queue-state">{words(detail.status)}</span></div>
+      <div className="queue-lane-title" aria-live="polite"><p>Token <strong>{detail.token}</strong> · {detail.day}</p>
+        <span className="queue-state">{words(detail.status)}</span>
+      </div>
+      {detail.laneStatus && detail.laneStatus !== 'open' && <p className="queue-message">This queue is {words(detail.laneStatus)}.</p>}
+      {detail.status === 'called' && <p className="queue-message" role="status">Your token has been called.</p>}
       {detail.ahead !== undefined && detail.ahead !== null && detail.status === 'waiting' && <p>People ahead <strong>{detail.ahead}</strong></p>}
       {detail.status === 'waiting' && (detail.estimate ? <p>Estimated wait <strong>{detail.estimate.min}–{detail.estimate.max} minutes</strong></p> :
         <p className="muted">Wait estimate unavailable.</p>)}
+      <p>Now serving <strong>{detail.serving?.length ? detail.serving.join(', ') : 'No token'}</strong></p>
+      {detail.assignedStaffName && <p>Staff member <strong>{detail.assignedStaffName}</strong></p>}
+      {detail.appointmentAt != null && <p>Appointment <time dateTime={new Date(detail.appointmentAt).toISOString()}>
+        {new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(detail.appointmentAt)}</time></p>}
+      {detail.appointmentId && <a className="text-link"
+        href={'/appointment/' + encodeURIComponent(detail.appointmentId) + '#key=' + encodeURIComponent(key)}>View appointment details</a>}
+      {detail.status === 'waiting' && detail.ahead != null && detail.ahead <= 1 && !['closed','paused'].includes(detail.laneStatus ?? '') &&
+        <p role="status">Your turn is approaching.</p>}
+      {connection === 'fallback' && <p className="muted">Live connection interrupted. Queue status refreshes periodically.</p>}
+      {detail.canCancel && !confirm && <div><Button type="button" disabled={busy} onClick={() => setConfirm(true)}>Leave queue</Button></div>}
+      {detail.canCancel && confirm && <div className="queue-message">
+        <p>Cancel your token and leave this queue?</p>
+        <div className="queue-actions mt-2">
+          <Button type="button" disabled={busy} onClick={() => void cancel()}>Confirm leaving queue</Button>
+          <Button type="button" disabled={busy} onClick={() => setConfirm(false)}>Keep token</Button>
+        </div>
+      </div>}
     </div>}
-    {key && <div className="mt-3"><Button type="button" disabled={loading} onClick={() => setRevision(value => value + 1)}>Refresh queue pass</Button></div>}
+    {key && <div className="mt-3"><Button type="button" disabled={loading || busy} onClick={() => { setFeedback(''); refresh() }}>Refresh queue pass</Button></div>}
+  </section>
+}
+
+function DisplayTokens({ title, tokens, empty }: { title: string; tokens: number[]; empty: string }) {
+  return <div className="waiting-card">
+    <h2>{title}</h2>
+    {tokens.length > 0 ? <ul className="waiting-tokens" aria-label={title}>
+      {tokens.map(token => <li key={token}>{token}</li>)}
+    </ul> : <p className="muted">{empty}</p>}
+  </div>
+}
+
+export function WaitingDisplay({ slug, laneId }: { slug: string; laneId: string }) {
+  const path = '/public/' + encodeURIComponent(slug) + '/waiting/' + encodeURIComponent(laneId)
+  const { data, error, loading, connection, refresh } = useQueueLive<WaitingSnapshot>(path)
+  return <section className="panel queue-ui waiting-display" aria-labelledby="waiting-heading">
+    <header className="waiting-heading">
+      <div>
+        <h1 id="waiting-heading" className="queue-heading">{data?.businessName || 'Waiting room'}</h1>
+        {data?.branchName && <p className="muted">{data.branchName}</p>}
+      </div>
+      {data?.laneStatus && <p className="queue-state waiting-state">{words(data.laneStatus)}</p>}
+    </header>
+    {loading && <p role="status" className="muted mt-3">Loading waiting room…</p>}
+    {Boolean(error) && <p role="alert" className="queue-message mt-3">{queueError(error)}</p>}
+    {data && <div className="queue-form mt-3">
+      <div className="waiting-grid" aria-live="polite">
+        <DisplayTokens title="Now serving" tokens={data.serving} empty="No token is being served." />
+        <DisplayTokens title="Waiting tokens" tokens={data.upcoming} empty="No tokens are waiting." />
+      </div>
+      {(data.announcement || data.instructions || data.delayMinutes != null) && <div className="waiting-message">
+        {data.announcement && <p><strong>{data.announcement}</strong></p>}
+        {data.delayMinutes != null && <p>Reported delay <strong>{data.delayMinutes} minutes</strong></p>}
+        {data.instructions && <p>{data.instructions}</p>}
+      </div>}
+    </div>}
+    <div className="queue-actions mt-3">
+      <Button type="button" disabled={loading} onClick={refresh}>Refresh waiting display</Button>
+      {connection === 'fallback' && !error && <p className="muted">Reconnecting to live updates…</p>}
+    </div>
   </section>
 }

@@ -1,16 +1,19 @@
-import worker from '../../src/infrastructure/cloudflare/worker'
+import worker, { QueueInvalidationRoom } from '../../src/infrastructure/cloudflare/worker'
+
+export { QueueInvalidationRoom }
 
 interface Env {
   DB: D1Database
   APP_MODE: 'local'
   APP_ORIGIN: string
   WEBAUTHN_RP_ID: string
+  QUEUE_ROOMS: DurableObjectNamespace<QueueInvalidationRoom>
 }
 
 export default {
-  async fetch(request: Parameters<typeof worker.fetch>[0], env: Env) {
+  async fetch(request: Parameters<typeof worker.fetch>[0], env: Env, context: ExecutionContext) {
     const url = new URL(request.url)
-    if (url.pathname !== '/api/_phase2-controls') return worker.fetch(request, env)
+    if (url.pathname !== '/api/_phase2-controls') return worker.fetch(request, env, context)
     if (env.APP_MODE !== 'local' || env.APP_ORIGIN !== 'http://localhost:8793' ||
         url.origin !== env.APP_ORIGIN || request.method !== 'POST' || request.headers.get('Origin') !== env.APP_ORIGIN) {
       return new Response(null, { status: 404 })
@@ -30,6 +33,11 @@ export default {
       suspendBusiness: "UPDATE businesses SET status='suspended' WHERE id=?",
       enableBusiness: "UPDATE businesses SET status='active' WHERE id=?",
       addBranch: "INSERT INTO branches (business_id,id,display_name) VALUES(?,'second','Second branch')",
+      alignSyntheticArrival: `UPDATE appointments SET
+        occupied_from=occupied_from-starts_at+${now}+120000,occupied_to=occupied_to-starts_at+${now}+120000,
+        ends_at=ends_at-starts_at+${now}+120000,starts_at=${now}+120000,
+        local_day=date('now','+2 minutes'),version=version+1
+        WHERE id=? AND status='confirmed' AND business_id IN(SELECT id FROM businesses WHERE slug LIKE 'synthetic-%')`,
     }
     if (payload.action === 'inspectOnboarding') {
       const out = await env.DB.prepare(`SELECT

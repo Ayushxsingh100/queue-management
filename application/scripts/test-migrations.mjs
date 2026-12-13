@@ -84,6 +84,13 @@ try {
   assert.deepEqual(select("SELECT branch_id FROM operation_defaults WHERE business_id='upgrade-tenant'"), [{branch_id:'main'}])
   assert.deepEqual(select('PRAGMA foreign_key_check'), [])
   console.log('Local D1 v6 to v8 upgrade retained the default branch and passed foreign_key_check.')
+  const waitingDisplay = '0009_waiting_display.sql'
+  copyFileSync(join('migrations',waitingDisplay),join(migrations,waitingDisplay))
+  console.log(run(['migrations','apply','DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 9)
+  assert.equal(select('SELECT count(*) AS count FROM queue_waiting_displays')[0].count,0)
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  console.log('Local D1 v8 to v9 upgrade left public displays disabled and passed foreign_key_check.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

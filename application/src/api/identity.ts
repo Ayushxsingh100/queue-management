@@ -11,7 +11,8 @@ import { onboard, publicSlug, readPublic, readWorkspace, saveProfile, workspaceG
 import { bookingDetails, catalog, changeBooking, createBooking, guestScope, listBookings, publishedBusiness, publicSlots, rescheduleBooking } from '../business/booking'
 import { and } from '../identity/authority'
 import { availability } from '../business/availability'
-import { changeQueue, checkIn, queuePass, queueSnapshot, walkIn, walkInCatalog } from '../business/queue'
+import { cancelWalkIn, changeQueue, checkIn, queuePass, queueSnapshot, walkIn, walkInCatalog, type QueueNotifier } from '../business/queue'
+import { publicWaiting, setDisplay } from '../business/waiting-display'
 import { changeOperations, listOperations } from '../business/operations'
 import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
@@ -34,7 +35,8 @@ function identifier(value: string | undefined): string {
   return value
 }
 
-export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | undefined, diagnostic: DiagnosticSink) {
+export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | undefined, diagnostic: DiagnosticSink,
+  notifyQueue?: QueueNotifier) {
   const app = new Hono<ApiEnv>().basePath('/api/v2')
   // This composition is created per request. No tenant or principal is shared between requests.
   const store = new Store(db)
@@ -216,7 +218,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     const appointmentId=identifier(c.req.param('id')), key=c.req.header('X-Booking-Key')
     const data=await input(c)
     if(data.operation==='check-in') return c.json(await checkIn(store,{appointmentId},
-      c.req.header('Idempotency-Key') ?? '',key))
+      c.req.header('Idempotency-Key') ?? '',key,undefined,notifyQueue))
     const scope=await guestScope(appointmentId,key)
     return c.json(data.operation==='reschedule' ? await rescheduleBooking(store,scope,data) : await changeBooking(store,scope,data.operation))
   })
@@ -232,18 +234,31 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   })
   app.get('/workspaces/:id/queue', async c =>
     c.json(await queueSnapshot(store,identifier(c.req.param('id')),await requireSession(c),c.req.query('lane'))))
-  app.post('/workspaces/:id/queue', async c =>
-    c.json(await changeQueue(store,identifier(c.req.param('id')),await requireSession(c),
-      await input(c),c.req.header('Idempotency-Key') ?? '')))
+  app.post('/workspaces/:id/queue', async c => {
+    const session=await requireSession(c), business=identifier(c.req.param('id')), data=await input(c)
+    if(data.operation==='display') {
+      const lane=identifier(typeof data.laneId==='string' ? data.laneId : undefined)
+      await setDisplay(store,business,session,data)
+      notifyQueue?.(business,[lane])
+      return c.json({id:lane})
+    }
+    return c.json(await changeQueue(store,business,session,data,c.req.header('Idempotency-Key') ?? '',notifyQueue))
+  })
   app.get('/public/:slug/walk-in', async c =>
     c.json(await walkInCatalog(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))))))
   app.post('/public/:slug/walk-in', async c => {
     const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
     await abuseBudget(store,'public-walk-in',business,80)
-    return c.json(await walkIn(store,business,await input(c),c.req.header('Idempotency-Key') ?? ''),201)
+    return c.json(await walkIn(store,business,await input(c),c.req.header('Idempotency-Key') ?? '',undefined,notifyQueue),201)
   })
   app.get('/guest/queue/:id', async c =>
     c.json(await queuePass(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key'))))
+  app.post('/guest/queue/:id', async c => {
+    if((await input(c)).operation!=='cancel') throw new Rejected(400,'invalid_operation_details')
+    return c.json(await cancelWalkIn(store,identifier(c.req.param('id')),c.req.header('X-Queue-Key'),notifyQueue))
+  })
+  app.get('/public/:slug/waiting/:lane', async c =>
+    c.json(await publicWaiting(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))),identifier(c.req.param('lane')))))
   app.notFound(c => errorResponse(c, new Rejected(404, 'route_unavailable')))
   app.onError((error, c) => {
     if (error instanceof Rejected) return errorResponse(c, error)

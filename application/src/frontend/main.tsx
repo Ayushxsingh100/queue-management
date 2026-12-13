@@ -3,6 +3,7 @@ import { Component, StrictMode, useEffect, useState, type ReactNode } from 'reac
 import { createRoot } from 'react-dom/client'
 import { Button, Input, PreferencesDialog } from './components'
 import { LocalWorkspaceLink, PhaseTwo } from './phase2'
+import { registerQueueOffline } from './queue-pwa'
 import './style.css'
 
 type Theme = 'system' | 'light' | 'dark'
@@ -144,5 +145,6 @@ function Shell() {
 
 const root = document.getElementById('root')
 if (!root) throw new Error('Application root missing')
-const phaseTwoPath = /^\/(auth|workspace|profile|appointment|queue-pass)(\/|$)/.test(location.pathname)
+const phaseTwoPath = /^\/(auth|workspace|profile|appointment|queue-pass|waiting)(\/|$)/.test(location.pathname)
+registerQueueOffline()
 createRoot(root).render(<StrictMode><ShellBoundary>{phaseTwoPath ? <PhaseTwo brand={brand} /> : <Shell />}</ShellBoundary></StrictMode>)

@@ -1,12 +1,12 @@
 import { expect, test } from '@playwright/test'
-import { body, device, get, onboard, origin, post, profile, put, signup, uniqueSlug } from './helpers'
+import { body, device, get, measure, onboard, origin, post, profile, put, signup, state, uniqueSlug } from './helpers'
 
 const week = Array.from({ length: 7 }, (_, weekday) => ({ weekday, startMinute: 0, endMinute: 1440 }))
 const visitorName = 'Synthetic queue visitor'
 const laneName = 'Reception queue'
 const secret = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')
 
-test('walk-in registration, private queue pass and an independent manager claim race', async ({ browser }) => {
+test('hybrid queue, private live pass, opt-in waiting display and guest check-in', async ({ browser }) => {
   const owner = await device(browser, 'queue-owner')
   const visitor = await browser.newContext({ baseURL: origin })
   const stranger = await browser.newContext({ baseURL: origin })
@@ -42,6 +42,7 @@ test('walk-in registration, private queue pass and an independent manager claim 
     }
 
     const staffPage = owner.page
+    staffPage.setDefaultTimeout(10_000)
     await staffPage.goto('/workspace')
     await staffPage.getByRole('button', { name: /^(Queue|Hybrid queue)$/i }).click()
     const dashboard = staffPage.getByRole('region', { name: 'Hybrid queue' })
@@ -59,15 +60,44 @@ test('walk-in registration, private queue pass and an independent manager claim 
     const laneSelect = dashboard.getByRole('combobox', { name: 'Queue lane', exact: true })
     await expect(laneSelect).toBeVisible()
     const laneId = await laneSelect.inputValue()
+    const displayPath = '/public/' + slug + '/waiting/' + laneId
+    expect((await get(stranger.request, displayPath)).status()).toBe(404)
+    await dashboard.getByText('Waiting room display', { exact: true }).click()
+    await dashboard.getByLabel('Enable public display').check()
+    await dashboard.getByLabel('Announcement', { exact: true }).fill('Reception is open')
+    await dashboard.getByRole('button', { name: 'Save display settings' }).click()
+    await expect(dashboard.getByRole('link', { name: 'Open public waiting display' })).toBeVisible()
+    const board = await stranger.newPage()
+    const boardSocket = board.waitForEvent('websocket', { predicate: socket => socket.url().endsWith(displayPath + '/live') })
+    await board.goto('/waiting/' + slug + '/' + laneId)
+    const boardLive = await boardSocket
+    await expect(board.getByText('Reception is open', { exact: true })).toBeVisible()
+
+    const qr = staffPage.getByRole('region', { name: 'Business QR codes' })
+    await qr.getByLabel('Destination').selectOption('walk-in')
+    await qr.getByRole('combobox', { name: 'Branch', exact: true }).selectOption(branchId)
+    await qr.getByRole('combobox', { name: 'Service', exact: true }).selectOption(serviceId)
+    const qrLink = qr.getByRole('link')
+    const visitorLink = await qrLink.getAttribute('href')
+    expect(visitorLink).toBe(origin + '/profile/' + slug + '?mode=walk-in&branch=' + branchId + '&service=' + serviceId)
+    const [qrFile] = await Promise.all([staffPage.waitForEvent('download'), qr.getByRole('button', { name: 'Download QR code' }).click()])
+    expect(qrFile.suggestedFilename()).toBe('business-qr.svg')
+    expect(await qrFile.failure()).toBeNull()
 
     const visitorPage = await visitor.newPage()
-    await visitorPage.goto('/profile/' + slug)
+    visitorPage.setDefaultTimeout(10_000)
+    if (!visitorLink) throw new Error('Public QR target missing')
+    await visitorPage.goto(visitorLink)
     const walkIn = visitorPage.getByRole('region', { name: 'Join a walk-in queue' })
     await expect(walkIn).toBeVisible()
-    await walkIn.getByLabel('Walk-in lane').selectOption(laneId)
-    await walkIn.getByLabel('Walk-in service').selectOption(serviceId)
+    await expect(walkIn.getByLabel('Walk-in lane')).toHaveValue(laneId)
+    await expect(walkIn.getByLabel('Walk-in service')).toHaveValue(serviceId)
     await walkIn.getByLabel('Visitor name').fill(visitorName)
-    await walkIn.getByRole('button', { name: 'Join walk-in queue' }).click()
+    const [walkInWrite] = await Promise.all([
+      visitorPage.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/walk-in')),
+      walkIn.getByRole('button', { name: 'Join walk-in queue' }).click(),
+    ])
+    measure('local walk-in admission', walkInWrite)
     const passLink = walkIn.getByRole('link', { name: 'Open private queue pass' })
     await expect(passLink).toBeVisible()
     const href = await passLink.getAttribute('href')
@@ -79,19 +109,34 @@ test('walk-in registration, private queue pass and an independent manager claim 
     const strangerQueue = await get(stranger.request, queue)
     expect([401, 403, 404]).toContain(strangerQueue.status())
 
+    const privateLive = visitorPage.waitForEvent('websocket', { predicate: socket => socket.url().endsWith(passPath + '/live') })
     await passLink.click()
+    const passSocket = await privateLive
+    expect(new URL(passSocket.url()).search).toBe('')
     const pass = visitorPage.getByRole('region', { name: 'Your queue pass' })
     await expect(pass.getByText('waiting', { exact: true })).toBeVisible()
     await expect(pass.getByText(visitorName, { exact: true })).toHaveCount(0)
+    await expect(board.getByRole('list', { name: 'Waiting tokens' }).getByText('1', { exact: true })).toBeVisible()
+    await expect(board.getByText(visitorName, { exact: true })).toHaveCount(0)
+    await expect(board.getByText('Local queue operator', { exact: true })).toHaveCount(0)
+    const displaySample = await get(stranger.request,displayPath)
+    measure('local public board snapshot', displaySample)
+    const projection = await body<Record<string, unknown>>(displaySample)
+    expect(Object.keys(projection).sort()).toEqual(['announcement','branchName','businessName','day','epoch','instructions','laneStatus','serving','upcoming','version'])
 
     await dashboard.getByRole('button', { name: 'Refresh queue', exact: true }).click()
     const entry = dashboard.getByRole('listitem').filter({ hasText: visitorName })
     await expect(entry.getByText('waiting', { exact: true })).toBeVisible()
-    const snapshot = await body<{ lanes: { id: string; version: number }[] }>(await get(owner.request, queue))
+    const dashboardSample = await get(owner.request,queue)
+    measure('local manager queue snapshot', dashboardSample)
+    const snapshot = await body<{ lanes: { id: string; version: number }[] }>(dashboardSample)
     const version = snapshot.lanes.find(lane => lane.id === laneId)?.version
     if (!version) throw new Error('The queue revision was missing')
 
     // Distinct browser contexts use separate connections and the same legitimate manager session.
+    const validHint = ({ payload }: { payload: string | Buffer }) => typeof payload === 'string' && payload.includes('"kind":"invalidate"')
+    const updating = passSocket.waitForEvent('framereceived', { predicate: validHint, timeout: 8_000 })
+    const boardUpdate = boardLive.waitForEvent('framereceived', { predicate: validHint, timeout: 8_000 })
     const secondManager = await browser.newContext({ baseURL: origin, storageState: await owner.context.storageState() })
     try {
       const results = await Promise.all([owner.request, secondManager.request].map(request => post(request, queue,
@@ -101,16 +146,24 @@ test('walk-in registration, private queue pass and an independent manager claim 
       expect(statuses.filter(status => status >= 200 && status < 300)).toHaveLength(1)
       expect(statuses).toContain(409)
     } finally { await secondManager.close() }
+    for(const frame of await Promise.all([updating,boardUpdate])) {
+      const message = JSON.parse(String(frame.payload)) as { kind: string; cursor: Record<string, unknown> }
+      expect(Object.keys(message).sort()).toEqual(['cursor','kind'])
+      expect(Object.keys(message.cursor).sort()).toEqual(['eventVersion','restoreEpoch'])
+    }
+    await expect(board.getByRole('list', { name: 'Now serving' }).getByText('1', { exact: true })).toBeVisible()
+    await expect(pass.getByText('called', { exact: true })).toBeVisible()
+    if (process.env.QUEUE_CAPTURE_REVIEW === '1') {
+      await board.screenshot({ path: '../engineering/autonomous/waiting-display-preview.png', animations: 'disabled' })
+    }
 
     await dashboard.getByRole('button', { name: 'Refresh queue', exact: true }).click()
     await expect(entry.getByText('called', { exact: true })).toBeVisible()
     await entry.getByRole('button', { name: 'Start service' }).click()
     await expect(entry.getByText('serving', { exact: true })).toBeVisible()
-    await pass.getByRole('button', { name: 'Refresh queue pass' }).click()
     await expect(pass.getByText('serving', { exact: true })).toBeVisible()
     await entry.getByRole('button', { name: 'Complete', exact: true }).click()
     await expect(entry).toHaveCount(0)
-    await pass.getByRole('button', { name: 'Refresh queue pass' }).click()
     await expect(pass.getByText('completed', { exact: true })).toBeVisible()
 
     const booking = '/public/' + slug + '/booking'
@@ -127,7 +180,15 @@ test('walk-in registration, private queue pass and an independent manager claim 
     }, { 'Idempotency-Key': crypto.randomUUID() }), 201)
     const staffBooking = workspace + '/appointments/' + appointmentId
     expect((await post(owner.request, staffBooking, { operation: 'confirm' })).status()).toBe(200)
+    // Real booking uses a 15-minute grid. The local fixture moves this synthetic appointment
+    // inside the call window so the browser can exercise the full service lifecycle without waiting.
+    await state(owner.request,'alignSyntheticArrival',appointmentId)
     const checkIn = '/guest/appointments/' + appointmentId
+    const privateBooking = await visitor.newPage()
+    await privateBooking.goto('/appointment/' + appointmentId)
+    await privateBooking.evaluate(key => { location.hash = 'key=' + key }, guestKey)
+    await privateBooking.getByRole('button', { name: 'Show private check-in QR' }).click()
+    await expect(privateBooking.getByRole('img', { name: 'Appointment check-in QR code' })).toBeVisible()
     const checkInHeaders = { 'X-Booking-Key': guestKey, 'Idempotency-Key': crypto.randomUUID() }
     const checkIns = await Promise.all([visitor.request, stranger.request].map(async request => body<{ id: string; token: number }>(
       await post(request, checkIn, { operation: 'check-in' }, checkInHeaders),
@@ -151,7 +212,37 @@ test('walk-in registration, private queue pass and an independent manager claim 
     await appointmentPass.goto('/queue-pass/' + duplicate.id)
     await appointmentPass.evaluate(key => { location.hash = 'key=' + key }, guestKey)
     await expect(appointmentPass.getByRole('region', { name: 'Your queue pass' }).getByText('waiting', { exact: true })).toBeVisible()
+    await expect(appointmentPass.getByRole('link', { name: 'View appointment details' })).toBeVisible()
+    await appointmentPass.setViewportSize({width:390,height:844})
+    await expect.poll(() => appointmentPass.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+    const passSample = await visitor.request.get('/api/v2/guest/queue/' + duplicate.id, {headers:{'X-Queue-Key':guestKey}})
+    measure('local private queue snapshot', passSample)
+    expect(passSample.status()).toBe(200)
+
+    await visitor.setOffline(true)
+    try {
+      await dashboard.getByRole('button', { name: 'Pause lane' }).click()
+      await expect(board.getByText('paused', { exact: true })).toBeVisible()
+    } finally { await visitor.setOffline(false) }
+    await expect(appointmentPass.getByText('This queue is paused.', { exact: true })).toBeVisible()
+    await dashboard.getByRole('button', { name: 'Resume lane' }).click()
+    await expect(board.getByText('open', { exact: true })).toBeVisible()
+    await dashboard.getByRole('button', { name: 'Call next visitor' }).click()
+    await expect(appointmentEntry.getByText('called', { exact: true })).toBeVisible()
+    await appointmentEntry.getByRole('button', { name: 'Start service' }).click()
+    await expect(appointmentEntry.getByText('serving', { exact: true })).toBeVisible()
+    await appointmentEntry.getByRole('button', { name: 'Complete', exact: true }).click()
+    await expect(appointmentPass.getByText('completed', { exact: true })).toBeVisible()
+    const servedBooking = await body<{ status: string }>(await visitor.request.get('/api/v2' + checkIn, {
+      headers: { 'X-Booking-Key': guestKey },
+    }))
+    expect(servedBooking.status).toBe('completed')
+
+    await dashboard.getByLabel('Enable public display').uncheck()
+    await dashboard.getByRole('button', { name: 'Save display settings' }).click()
+    await expect(board.getByRole('alert')).toContainText('unavailable')
+    expect((await get(stranger.request,displayPath)).status()).toBe(404)
   } finally {
-    await Promise.all([owner.context.close(), visitor.close(), stranger.close()])
+    await Promise.allSettled([owner.context.close(), visitor.close(), stranger.close()])
   }
 })

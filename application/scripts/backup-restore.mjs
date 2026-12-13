@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { constants, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -35,21 +35,36 @@ const snapshot = new DatabaseSync(backup,{readOnly:true})
 let baseline
 try { checks(snapshot); baseline=counts(snapshot) } finally { snapshot.close() }
 const expected = hash(backup)
-copyFileSync(backup,restored)
-assert.equal(hash(restored),expected)
-const target = new DatabaseSync(restored)
+const workDirectory = mkdtempSync(join(dirname(restored), '.restore-'))
+const candidate = join(workDirectory, 'quarantine.sqlite')
 try {
-  target.exec('PRAGMA foreign_keys=ON')
-  const version=target.prepare("SELECT version FROM foundation_config WHERE key='schema_version'").get().version
-  const directory=new URL('../migrations/',import.meta.url)
-  const pending=readdirSync(directory).filter(name=>/^\d{4}_[a-z0-9_]+\.sql$/.test(name)&&Number(name.slice(0,4))>version).sort()
-  target.exec('BEGIN IMMEDIATE')
+  copyFileSync(backup,candidate,constants.COPYFILE_EXCL)
+  assert.equal(hash(candidate),expected)
+  const target = new DatabaseSync(candidate)
+  let appliedMigrations
   try {
-    for(const name of pending)target.exec(readFileSync(new URL(name,directory),'utf8'))
-    target.prepare('UPDATE queue_lanes SET epoch=?,version=version+1').run(randomUUID())
-    target.exec('COMMIT')
-  } catch(error) {target.exec('ROLLBACK');throw error}
-  checks(target)
-  assert.deepEqual(counts(target),baseline)
-  console.log(JSON.stringify({backupSha256:expected,tables:baseline,appliedMigrations:pending.length,integrity:'ok',epochRotated:true}))
-} finally {target.close()}
+    target.exec('PRAGMA foreign_keys=ON')
+    const version=target.prepare("SELECT version FROM foundation_config WHERE key='schema_version'").get().version
+    const directory=new URL('../migrations/',import.meta.url)
+    const pending=readdirSync(directory).filter(name=>/^\d{4}_[a-z0-9_]+\.sql$/.test(name)&&Number(name.slice(0,4))>version).sort()
+    target.exec('BEGIN IMMEDIATE')
+    try {
+      for(const name of pending)target.exec(readFileSync(new URL(name,directory),'utf8'))
+      const epoch = randomUUID()
+      const now = Date.now()
+      target.prepare('INSERT INTO restore_quarantine VALUES (1,?,?,?)').run(epoch,expected,now)
+      target.prepare('UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL').run(now)
+      target.prepare('UPDATE recovery_credentials SET revoked_at=? WHERE revoked_at IS NULL').run(now)
+      target.prepare('UPDATE webauthn_challenges SET claimed_at=? WHERE claimed_at IS NULL').run(now)
+      target.prepare('UPDATE invitations SET revoked_at=? WHERE revoked_at IS NULL AND consumed_at IS NULL').run(now)
+      target.prepare('UPDATE account_profiles SET recovery_epoch=recovery_epoch+1').run()
+      target.prepare('UPDATE queue_lanes SET epoch=?,version=version+1').run(epoch)
+      target.exec('COMMIT')
+    } catch(error) {target.exec('ROLLBACK');throw error}
+    checks(target)
+    assert.deepEqual(counts(target),baseline)
+    appliedMigrations = pending.length
+  } finally {target.close()}
+  copyFileSync(candidate,restored,constants.COPYFILE_EXCL)
+  console.log(JSON.stringify({backupSha256:expected,tables:baseline,appliedMigrations,integrity:'ok',epochRotated:true,quarantined:true}))
+} finally {rmSync(workDirectory,{recursive:true,force:true})}

@@ -18,12 +18,15 @@ interface Bindings {
 }
 
 export default {
-  fetch(request, env, context) {
+  async fetch(request, env, context) {
     try {
       const config = parseConfig(env.APP_MODE, env.APP_ORIGIN)
       if (config.mode === 'test') throw new Error('Unsupported production mode')
       const path = new URL(request.url).pathname
       if (path === '/api/v2' || path.startsWith('/api/v2/')) {
+        if (await env.DB.prepare('SELECT id FROM restore_quarantine WHERE id=1').first()) {
+          return Response.json({ error: { code: 'restore_quarantined' } }, { status: 503, headers: securityHeaders })
+        }
         const identity=loopbackConfig(config.mode, config.origin, env.WEBAUTHN_RP_ID)
         if (isQueueLivePath(path)) return openQueueLive(request,{db:env.DB,rooms:env.QUEUE_ROOMS,config:identity,context})
         return createIdentityApi(env.DB,identity,standardDiagnostics,

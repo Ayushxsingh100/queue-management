@@ -226,6 +226,10 @@ test('synthetic backup verifies an isolated restore, history preservation, upgra
     INSERT INTO credentials(id,user_id,public_key,created_at) VALUES('synthetic-credential','synthetic-account',x'00',0);
     INSERT INTO sessions(token_digest,user_id,created_at,expires_at) VALUES
       ('synthetic-test-digest','synthetic-account',0,1);
+    INSERT INTO recovery_credentials(secret_digest,user_id,issued_at,expires_at) VALUES
+      ('synthetic-recovery-digest','synthetic-account',0,9999999999999);
+    INSERT INTO webauthn_challenges(id,kind,challenge,origin,rp_id,user_id,expires_at)
+      VALUES('old-challenge','recover','synthetic-challenge','http://localhost','localhost','synthetic-account',9999999999999);
     INSERT INTO security_events VALUES('restore-event','synthetic-account','alpha',NULL,'synthetic.restore',0);`)
   db.prepare(queueInsert).get(...entry('restore-visitor'))
   db.prepare(`INSERT INTO appointments VALUES('alpha','backup-booking','main','service','shared',0,1800000,0,1800000,
@@ -236,6 +240,7 @@ test('synthetic backup verifies an isolated restore, history preservation, upgra
   assert.equal(result.status,0,result.stderr)
   const proof=JSON.parse(result.stdout)
   assert.equal(proof.integrity,'ok')
+  assert.equal(proof.quarantined,true)
   assert.ok(proof.appliedMigrations>=4)
   assert.equal(proof.tables.sessions,1)
   assert.equal(proof.tables.credentials,1)
@@ -243,6 +248,11 @@ test('synthetic backup verifies an isolated restore, history preservation, upgra
   assert.equal(proof.tables.security_events,1)
   const replica=new DatabaseSync(restored,{readOnly:true})
   try {
+    assert.equal(replica.prepare('SELECT snapshot_sha256 FROM restore_quarantine WHERE id=1').get().snapshot_sha256,proof.backupSha256)
+    assert.ok(replica.prepare('SELECT revoked_at FROM sessions').get().revoked_at>0)
+    assert.ok(replica.prepare('SELECT revoked_at FROM recovery_credentials').get().revoked_at>0)
+    assert.ok(replica.prepare('SELECT claimed_at FROM webauthn_challenges').get().claimed_at>0)
+    assert.equal(replica.prepare('SELECT recovery_epoch FROM account_profiles').get().recovery_epoch,1)
     assert.notEqual(replica.prepare("SELECT epoch FROM queue_lanes WHERE business_id='alpha' AND id='front'").get().epoch,'epoch-alpha-front')
     assert.equal(replica.prepare("SELECT status FROM queue_entries WHERE id='restore-visitor'").get().status,'waiting')
   } finally {replica.close()}

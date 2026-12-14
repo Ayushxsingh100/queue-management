@@ -15,11 +15,11 @@ export default defineConfig({
   webServer: [
     ...(!isIntegration ? [{
       command: 'node scripts/test-worker.mjs production', url: 'http://127.0.0.1:8791/api/health',
-      timeout: 90_000, reuseExistingServer: false,
+      timeout: 180_000, reuseExistingServer: false,
     }] : []),
     ...(!isBrowser ? [{
       command: 'node scripts/test-worker.mjs harness', url: 'http://127.0.0.1:8792/api/health',
-      timeout: 90_000, reuseExistingServer: false,
+      timeout: 180_000, reuseExistingServer: false,
     }] : []),
   ],
 })

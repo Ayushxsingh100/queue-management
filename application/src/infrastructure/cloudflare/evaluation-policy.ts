@@ -1,10 +1,12 @@
-import { approvedChallenge, createTurnstileVerifier, isCloudflareTurnstileTestKey } from '../../api/hosted-admission'
+import { approvedChallenge, createTurnstileVerifier, isCloudflareTurnstileTestKey, isCloudflareTurnstileTestSiteKey } from '../../api/hosted-admission'
 import { type AdmissionVerifier } from '../../api/public-admission'
 import { and, DB_NOW, requireFresh, sessionGuard, type Session } from '../../identity/authority'
-import { digest, validSecret } from '../../identity/protocol'
+import { digest, randomSecret, validSecret } from '../../identity/protocol'
 import { query, Store } from '../../persistence/d1/store'
 import { runLocalScheduler, systemJobCapabilities } from '../../business/local-system-jobs'
 import type { QueueInvalidationRoom } from './queue-room'
+
+export type EvaluationRole = 'operator' | 'tester' | 'customer'
 
 export interface EvaluationBindings {
   APP_MODE?: string
@@ -16,6 +18,8 @@ export interface EvaluationBindings {
   WEBAUTHN_RP_ID?: string
   EVALUATION_MAX_BUSINESSES?: string
   EVALUATION_SCHEDULER_ENABLED?: string
+  EVALUATION_WS_ROOM_RATE_LIMIT?: string
+  TURNSTILE_SITE_KEY?: string
   TURNSTILE_SECRET_KEY?: string
   EVALUATION_ACCESS_SECRET?: string
   EVALUATION_BOOTSTRAP_DIGEST?: string
@@ -31,20 +35,34 @@ export interface EvaluationPolicy {
   allowedHost: string
   maxBusinesses: number
   schedulerEnabled: boolean
+  roomSocketRateLimit?: number
+  turnstileSiteKey: string
   turnstileSecret: string
   accessSecret: string
   bootstrapDigest?: string
   bootstrapExpiresAt?: number
 }
 
+export interface EvaluationGateSession {
+  sessionId: string
+  role: EvaluationRole
+  label: string
+  expiresAt: number
+}
+
 export class EvaluationPolicyError extends Error {
-  constructor(readonly status: 403 | 404 | 409 | 503, readonly code: string) {
+  constructor(readonly status: 400 | 401 | 403 | 404 | 409 | 503, readonly code: string) {
     super(code)
   }
 }
 
 const PRIVATE_OR_LOOPBACK_HOST =
   /^(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|\[::1\])$/i
+
+export const DEFAULT_EVALUATION_SESSION_TTL_MS = 12 * 60 * 60 * 1000
+export const MAX_EVALUATION_SESSION_TTL_MS = 12 * 60 * 60 * 1000
+export const EVALUATION_GATE_COOKIE = '__Host-queue_eval_gate'
+export const EVALUATION_SESSION_COOKIE = '__Host-queue_evaluation_session'
 
 export function isDisallowedEvaluationHost(hostname: string): boolean {
   const host = hostname.trim().toLowerCase()
@@ -57,8 +75,8 @@ export function isDisallowedEvaluationHost(hostname: string): boolean {
 
 export function parseEvaluationConfig(env: Partial<EvaluationBindings>): EvaluationPolicy {
   if (env.APP_MODE !== 'evaluation') throw new EvaluationPolicyError(503, 'evaluation_mode_required')
-  if (env.EVALUATION_ENABLED !== 'true') throw new EvaluationPolicyError(503, 'evaluation_disabled')
   if (env.EVALUATION_SUSPENDED === 'true') throw new EvaluationPolicyError(503, 'evaluation_suspended')
+  if (env.EVALUATION_ENABLED !== 'true') throw new EvaluationPolicyError(503, 'evaluation_disabled')
   if (env.EVALUATION_ACCESS_MODE !== 'closed') throw new EvaluationPolicyError(503, 'evaluation_closed_mode_required')
   if (!env.DB || !env.QUEUE_ROOMS) throw new EvaluationPolicyError(503, 'evaluation_bindings_missing')
 
@@ -91,6 +109,14 @@ export function parseEvaluationConfig(env: Partial<EvaluationBindings>): Evaluat
     throw new EvaluationPolicyError(503, 'evaluation_business_cap_invalid')
   }
 
+  const turnstileSiteKey = (env.TURNSTILE_SITE_KEY ?? '').trim()
+  if (turnstileSiteKey.length < 12 ||
+      /placeholder/i.test(turnstileSiteKey) ||
+      /[\p{Cc}\p{Cf}\s]/u.test(turnstileSiteKey) ||
+      isCloudflareTurnstileTestSiteKey(turnstileSiteKey)) {
+    throw new EvaluationPolicyError(503, 'evaluation_turnstile_site_key_invalid')
+  }
+
   const turnstileSecret = (env.TURNSTILE_SECRET_KEY ?? '').trim()
   if (turnstileSecret.length < 16 ||
       /placeholder/i.test(turnstileSecret) ||
@@ -102,6 +128,15 @@ export function parseEvaluationConfig(env: Partial<EvaluationBindings>): Evaluat
   const accessSecret = (env.EVALUATION_ACCESS_SECRET ?? '').trim()
   if (accessSecret.length < 32 || /placeholder/i.test(accessSecret) || /[\p{Cc}\p{Cf}\s]/u.test(accessSecret)) {
     throw new EvaluationPolicyError(503, 'evaluation_access_secret_invalid')
+  }
+
+  let roomSocketRateLimit: number | undefined
+  if (env.EVALUATION_WS_ROOM_RATE_LIMIT !== undefined && env.EVALUATION_WS_ROOM_RATE_LIMIT !== '') {
+    const parsed = Number(env.EVALUATION_WS_ROOM_RATE_LIMIT)
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1000) {
+      throw new EvaluationPolicyError(503, 'evaluation_ws_rate_limit_invalid')
+    }
+    roomSocketRateLimit = parsed
   }
 
   let bootstrapDigest: string | undefined
@@ -120,6 +155,9 @@ export function parseEvaluationConfig(env: Partial<EvaluationBindings>): Evaluat
     }
     bootstrapExpiresAt = parsed
   }
+  if (bootstrapDigest && bootstrapExpiresAt === undefined) {
+    throw new EvaluationPolicyError(503, 'evaluation_bootstrap_expiry_required')
+  }
 
   return Object.freeze({
     origin: parsedOrigin.origin,
@@ -127,6 +165,8 @@ export function parseEvaluationConfig(env: Partial<EvaluationBindings>): Evaluat
     allowedHost,
     maxBusinesses: 1,
     schedulerEnabled: env.EVALUATION_SCHEDULER_ENABLED === 'true',
+    roomSocketRateLimit,
+    turnstileSiteKey,
     turnstileSecret,
     accessSecret,
     bootstrapDigest,
@@ -141,9 +181,6 @@ export function timingSafeEqualAscii(a: string, b: string): boolean {
   return diff === 0
 }
 
-export const EVALUATION_GATE_COOKIE = '__Host-queue_eval_gate'
-export const EVALUATION_SESSION_COOKIE = '__Host-queue_evaluation_session'
-
 export function readCookieValue(header: string | null, name: string): string | undefined {
   if (!header) return undefined
   for (const part of header.split(';')) {
@@ -156,16 +193,218 @@ export function readCookieValue(header: string | null, name: string): string | u
   return undefined
 }
 
-export async function verifyEvaluationOperatorGate(request: Request, policy: EvaluationPolicy): Promise<boolean> {
-  const expectedDigest = await digest(policy.accessSecret)
+export async function verifyMaintainerAccessHeader(request: Request, policy: EvaluationPolicy): Promise<boolean> {
   const headerSecret = request.headers.get('X-Evaluation-Access')
-  if (typeof headerSecret === 'string' && headerSecret.length >= 32 && headerSecret.length <= 256) {
-    const headerDigest = await digest(headerSecret)
-    if (timingSafeEqualAscii(expectedDigest, headerDigest)) return true
+  if (typeof headerSecret !== 'string' || headerSecret.length < 32 || headerSecret.length > 256) return false
+  const [expectedDigest, presentedDigest] = await Promise.all([digest(policy.accessSecret), digest(headerSecret)])
+  return timingSafeEqualAscii(expectedDigest, presentedDigest)
+}
+
+export async function readEvaluationGateSession(
+  db: D1Database,
+  policy: EvaluationPolicy,
+  request: Request,
+  clock: () => number = Date.now,
+): Promise<EvaluationGateSession | undefined> {
+  const rawToken = readCookieValue(request.headers.get('Cookie'), EVALUATION_GATE_COOKIE)
+  if (!validSecret(rawToken)) return undefined
+  const [tokenDigest, accessDigest] = await Promise.all([digest(rawToken), digest(policy.accessSecret)])
+  const now = clock()
+  const row = await db.prepare(
+    `SELECT s.session_id AS sessionId, s.role AS role, s.label AS label, s.expires_at AS expiresAt
+     FROM evaluation_sessions s
+     WHERE s.token_digest = ?
+       AND s.revoked_at IS NULL
+       AND s.expires_at > ?
+       AND s.access_secret_digest = ?
+       AND NOT EXISTS(SELECT 1 FROM restore_quarantine WHERE id = 1)`,
+  ).bind(tokenDigest, now, accessDigest).first<EvaluationGateSession>()
+  return row ?? undefined
+}
+
+export async function openEvaluationGateSession(
+  store: Store,
+  policy: EvaluationPolicy,
+  request: Request,
+  body: unknown,
+  clock: () => number = Date.now,
+  sessionTtlMs = DEFAULT_EVALUATION_SESSION_TTL_MS,
+): Promise<EvaluationGateSession & { token: string; maxAgeSeconds: number }> {
+  const now = clock()
+  const ttlMs = Math.max(60_000, Math.min(MAX_EVALUATION_SESSION_TTL_MS, Math.trunc(sessionTtlMs)))
+  const accessDigest = await digest(policy.accessSecret)
+
+  let role: EvaluationRole | undefined
+  let label: string | undefined
+  let invitationId: string | null = null
+
+  if (await verifyMaintainerAccessHeader(request, policy)) {
+    role = 'operator'
+    label = 'Maintainer operator'
+  } else {
+    const bodyCode = typeof body === 'object' && body !== null && 'code' in body && typeof body.code === 'string'
+      ? body.code.trim()
+      : ''
+    const inviteCode = bodyCode || (request.headers.get('X-Evaluation-Invite') ?? '').trim()
+    if (inviteCode.length < 16 || inviteCode.length > 128 || /[\p{Cc}\p{Cf}\s]/u.test(inviteCode)) {
+      throw new EvaluationPolicyError(403, 'evaluation_access_required')
+    }
+    const codeDigest = await digest(inviteCode)
+    const redeemed = await store.batch([
+      query(
+        `UPDATE evaluation_invitations
+         SET uses_count = uses_count + 1
+         WHERE code_digest = ?
+           AND revoked_at IS NULL
+           AND expires_at > ?
+           AND access_secret_digest = ?
+           AND uses_count < max_uses
+           AND NOT EXISTS(SELECT 1 FROM restore_quarantine WHERE id = 1)
+         RETURNING id, audience, label`,
+        codeDigest, now, accessDigest,
+      ),
+    ])
+    const row = redeemed[0]?.results[0] as { id: string; audience: EvaluationRole; label: string } | undefined
+    if (!row) {
+      throw new EvaluationPolicyError(403, 'evaluation_access_required')
+    }
+    role = row.audience
+    label = row.label
+    invitationId = row.id
   }
-  const cookieDigest = readCookieValue(request.headers.get('Cookie'), EVALUATION_GATE_COOKIE)
-  if (validSecret(cookieDigest) && timingSafeEqualAscii(expectedDigest, cookieDigest)) return true
-  return false
+
+  const token = randomSecret(32)
+  const tokenDigest = await digest(token)
+  const sessionId = crypto.randomUUID()
+  const expiresAt = now + ttlMs
+  const outcomes = await store.batch([
+    query(
+      `INSERT INTO evaluation_sessions(
+         token_digest, session_id, invitation_id, role, label, access_secret_digest, created_at, expires_at, revoked_at
+       )
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL
+       WHERE NOT EXISTS(SELECT 1 FROM restore_quarantine WHERE id = 1)`,
+      tokenDigest, sessionId, invitationId, role, label, accessDigest, now, expiresAt,
+    ),
+  ])
+  if (outcomes[0]?.meta.changes !== 1) {
+    throw new EvaluationPolicyError(503, 'restore_quarantined')
+  }
+  return { token, sessionId, role, label, expiresAt, maxAgeSeconds: Math.floor(ttlMs / 1000) }
+}
+
+export async function revokeCurrentEvaluationSession(
+  store: Store,
+  request: Request,
+  clock: () => number = Date.now,
+): Promise<void> {
+  const rawToken = readCookieValue(request.headers.get('Cookie'), EVALUATION_GATE_COOKIE)
+  if (!validSecret(rawToken)) return
+  const tokenDigest = await digest(rawToken)
+  await store.batch([
+    query('UPDATE evaluation_sessions SET revoked_at=? WHERE token_digest=? AND revoked_at IS NULL', clock(), tokenDigest),
+  ])
+}
+
+export async function createEvaluationInvitation(
+  store: Store,
+  policy: EvaluationPolicy,
+  createdBy: string | null,
+  input: unknown,
+  clock: () => number = Date.now,
+) {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new EvaluationPolicyError(400, 'invalid_evaluation_invitation')
+  }
+  const fields = input as Record<string, unknown>
+  const audience = fields.audience
+  if (audience !== 'tester' && audience !== 'customer' && audience !== 'operator') {
+    throw new EvaluationPolicyError(400, 'invalid_evaluation_invitation')
+  }
+  const rawLabel = typeof fields.label === 'string' ? fields.label.trim().normalize('NFC') : ''
+  if (rawLabel.length < 2 || rawLabel.length > 80 || /[\p{Cc}\p{Cf}]/u.test(rawLabel)) {
+    throw new EvaluationPolicyError(400, 'invalid_evaluation_invitation')
+  }
+  const ttlMinutes = typeof fields.ttlMinutes === 'number' ? fields.ttlMinutes : 120
+  const maxUses = typeof fields.maxUses === 'number' ? fields.maxUses : 1
+  if (!Number.isSafeInteger(ttlMinutes) || ttlMinutes < 1 || ttlMinutes > 10_080 ||
+      !Number.isSafeInteger(maxUses) || maxUses < 1 || maxUses > 25) {
+    throw new EvaluationPolicyError(400, 'invalid_evaluation_invitation')
+  }
+  const now = clock()
+  const expiresAt = now + ttlMinutes * 60_000
+  const id = crypto.randomUUID()
+  const code = randomSecret(24)
+  const [codeDigest, accessDigest] = await Promise.all([digest(code), digest(policy.accessSecret)])
+  const inserted = await store.batch([
+    query(
+      `INSERT INTO evaluation_invitations(
+         id, code_digest, audience, label, access_secret_digest, created_by, created_at, expires_at, max_uses, uses_count, revoked_at
+       )
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL
+       WHERE NOT EXISTS(SELECT 1 FROM restore_quarantine WHERE id = 1)`,
+      id, codeDigest, audience, rawLabel, accessDigest, createdBy, now, expiresAt, maxUses,
+    ),
+  ])
+  if (inserted[0]?.meta.changes !== 1) throw new EvaluationPolicyError(503, 'restore_quarantined')
+  return { id, code, audience, label: rawLabel, expiresAt, maxUses }
+}
+
+export async function listEvaluationAccessState(store: Store, policy: EvaluationPolicy) {
+  const accessDigest = await digest(policy.accessSecret)
+  const [invitations, sessions] = await Promise.all([
+    store.list<{
+      id: string; audience: EvaluationRole; label: string; createdAt: number; expiresAt: number
+      maxUses: number; usesCount: number; revokedAt: number | null
+    }>(query(
+      `SELECT id, audience, label, created_at AS createdAt, expires_at AS expiresAt,
+              max_uses AS maxUses, uses_count AS usesCount, revoked_at AS revokedAt
+       FROM evaluation_invitations
+       WHERE access_secret_digest = ?
+       ORDER BY created_at DESC LIMIT 50`,
+      accessDigest,
+    )),
+    store.list<{
+      sessionId: string; invitationId: string | null; role: EvaluationRole; label: string
+      createdAt: number; expiresAt: number; revokedAt: number | null
+    }>(query(
+      `SELECT session_id AS sessionId, invitation_id AS invitationId, role, label,
+              created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt
+       FROM evaluation_sessions
+       WHERE access_secret_digest = ?
+       ORDER BY created_at DESC LIMIT 50`,
+      accessDigest,
+    )),
+  ])
+  return { invitations, sessions }
+}
+
+export async function revokeEvaluationInvitation(store: Store, invitationId: string, clock: () => number = Date.now) {
+  const outcomes = await store.batch([
+    query('UPDATE evaluation_invitations SET revoked_at=? WHERE id=? AND revoked_at IS NULL', clock(), invitationId),
+  ])
+  if (outcomes[0]?.meta.changes !== 1) throw new EvaluationPolicyError(404, 'evaluation_invitation_unavailable')
+  return { id: invitationId, revoked: true }
+}
+
+export async function revokeEvaluationSessionById(store: Store, sessionId: string, clock: () => number = Date.now) {
+  const outcomes = await store.batch([
+    query('UPDATE evaluation_sessions SET revoked_at=? WHERE session_id=? AND revoked_at IS NULL', clock(), sessionId),
+  ])
+  if (outcomes[0]?.meta.changes !== 1) throw new EvaluationPolicyError(404, 'evaluation_session_unavailable')
+  return { sessionId, revoked: true }
+}
+
+export async function revokeAllEvaluationSessions(store: Store, clock: () => number = Date.now) {
+  const now = clock()
+  const outcomes = await store.batch([
+    query('UPDATE evaluation_sessions SET revoked_at=? WHERE revoked_at IS NULL', now),
+    query('UPDATE evaluation_invitations SET revoked_at=? WHERE revoked_at IS NULL AND uses_count < max_uses', now),
+  ])
+  return {
+    revokedSessions: outcomes[0]?.meta.changes ?? 0,
+    revokedInvitations: outcomes[1]?.meta.changes ?? 0,
+  }
 }
 
 export function createEvaluationSocketAdmission(
@@ -215,20 +454,25 @@ export function createEvaluationAdmissionVerifier(
 
 export { approvedChallenge }
 
+/** Single-query database state invariant enforcement (only executed after gate validation). */
 export async function enforceEvaluationDatabaseState(db: D1Database, maxBusinesses: number) {
-  if (await db.prepare('SELECT id FROM restore_quarantine WHERE id=1').first()) {
-    throw new EvaluationPolicyError(503, 'restore_quarantined')
-  }
-  if (await db.prepare('SELECT business_id FROM platform_demo_allowlist LIMIT 1').first()) {
-    throw new EvaluationPolicyError(503, 'evaluation_demo_disallowed')
-  }
-  if (await db.prepare("SELECT id FROM businesses WHERE slug NOT LIKE 'synthetic-%' LIMIT 1").first()) {
-    throw new EvaluationPolicyError(503, 'evaluation_scope_violated')
-  }
-  const row = await db.prepare("SELECT count(*) AS n FROM businesses WHERE status='active'").first<{ n: number }>()
-  if ((row?.n ?? 0) > maxBusinesses) {
-    throw new EvaluationPolicyError(503, 'evaluation_business_limit_exceeded')
-  }
+  const row = await db.prepare(`
+    SELECT
+      EXISTS(SELECT 1 FROM restore_quarantine WHERE id=1) AS quarantined,
+      EXISTS(SELECT 1 FROM platform_demo_allowlist) AS demoPresent,
+      EXISTS(SELECT 1 FROM businesses WHERE slug NOT LIKE 'synthetic-%') AS nonSynthetic,
+      (SELECT count(*) FROM businesses WHERE status='active') AS activeBusinesses
+  `).first<{
+    quarantined: number
+    demoPresent: number
+    nonSynthetic: number
+    activeBusinesses: number
+  }>()
+  if (!row) throw new EvaluationPolicyError(503, 'evaluation_database_unavailable')
+  if (row.quarantined) throw new EvaluationPolicyError(503, 'restore_quarantined')
+  if (row.demoPresent) throw new EvaluationPolicyError(503, 'evaluation_demo_disallowed')
+  if (row.nonSynthetic) throw new EvaluationPolicyError(503, 'evaluation_scope_violated')
+  if (row.activeBusinesses > maxBusinesses) throw new EvaluationPolicyError(503, 'evaluation_business_limit_exceeded')
 }
 
 export async function bootstrapEvaluationPlatform(
@@ -239,8 +483,11 @@ export async function bootstrapEvaluationPlatform(
   clock: () => number = Date.now,
 ) {
   if (!policy.bootstrapDigest) throw new EvaluationPolicyError(404, 'evaluation_bootstrap_disabled')
+  if (policy.bootstrapExpiresAt === undefined) {
+    throw new EvaluationPolicyError(503, 'evaluation_bootstrap_expiry_required')
+  }
   const now = clock()
-  if (policy.bootstrapExpiresAt !== undefined && now > policy.bootstrapExpiresAt) {
+  if (now > policy.bootstrapExpiresAt) {
     throw new EvaluationPolicyError(403, 'evaluation_bootstrap_expired')
   }
   if (!authorizationSecret || authorizationSecret.length < 24 || authorizationSecret.length > 256) {

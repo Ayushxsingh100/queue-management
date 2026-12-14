@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { chromium } from '@playwright/test'
 import { expect, it, vi } from 'vitest'
-import { createTurnstileVerifier, isCloudflareTurnstileTestKey } from '../../src/api/hosted-admission'
+import { createTurnstileVerifier, isCloudflareTurnstileTestKey, isCloudflareTurnstileTestSiteKey } from '../../src/api/hosted-admission'
 import { digest, randomSecret } from '../../src/identity/protocol'
 import evaluationDefault, { createEvaluationWorker } from '../../src/infrastructure/cloudflare/evaluation-worker'
 import {
@@ -35,6 +35,9 @@ async function prepareEvalHarness(overrides: Partial<EvaluationBindings> = {}, f
   const accessSecret = randomSecret(32)
   const bootstrapSecret = randomSecret(32)
   const bootstrapDigest = await digest(bootstrapSecret)
+  let now = Date.now()
+  const bootstrapExpiresAt = String(now + 900_000)
+  const turnstileSiteKey = '0x4AAAAAA_SYNTHETIC_SITE_KEY_' + 'a'.repeat(12)
   const turnstileSecret = '0x4AAAAAA_SYNTHETIC_HOSTED_SECRET_KEY_' + 'b'.repeat(16)
   const siteverifyFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     expect(String(input)).toBe('https://challenges.cloudflare.com/turnstile/v0/siteverify')
@@ -46,10 +49,23 @@ async function prepareEvalHarness(overrides: Partial<EvaluationBindings> = {}, f
       success: true,
       hostname: evalHost,
       action: parsedAction || 'sign-in',
-      challenge_ts: new Date().toISOString(),
+      challenge_ts: new Date(now).toISOString(),
     })
   })
-  const worker = createEvaluationWorker({ fetchFn: siteverifyFetch as unknown as typeof fetch })
+  const worker = createEvaluationWorker({ fetchFn: siteverifyFetch as unknown as typeof fetch, clock: () => now })
+  const d1 = testSQLiteBinding(db)
+  let queryCount = 0
+  const instrumentedDb = {
+    prepare(sql: string) {
+      queryCount++
+      return d1.prepare(sql)
+    },
+    batch(ops: D1PreparedStatement[]) {
+      queryCount += ops.length
+      return d1.batch(ops)
+    },
+  } as unknown as D1Database
+
   const env: EvaluationBindings = {
     APP_MODE: 'evaluation',
     EVALUATION_ENABLED: 'true',
@@ -60,10 +76,12 @@ async function prepareEvalHarness(overrides: Partial<EvaluationBindings> = {}, f
     WEBAUTHN_RP_ID: evalHost,
     EVALUATION_MAX_BUSINESSES: '1',
     EVALUATION_SCHEDULER_ENABLED: 'false',
+    TURNSTILE_SITE_KEY: turnstileSiteKey,
     TURNSTILE_SECRET_KEY: turnstileSecret,
     EVALUATION_ACCESS_SECRET: accessSecret,
     EVALUATION_BOOTSTRAP_DIGEST: bootstrapDigest,
-    DB: testSQLiteBinding(db),
+    EVALUATION_BOOTSTRAP_EXPIRES_AT: bootstrapExpiresAt,
+    DB: instrumentedDb,
     QUEUE_ROOMS: {} as EvaluationBindings['QUEUE_ROOMS'],
     ...overrides,
   }
@@ -76,9 +94,12 @@ async function prepareEvalHarness(overrides: Partial<EvaluationBindings> = {}, f
       url?: string
       proof?: string
       gate?: string
+      invite?: string
       bootstrap?: string
       cookie?: string
       key?: string
+      accept?: string
+      upgrade?: string
     } = {},
     customEnv: EvaluationBindings = env,
   ) {
@@ -88,9 +109,12 @@ async function prepareEvalHarness(overrides: Partial<EvaluationBindings> = {}, f
     if (opts.body !== undefined) headers.set('Content-Type', 'application/json')
     if (opts.proof) headers.set('X-Admission-Proof', opts.proof)
     if (opts.gate) headers.set('X-Evaluation-Access', opts.gate)
+    if (opts.invite) headers.set('X-Evaluation-Invite', opts.invite)
     if (opts.bootstrap) headers.set('X-Bootstrap-Authorization', opts.bootstrap)
     if (opts.cookie) headers.set('Cookie', opts.cookie)
     if (opts.key) headers.set('Idempotency-Key', opts.key)
+    if (opts.accept) headers.set('Accept', opts.accept)
+    if (opts.upgrade) headers.set('Upgrade', opts.upgrade)
     return worker.fetch!(
       new Request((opts.url ?? evalOrigin) + path, {
         method,
@@ -101,7 +125,21 @@ async function prepareEvalHarness(overrides: Partial<EvaluationBindings> = {}, f
       context,
     )
   }
-  return { db, env, worker, send, siteverifyFetch, accessSecret, bootstrapSecret, bootstrapDigest }
+  return {
+    db,
+    env,
+    worker,
+    send,
+    siteverifyFetch,
+    accessSecret,
+    bootstrapSecret,
+    bootstrapDigest,
+    turnstileSiteKey,
+    getNow: () => now,
+    advanceTime: (ms: number) => { now += ms },
+    resetQueries: () => { queryCount = 0 },
+    getQueryCount: () => queryCount,
+  }
 }
 
 it('keeps checked-in wrangler.evaluation.jsonc template fail-closed and rejects invalid/localhost/test secrets', async () => {
@@ -111,11 +149,11 @@ it('keeps checked-in wrangler.evaluation.jsonc template fail-closed and rejects 
   expect(parsed.name).toBe('queue-management-evaluation')
   expect(parsed.vars.EVALUATION_ENABLED).toBe('false')
   expect(parsed.vars.EVALUATION_ACCESS_MODE).toBe('closed')
+  expect(parsed.vars.TURNSTILE_SITE_KEY).toContain('PLACEHOLDER')
   expect(() => parseEvaluationConfig({ ...parsed.vars })).toThrow(/evaluation_disabled/)
 
   const h = await prepareEvalHarness()
   try {
-    // Checked-in template env fails closed on default worker entry
     const defaultRes = await evaluationDefault.fetch!(
       new Request(evalOrigin + '/api/v2/capabilities') as Parameters<NonNullable<typeof evaluationDefault.fetch>>[0],
       { ...h.env, ...parsed.vars } as EvaluationBindings,
@@ -130,7 +168,7 @@ it('keeps checked-in wrangler.evaluation.jsonc template fail-closed and rejects 
     )
     expect(await prodCap.json()).toEqual({ identity: false })
 
-    // Missing or malformed evaluation settings fail closed
+    // Missing or malformed evaluation settings (including dummy Turnstile site key or missing bootstrap expiry) fail closed
     const badVariants: Partial<EvaluationBindings>[] = [
       { APP_MODE: 'production' },
       { EVALUATION_ENABLED: 'false' },
@@ -141,10 +179,13 @@ it('keeps checked-in wrangler.evaluation.jsonc template fail-closed and rejects 
       { APP_ORIGIN: 'http://' + evalHost },
       { WEBAUTHN_RP_ID: 'wrong-rp.workers.dev' },
       { EVALUATION_MAX_BUSINESSES: '2' },
-      { TURNSTILE_SECRET_KEY: '1x0000000000000000000000000000000AA' },
+      { TURNSTILE_SITE_KEY: '1x00000000000000000000AA' },
+      { TURNSTILE_SITE_KEY: 'PLACEHOLDER_SITE_KEY' },
+      { TURNSTILE_SECRET_KEY: '1x000000000000000000000AA' },
       { TURNSTILE_SECRET_KEY: 'too-short' },
       { EVALUATION_ACCESS_SECRET: 'short' },
       { EVALUATION_BOOTSTRAP_DIGEST: 'not-valid-digest' },
+      { EVALUATION_BOOTSTRAP_EXPIRES_AT: undefined },
       { QUEUE_ROOMS: undefined },
     ]
     for (const variant of badVariants) {
@@ -158,6 +199,8 @@ it('verifies Turnstile siteverify hostname, action, replay suppression, timeout 
   expect(isCloudflareTurnstileTestKey('1x0000000000000000000000000000000AA')).toBe(true)
   expect(isCloudflareTurnstileTestKey('2x0000000000000000000000000000000AA')).toBe(true)
   expect(isCloudflareTurnstileTestKey('3x0000000000000000000000000000000AA')).toBe(true)
+  expect(isCloudflareTurnstileTestSiteKey('1x00000000000000000000AA')).toBe(true)
+  expect(isCloudflareTurnstileTestSiteKey('2x00000000000000000000AB')).toBe(true)
 
   const prodVerifierDisallowingTestKey = createTurnstileVerifier({
     secret: '1x0000000000000000000000000000000AA',
@@ -180,12 +223,10 @@ it('verifies Turnstile siteverify hostname, action, replay suppression, timeout 
     fetchFn: fetchSpy as unknown as typeof fetch,
   })
 
-  // Malformed or missing tokens fail before network call
   expect(await verifier.allows('enroll', new Request(evalOrigin))).toBe(false)
   expect(await verifier.allows('enroll', new Request(evalOrigin, { headers: { 'X-Admission-Proof': 'has space' } }))).toBe(false)
   expect(fetchSpy).not.toHaveBeenCalled()
 
-  // Valid token passes once, then replay is rejected cleanly
   expect(await verifier.allows('enroll', new Request(evalOrigin, {
     headers: { 'X-Admission-Proof': 'valid-once-token', 'CF-Connecting-IP': '203.0.113.10' },
   }))).toBe(true)
@@ -195,7 +236,6 @@ it('verifies Turnstile siteverify hostname, action, replay suppression, timeout 
   }))).toBe(false)
   expect(fetchSpy).toHaveBeenCalledTimes(1)
 
-  // Wrong hostname, wrong action, stale challenge_ts, failed HTTP and timeout fail closed
   mockResponse = async () => Response.json({ success: true, hostname: 'evil.example', action: 'enroll' })
   expect(await verifier.allows('enroll', new Request(evalOrigin, { headers: { 'X-Admission-Proof': 'tok-bad-host' } }))).toBe(false)
 
@@ -212,26 +252,148 @@ it('verifies Turnstile siteverify hostname, action, replay suppression, timeout 
   expect(await verifier.allows('enroll', new Request(evalOrigin, { headers: { 'X-Admission-Proof': 'tok-timeout' } }))).toBe(false)
 })
 
-it('enforces closed registration gate, hosted RP WebAuthn, one-time platform bootstrap, business limits and synthetic seed fixture', async () => {
+it('enforces HE-01 invitation boundary across all routes, HE-03 session expiry/revocation/rotation and HE-05 zero-DB unauthenticated rejection', async () => {
+  const h = await prepareEvalHarness()
+  try {
+    for (const sql of buildEvaluationFixtureStatements(h.getNow())) h.db.exec(sql)
+
+    // Uninvited requests execute ZERO D1 queries & ZERO Turnstile calls across EVERY route category
+    const protectedRoutes: Array<{ path: string; method?: 'GET' | 'POST'; body?: unknown; accept?: string; upgrade?: string }> = [
+      { path: '/api/v2/public/synthetic-eval-studio/booking/catalog' },
+      { path: '/api/v2/public/synthetic-eval-studio/booking/slots?branchId=eval-main&serviceId=svc-eval-hair&from=0&to=100' },
+      { path: '/api/v2/public/synthetic-eval-studio/booking/appointments', method: 'POST', body: {} },
+      { path: '/api/v2/public/synthetic-eval-studio/walk-in' },
+      { path: '/api/v2/public/synthetic-eval-studio/waiting/lane-eval-main' },
+      { path: '/api/v2/public/synthetic-eval-studio/media/service/svc-eval-hair' },
+      { path: '/api/v2/guest/appointments/appt-eval-1' },
+      { path: '/api/v2/guest/queue/q-1' },
+      { path: '/api/v2/guest-access/appointment/appt-eval-1/issue', method: 'POST', body: {} },
+      { path: '/api/v2/guest-access/queue/q-1/live', upgrade: 'websocket' },
+      { path: '/api/v2/workspaces' },
+      { path: '/api/v2/workspaces/biz-eval-studio/reports/export?format=xlsx' },
+      { path: '/api/v2/platform' },
+      { path: '/api/v2/auth/signup/options', method: 'POST', body: { loginName: 'synthetic-stranger' } },
+      { path: '/workspace', accept: 'text/html' },
+      { path: '/platform', accept: 'text/html' },
+      { path: '/profile/synthetic-eval-studio', accept: 'text/html' },
+      { path: '/book/synthetic-eval-studio', accept: 'text/html' },
+      { path: '/embed/synthetic-eval-studio', accept: 'text/html' },
+      { path: '/appointment/appt-eval-1', accept: 'text/html' },
+      { path: '/waiting/synthetic-eval-studio/lane-eval-main', accept: 'text/html' },
+      { path: '/guest-access/appointment/appt-eval-1', accept: 'text/html' },
+    ]
+    h.resetQueries()
+    for (const r of protectedRoutes) {
+      const res = await h.send(r.path, { method: r.method, body: r.body, accept: r.accept, upgrade: r.upgrade, proof: 'tok-uninvited:enroll' })
+      expect(res.status).toBe(403)
+      expect(res.headers.get('Content-Security-Policy')).toContain('https://challenges.cloudflare.com')
+      expect(res.headers.get('X-Frame-Options')).toBe('DENY')
+    }
+    expect(h.getQueryCount()).toBe(0)
+    expect(h.siteverifyFetch).not.toHaveBeenCalled()
+
+    // Capabilities works with 0 queries when uninvited, revealing public Turnstile site key and no private business details
+    const uninvitedCaps = await h.send('/api/v2/capabilities')
+    expect(uninvitedCaps.status).toBe(200)
+    expect(await uninvitedCaps.json()).toMatchObject({
+      identity: true,
+      mode: 'evaluation',
+      closed: true,
+      invitationRequired: true,
+      invited: false,
+      role: null,
+      turnstileSiteKey: h.turnstileSiteKey,
+      bootstrapEnabled: true,
+    })
+    expect(h.getQueryCount()).toBe(0)
+
+    // Operator opens gate -> receives random session token (NEVER raw accessSecret or deterministic hash of secret)
+    const gateRes = await h.send('/api/v2/evaluation/gate', { method: 'POST', gate: h.accessSecret })
+    expect(gateRes.status).toBe(200)
+    const gateSetCookie = gateRes.headers.get('Set-Cookie') ?? ''
+    expect(gateSetCookie).toContain('__Host-queue_eval_gate=')
+    expect(gateSetCookie).toContain('HttpOnly')
+    expect(gateSetCookie).toContain('Secure')
+    expect(gateSetCookie).toContain('SameSite=Lax')
+    const opGateCookie = gateSetCookie.split(';')[0]!
+    expect(opGateCookie).not.toContain(h.accessSecret)
+    expect(opGateCookie.split('=')[1]!).not.toBe(await digest(h.accessSecret))
+
+    // Invited session passes catalog access cleanly using 1 gate check + 1 combined DB state query
+    h.resetQueries()
+    const catOk = await h.send('/api/v2/public/synthetic-eval-studio/booking/catalog', { cookie: opGateCookie })
+    expect(catOk.status).toBe(200)
+
+    // Maintainer issues a single-use tester invitation code
+    const inviteCreate = await h.send('/api/v2/evaluation/invitations', {
+      method: 'POST',
+      gate: h.accessSecret,
+      body: { audience: 'tester', label: 'QA Synthetic Reviewer', ttlMinutes: 60, maxUses: 1 },
+    })
+    expect(inviteCreate.status).toBe(201)
+    const inviteBody = await inviteCreate.json() as { id: string; code: string }
+
+    // Tester redeems code -> gets independent random session cookie; second redemption fails (maxUses=1)
+    const testerGate = await h.send('/api/v2/evaluation/gate', { method: 'POST', body: { code: inviteBody.code } })
+    expect(testerGate.status).toBe(200)
+    const testerJson = await testerGate.json() as { sessionId: string; role: string }
+    expect(testerJson.role).toBe('tester')
+    const testerCookie = (testerGate.headers.get('Set-Cookie') ?? '').split(';')[0]!
+    expect(testerCookie).not.toBe(opGateCookie)
+    expect((await h.send('/api/v2/evaluation/gate', { method: 'POST', body: { code: inviteBody.code } })).status).toBe(403)
+
+    // Tester session can access synthetic booking catalog & walk-ins, CANNOT call operator signup or issue invitations
+    expect((await h.send('/api/v2/public/synthetic-eval-studio/booking/catalog', { cookie: testerCookie })).status).toBe(200)
+    expect((await h.send('/api/v2/auth/signup/options', { cookie: testerCookie, proof: 't:enroll', body: { loginName: 'synthetic-x' } })).status).toBe(403)
+    expect((await h.send('/api/v2/evaluation/invitations', { cookie: testerCookie })).status).toBe(403)
+
+    // HE-03: Maintainer individually revokes tester session -> copied tester cookie fails immediately on server
+    const revokeSess = await h.send('/api/v2/evaluation/sessions/' + testerJson.sessionId, { method: 'DELETE', gate: h.accessSecret })
+    expect(revokeSess.status).toBe(200)
+    expect((await h.send('/api/v2/public/synthetic-eval-studio/booking/catalog', { cookie: testerCookie })).status).toBe(403)
+
+    // HE-03: Copied session fails when server-side clock passes 12h expiry (independent of client cookie Max-Age)
+    h.advanceTime(12 * 3600_000 + 5_000)
+    expect((await h.send('/api/v2/public/synthetic-eval-studio/booking/catalog', { cookie: opGateCookie })).status).toBe(403)
+
+    // Re-open operator session, verify logout DELETE invalidates server session even if client retains copied cookie
+    const gate2 = await h.send('/api/v2/evaluation/gate', { method: 'POST', gate: h.accessSecret })
+    const opGate2 = (gate2.headers.get('Set-Cookie') ?? '').split(';')[0]!
+    expect((await h.send('/api/v2/public/synthetic-eval-studio/booking/catalog', { cookie: opGate2 })).status).toBe(200)
+    expect((await h.send('/api/v2/evaluation/gate', { method: 'DELETE', cookie: opGate2 })).status).toBe(204)
+    expect((await h.send('/api/v2/public/synthetic-eval-studio/booking/catalog', { cookie: opGate2 })).status).toBe(403)
+
+    // HE-03: Rotating EVALUATION_ACCESS_SECRET immediately invalidates existing active sessions without migration writes
+    const gate3 = await h.send('/api/v2/evaluation/gate', { method: 'POST', gate: h.accessSecret })
+    const opGate3 = (gate3.headers.get('Set-Cookie') ?? '').split(';')[0]!
+    const rotatedEnv = { ...h.env, EVALUATION_ACCESS_SECRET: randomSecret(32) }
+    expect((await h.send('/api/v2/public/synthetic-eval-studio/booking/catalog', { cookie: opGate3 }, rotatedEnv)).status).toBe(403)
+
+    // HE-06: Emergency revoke-all invalidates all remaining active evaluation sessions & open invitations
+    const inv2 = await (await h.send('/api/v2/evaluation/invitations', {
+      method: 'POST', gate: h.accessSecret, body: { audience: 'customer', label: 'Active Cust', ttlMinutes: 60, maxUses: 2 },
+    })).json() as { code: string }
+    const gate4 = await h.send('/api/v2/evaluation/gate', { method: 'POST', body: { code: inv2.code } })
+    const custCookie = (gate4.headers.get('Set-Cookie') ?? '').split(';')[0]!
+    expect((await h.send('/api/v2/public/synthetic-eval-studio/booking/catalog', { cookie: custCookie })).status).toBe(200)
+    const revokeAll = await h.send('/api/v2/evaluation/sessions/revoke-all', { method: 'POST', gate: h.accessSecret, body: {} })
+    expect(revokeAll.status).toBe(200)
+    expect((await revokeAll.json() as { revokedSessions: number }).revokedSessions).toBeGreaterThanOrEqual(2)
+    expect((await h.send('/api/v2/public/synthetic-eval-studio/booking/catalog', { cookie: custCookie })).status).toBe(403)
+    expect((await h.send('/api/v2/evaluation/gate', { method: 'POST', body: { code: inv2.code } })).status).toBe(403)
+  } finally { h.db.close() }
+})
+
+it('enforces closed registration gate, hosted RP WebAuthn, expiring bootstrap, business limits and synthetic seed fixture', async () => {
   const h = await prepareEvalHarness()
   const browser = await chromium.launch()
   try {
-    // Closed access gate blocks unauthenticated internet signup and onboarding BEFORE Turnstile
-    expect((await h.send('/api/v2/auth/signup/options', { body: { loginName: 'synthetic-stranger' }, proof: 't1:enroll' })).status).toBe(403)
-    expect((await h.send('/api/v2/workspaces', { body: { name: 'Bad', slug: 'synthetic-bad' }, proof: 't2:onboard' })).status).toBe(403)
-    expect(h.siteverifyFetch).not.toHaveBeenCalled()
-
-    // Gate cookie issues SHA-256 digest cookie (never storing raw secret)
+    // Open operator gate
     const gateRes = await h.send('/api/v2/evaluation/gate', { method: 'POST', gate: h.accessSecret })
     expect(gateRes.status).toBe(200)
-    const gateCookieHeader = gateRes.headers.get('Set-Cookie') ?? ''
-    expect(gateCookieHeader).toContain('__Host-queue_eval_gate=')
-    expect(gateCookieHeader).toContain('HttpOnly')
-    expect(gateCookieHeader).toContain('Secure')
-    expect(gateCookieHeader).not.toContain(h.accessSecret)
-    const gateCookiePair = gateCookieHeader.split(';')[0]!
+    const gateCookiePair = (gateRes.headers.get('Set-Cookie') ?? '').split(';')[0]!
 
-    // Hostname-bound socket rate limiter allows valid evaluation host without custom WS headers
+    // Hostname-bound isolate socket limiter allows valid evaluation host without custom WS headers
     const sockLimit = createEvaluationSocketAdmission(evalHost, () => 10_000, 2)
     expect(await sockLimit.allows('socket', new Request(evalOrigin + '/api/v2/guest-access/queue/q1/live'))).toBe(true)
     expect(await sockLimit.allows('socket', new Request(evalOrigin + '/api/v2/guest-access/queue/q1/live'))).toBe(true)
@@ -271,9 +433,9 @@ it('enforces closed registration gate, hosted RP WebAuthn, one-time platform boo
     expect(sessionCookie).toContain('__Host-queue_evaluation_session=')
     const allCookies = `${gateCookiePair}; ${sessionCookie}`
 
-    // Hosted bootstrap fails on missing secret, wrong secret, or expired secret; succeeds once cleanly, then refuses duplicate
+    // Hosted bootstrap fails on disabled digest, wrong secret, missing expiry, or expired secret; succeeds once, then refuses duplicate
     expect((await h.send('/api/v2/evaluation/bootstrap', { method: 'POST', cookie: allCookies, bootstrap: h.bootstrapSecret }, {
-      ...h.env, EVALUATION_BOOTSTRAP_DIGEST: undefined,
+      ...h.env, EVALUATION_BOOTSTRAP_DIGEST: undefined, EVALUATION_BOOTSTRAP_EXPIRES_AT: undefined,
     })).status).toBe(404)
     expect((await h.send('/api/v2/evaluation/bootstrap', { method: 'POST', cookie: allCookies, bootstrap: 'wrong-secret-0000000000000000000' })).status).toBe(403)
     expect((await h.send('/api/v2/evaluation/bootstrap', { method: 'POST', cookie: allCookies, bootstrap: h.bootstrapSecret }, {
@@ -283,10 +445,9 @@ it('enforces closed registration gate, hosted RP WebAuthn, one-time platform boo
     const bootOk = await h.send('/api/v2/evaluation/bootstrap', { method: 'POST', cookie: allCookies, bootstrap: h.bootstrapSecret })
     expect(bootOk.status).toBe(201)
     expect(await bootOk.json()).toMatchObject({ bootstrap: 'completed', role: 'operator', reverifyPasskey: true })
-    // Second bootstrap returns 409 conflict
     expect((await h.send('/api/v2/evaluation/bootstrap', { method: 'POST', cookie: allCookies, bootstrap: h.bootstrapSecret })).status).toBe(409)
 
-    // Pre-bootstrap session cannot invoke platform authority before passkey re-authentication (granted_at > auth_at)
+    // Pre-bootstrap session cannot invoke platform authority before passkey re-authentication
     expect((await h.send('/api/v2/platform', { cookie: allCookies })).status).toBe(404)
 
     // Re-authenticate via passkey bound to evalHost to obtain post-bootstrap operator authority
@@ -310,9 +471,12 @@ it('enforces closed registration gate, hosted RP WebAuthn, one-time platform boo
     const operatorSession = (signInVerify.headers.get('Set-Cookie') ?? '').split(';')[0]!
     const opCookies = `${gateCookiePair}; ${operatorSession}`
 
-    // Platform reads pilot policy cleanly after passkey re-verification
+    // Platform operator session reads platform state AND issues tester invitations without sharing permanent accessSecret
     expect((await h.send('/api/v2/platform', { cookie: opCookies })).status).toBe(200)
-    // Open pilot briefly via platform operator so 1 synthetic business can be created; second fails limit and non-synthetic slug fails
+    expect((await h.send('/api/v2/evaluation/invitations', {
+      method: 'POST', cookie: opCookies, body: { audience: 'tester', label: 'Operator-Issued Tester', ttlMinutes: 30, maxUses: 1 },
+    })).status).toBe(201)
+
     const pilotRes = await h.send('/api/v2/platform', {
       cookie: opCookies,
       body: { action: 'pilot', open: 1, maximum: 1, reason: 'Open closed eval slot' },
@@ -333,7 +497,6 @@ it('enforces closed registration gate, hosted RP WebAuthn, one-time platform boo
     expect(bizRes.status).toBe(201)
     const onboardCookie = (bizRes.headers.get('Set-Cookie') ?? '').split(';')[0]!
     const afterOnboardCookies = onboardCookie ? `${gateCookiePair}; ${onboardCookie}` : opCookies
-    // Exceeding max_active=1 rejects 2nd onboarding
     expect((await h.send('/api/v2/workspaces', {
       cookie: afterOnboardCookies,
       proof: 'p-onboard-2:onboard',
@@ -341,7 +504,6 @@ it('enforces closed registration gate, hosted RP WebAuthn, one-time platform boo
       body: { name: 'Second Studio', category: 'Services', slug: 'synthetic-closed-2' },
     })).status).toBe(409)
 
-    // Scheduled handler fails closed when disabled and reports 0 idle writes when enabled with nothing due
     await expect(h.worker.scheduled!({} as ScheduledController, h.env, { waitUntil() {} } as unknown as ExecutionContext))
       .rejects.toThrow(/evaluation_scheduler_disabled/)
     await expect(h.worker.scheduled!(
@@ -350,7 +512,6 @@ it('enforces closed registration gate, hosted RP WebAuthn, one-time platform boo
       { waitUntil() {} } as unknown as ExecutionContext,
     )).resolves.toBeUndefined()
 
-    // Seeding the full deterministic fixture into a fresh migrated DB passes PRAGMA foreign_key_check cleanly
     const seedDb = openMigratedDb()
     try {
       for (const sql of buildEvaluationFixtureStatements()) seedDb.exec(sql)

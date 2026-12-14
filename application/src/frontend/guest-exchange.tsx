@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Button } from './components'
 import { ApiFailure, call, describeError, write } from './identity-client'
+import { getRuntimeCapabilities, type RuntimeCapabilities } from './turnstile-client'
 import { useQueueLive } from './use-queue-live'
 
 type VisitKind = 'appointment' | 'queue'
@@ -23,7 +24,9 @@ type LiveQueueSnapshot = GuestVisit & { epoch: string; version: number }
 
 export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
   const path = `/guest-access/${kind}/${encodeURIComponent(id)}`
-  const secure = location.protocol === 'https:' && location.hostname === 'localhost'
+  const [caps, setCaps] = useState<RuntimeCapabilities>()
+  const isEvaluation = caps?.mode === 'evaluation'
+  const secure = location.protocol === 'https:' && (location.hostname === 'localhost' || isEvaluation)
   const [legacy, setLegacy] = useState(() => new URLSearchParams(location.hash.slice(1)).get('key') ?? '')
   const [visit, setVisit] = useState<GuestVisit>()
   const [linkedId, setLinkedId] = useState('')
@@ -31,6 +34,12 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
   const [ready, setReady] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    void getRuntimeCapabilities().then(value => { if (active) setCaps(value) })
+    return () => { active = false }
+  }, [])
 
   const queueLiveEnabled = secure && ready && Boolean(visit) && (kind === 'queue' || Boolean(linkedId))
   const queueEndpoint = kind === 'queue' ? path : `${path}/queue/${encodeURIComponent(linkedId)}`
@@ -77,12 +86,16 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
     const exchangeProof = String(fields.get('exchangeProof') ?? '').trim()
     void perform(async () => {
       if (key) {
-        const { exchange: issued } = await write<{ exchange: string }>(path + '/issue', {}, 'POST', {
-          [kind === 'appointment' ? 'X-Booking-Key' : 'X-Queue-Key']: key, 'X-Admission-Proof': issueProof,
-        })
-        await write(path + '/exchange', { exchange: issued }, 'POST', { 'X-Admission-Proof': exchangeProof })
+        const issueHeaders: Record<string, string> = {
+          [kind === 'appointment' ? 'X-Booking-Key' : 'X-Queue-Key']: key,
+          ...(issueProof ? { 'X-Admission-Proof': issueProof } : {}),
+        }
+        const { exchange: issued } = await write<{ exchange: string }>(path + '/issue', {}, 'POST', issueHeaders, 'track')
+        const exchangeHeaders = exchangeProof ? { 'X-Admission-Proof': exchangeProof } : undefined
+        await write(path + '/exchange', { exchange: issued }, 'POST', exchangeHeaders, 'track')
       } else {
-        await write(path + '/exchange', { exchange: String(fields.get('recoveryCode') ?? '').trim() }, 'POST', { 'X-Admission-Proof': exchangeProof })
+        const exchangeHeaders = exchangeProof ? { 'X-Admission-Proof': exchangeProof } : undefined
+        await write(path + '/exchange', { exchange: String(fields.get('recoveryCode') ?? '').trim() }, 'POST', exchangeHeaders, 'track')
       }
       history.replaceState(history.state, '', location.pathname)
       setLegacy('')
@@ -95,7 +108,8 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
 
   return <section className="panel booking" aria-labelledby="secure-visit-heading">
     <h1 className="booking-heading" id="secure-visit-heading">Secure {kind === 'appointment' ? 'appointment' : 'queue'} access</h1>
-    {!secure && <p>The secure guest review is available only on the isolated HTTPS localhost candidate.</p>}
+    {!caps && <p role="status">Checking security policy…</p>}
+    {caps && !secure && <p>The secure guest review requires HTTPS on the configured evaluation or local candidate host.</p>}
     {secure && !ready && <p role="status">Checking visit access…</p>}
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
@@ -103,8 +117,10 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
       <p>Use the original visit credential or a staff-issued recovery code to open this visit on this device. An existing device session remains active until the new exchange succeeds, then transfers atomically.</p>
       <label className="phase-field">Original visit credential<input className="ui-input" name="key" type="password" defaultValue={legacy} maxLength={43} /></label>
       <label className="phase-field">Staff recovery exchange code (if credential lost)<input className="ui-input" name="recoveryCode" type="password" maxLength={43} /></label>
-      <label className="phase-field">Issue admission proof<input className="ui-input" name="issueProof" type="password" maxLength={2048} /></label>
-      <label className="phase-field">Exchange admission proof<input className="ui-input" name="exchangeProof" type="password" required maxLength={2048} /></label>
+      {!isEvaluation && <>
+        <label className="phase-field">Issue admission proof<input className="ui-input" name="issueProof" type="password" maxLength={2048} /></label>
+        <label className="phase-field">Exchange admission proof<input className="ui-input" name="exchangeProof" type="password" required maxLength={2048} /></label>
+      </>}
       <Button disabled={busy}>Open private visit</Button>
       <p>If both your original credential and device session are lost, contact the business for reviewed staff-assisted recovery.</p>
     </form>}
@@ -151,11 +167,14 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
           event.preventDefault()
           const issueProof = String(new FormData(event.currentTarget).get('switchProof') ?? '').trim()
           void perform(async () => {
-            const res = await write<{ exchange: string }>(path + '/issue', {}, 'POST', { 'X-Admission-Proof': issueProof })
+            const headers = issueProof ? { 'X-Admission-Proof': issueProof } : undefined
+            const res = await write<{ exchange: string }>(path + '/issue', {}, 'POST', headers, 'track')
             setNotice(`Transfer code (5-minute validity): ${res.exchange}`)
           })
         }}>
-          <label className="phase-field">Issue admission proof<input className="ui-input" name="switchProof" type="password" required maxLength={2048} /></label>
+          {!isEvaluation && (
+            <label className="phase-field">Issue admission proof<input className="ui-input" name="switchProof" type="password" required maxLength={2048} /></label>
+          )}
           <Button disabled={busy}>Create transfer code</Button>
         </form>
       </details>

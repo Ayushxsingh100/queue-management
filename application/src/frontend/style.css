@@ -66,6 +66,8 @@ body { margin: 0; min-width: 300px; background: var(--page); color: var(--text);
 .ui-button:not(:disabled):hover, .theme-option:hover { background: var(--soft); }
 .dialog-overlay { position: fixed; inset: 0; background: #0b17128c; z-index: 2; }
 .dialog-panel { position: fixed; z-index: 3; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: min(89vw, 28rem); padding: 1.5rem; border-radius: 1rem; background: var(--surface); border: 1px solid var(--border); }
+.turnstile-dialog { width: min(89vw, 28rem); padding: 1.5rem; border-radius: 1rem; background: var(--surface); color: var(--ink); border: 1px solid var(--border); margin: auto; }
+.turnstile-dialog::backdrop { background: #0b17128c; }
 .dialog-close { position: absolute; top: .9rem; right: .9rem; }
 .icon-button { cursor: pointer; padding: .45rem; border-radius: .45rem; }
 .theme-option { border: 1px solid var(--border); border-radius: .5rem; padding: .5rem .75rem; display: flex; gap: .6rem; cursor: pointer; }

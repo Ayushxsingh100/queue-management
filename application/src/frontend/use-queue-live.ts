@@ -58,6 +58,7 @@ export function useQueueLive<T extends Cursor>(
     let pending: Cursor | undefined
     let inFlight = false
     let refreshAfter = false
+    let estimatePaused = false
     let socket: WebSocket | undefined
     let openedAt = 0
     let attempts = 0
@@ -103,7 +104,7 @@ export function useQueueLive<T extends Cursor>(
       pending = undefined
       const options: RequestInit = { signal: lifetime.signal }
       if (key) options.headers = { 'X-Queue-Key': key }
-      if (publicEstimate) options.headers = { 'X-Public-Wait-Estimate': '1' }
+      if (publicEstimate && !estimatePaused) options.headers = { 'X-Public-Wait-Estimate': '1' }
       try {
         const data = await call<T>(endpoint, options)
         if (!active()) return
@@ -117,6 +118,19 @@ export function useQueueLive<T extends Cursor>(
         }
       } catch (error) {
         if (!active()) return
+        if (publicEstimate && !estimatePaused && error instanceof ApiFailure && error.status === 499) {
+          estimatePaused = true
+          try {
+            const fallbackData = await call<T>(endpoint, { signal: lifetime.signal })
+            if (!active()) return
+            cursor = fallbackData
+            update({ data: fallbackData, error: undefined, loading: false })
+            return
+          } catch (innerError) {
+            update({ error: innerError, loading: false })
+            return
+          }
+        }
         if (error instanceof ApiFailure && [401, 403, 404].includes(error.status)) {
           terminal = true
           disconnect()
@@ -238,6 +252,7 @@ export function useQueueLive<T extends Cursor>(
     }
 
     requestRefresh.current = () => {
+      estimatePaused = false
       if (terminal || attempts >= MAX_RETRIES) {
         terminal = false
         attempts = 0

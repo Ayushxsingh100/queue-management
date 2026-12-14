@@ -14,9 +14,14 @@ export type AssessChallenge = (token: string) => Promise<unknown>
 
 const DEFAULT_SITEVERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify'
 const TURNSTILE_TEST_SECRET = /^[123]x0+AA$/
+const TURNSTILE_TEST_SITE_KEY = /^[123]x0+[A-Za-z0-9]{2}$/
 
 export function isCloudflareTurnstileTestKey(secret: unknown): boolean {
   return typeof secret === 'string' && TURNSTILE_TEST_SECRET.test(secret.trim())
+}
+
+export function isCloudflareTurnstileTestSiteKey(siteKey: unknown): boolean {
+  return typeof siteKey === 'string' && TURNSTILE_TEST_SITE_KEY.test(siteKey.trim())
 }
 
 export async function approvedChallenge(

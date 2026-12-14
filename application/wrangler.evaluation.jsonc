@@ -15,10 +15,28 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
     "run_worker_first": [
+      "/",
+      "/about",
+      "/eval-access",
+      "/robots.txt",
       "/api",
       "/api/*",
       "/app",
-      "/app/*"
+      "/app/*",
+      "/auth",
+      "/auth/*",
+      "/workspace",
+      "/workspace/*",
+      "/platform",
+      "/platform/*",
+      "/profile/*",
+      "/book/*",
+      "/embed/*",
+      "/appointment/*",
+      "/queue-pass/*",
+      "/waiting/*",
+      "/waitlist-pass/*",
+      "/guest-access/*"
     ]
   },
   "vars": {
@@ -28,6 +46,7 @@
     "EVALUATION_ACCESS_MODE": "closed",
     "EVALUATION_MAX_BUSINESSES": "1",
     "EVALUATION_SCHEDULER_ENABLED": "false",
+    "TURNSTILE_SITE_KEY": "EVALUATION_TURNSTILE_SITE_KEY_PLACEHOLDER",
     "EVALUATION_ALLOWED_HOST": "EVALUATION_HOST_PLACEHOLDER.workers.dev",
     "APP_ORIGIN": "https://EVALUATION_HOST_PLACEHOLDER.workers.dev",
     "WEBAUTHN_RP_ID": "EVALUATION_HOST_PLACEHOLDER.workers.dev"
@@ -36,8 +55,8 @@
   // - TURNSTILE_SECRET_KEY (real hosted Turnstile widget secret; test keys are rejected)
   // - EVALUATION_ACCESS_SECRET (32+ char maintainer closed-evaluation access secret)
   // - EVALUATION_BOOTSTRAP_DIGEST (optional 43-char base64url SHA-256 digest during initial bootstrap; delete immediately afterward)
-  // - EVALUATION_BOOTSTRAP_EXPIRES_AT (optional UTC epoch ms deadline for bootstrap secret)
-  // Remote Cron Triggers remain intentionally omitted and disabled in Phase 14.
+  // - EVALUATION_BOOTSTRAP_EXPIRES_AT (required UTC epoch ms deadline whenever EVALUATION_BOOTSTRAP_DIGEST is set)
+  // Remote Cron Triggers remain intentionally omitted and disabled in Phase 14.1.
   "durable_objects": {
     "bindings": [
       {

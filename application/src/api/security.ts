@@ -26,6 +26,20 @@ export const securityHeaders: Readonly<Record<string, string>> = Object.freeze({
   'Cache-Control': 'private, no-store',
 })
 
+/**
+ * Narrow Turnstile-compatible CSP and anti-indexing headers scoped strictly to isolated evaluation HTML documents
+ * and evaluation Worker API responses. Keeps static production `_headers` and `securityHeaders` unchanged.
+ */
+export const evaluationSecurityHeaders: Readonly<Record<string, string>> = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Content-Security-Policy': "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src 'self' https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'",
+  'Cache-Control': 'private, no-store',
+  'X-Robots-Tag': 'noindex, nofollow',
+})
+
 export function isResourceId(value: string): boolean {
   return /^[a-z0-9][a-z0-9-]{0,63}$/.test(value)
 }

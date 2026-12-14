@@ -65,8 +65,9 @@ try {
       if (migrated.version>=34) target.exec('UPDATE local_system_job_grants SET generation=generation+1,enabled=0,lease=NULL,lease_until=NULL')
       if (migrated.version>=45) {
         target.prepare('UPDATE evaluation_sessions SET revoked_at=? WHERE revoked_at IS NULL').run(now)
-        target.prepare('UPDATE evaluation_invitations SET revoked_at=? WHERE revoked_at IS NULL AND uses_count<max_uses').run(now)
+        target.prepare('UPDATE evaluation_invitations SET revoked_at=? WHERE revoked_at IS NULL').run(now)
       }
+      if (migrated.version>=46) target.exec('UPDATE evaluation_activation SET generation=generation+1,suspended=1')
       target.prepare('UPDATE account_profiles SET recovery_epoch=recovery_epoch+1').run()
       target.prepare('UPDATE queue_lanes SET epoch=?,version=version+1').run(epoch)
       target.exec('COMMIT')

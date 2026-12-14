@@ -13,7 +13,9 @@ export type RoomAudience = Readonly<{ kind: 'public' }> |
     visitKind?: 'appointment' | 'queue'
     visitId?: string
   }>
-export type RoomSubscription = RoomTarget & RoomAudience & { expires: number }
+export type EvaluationSocketAuthority = Readonly<{ sessionId: string; generation: number }>
+type ScopedAudience = RoomAudience & { evaluation?: EvaluationSocketAuthority }
+export type RoomSubscription = RoomTarget & ScopedAudience & { expires: number }
 
 export function attachment(value: unknown): RoomSubscription | undefined {
   if (!value || typeof value !== 'object' ||
@@ -21,7 +23,16 @@ export function attachment(value: unknown): RoomSubscription | undefined {
       !('laneId' in value) || typeof value.laneId !== 'string' || !isResourceId(value.laneId) ||
       !('expires' in value) || typeof value.expires !== 'number' || !Number.isSafeInteger(value.expires) ||
       !('kind' in value)) return
-  const base = { businessId: value.businessId, laneId: value.laneId, expires: value.expires }
+  let evaluation: EvaluationSocketAuthority | undefined
+  if ('evaluation' in value && value.evaluation !== undefined) {
+    const authority = value.evaluation
+    if (!authority || typeof authority !== 'object' ||
+        !('sessionId' in authority) || typeof authority.sessionId !== 'string' || !isResourceId(authority.sessionId) ||
+        !('generation' in authority) || typeof authority.generation !== 'number' ||
+        !Number.isSafeInteger(authority.generation) || authority.generation < 1) return
+    evaluation = { sessionId: authority.sessionId, generation: authority.generation }
+  }
+  const base = { businessId: value.businessId, laneId: value.laneId, expires: value.expires, evaluation }
   if (value.kind === 'public') return { ...base, kind: value.kind }
   if (value.kind === 'guest' && 'entryId' in value && typeof value.entryId === 'string' && isResourceId(value.entryId) &&
       'digest' in value && validSecret(value.digest)) {
@@ -41,8 +52,23 @@ export function queueSocketExpiry(now: number) {
 
 export type SubscriptionState = 'active' | 'detached' | 'ended'
 
-export async function revalidateSubscriptions(store: Store, target: RoomTarget, audiences: readonly RoomAudience[]) {
+export async function revalidateSubscriptions(
+  store: Store, target: RoomTarget, audiences: readonly ScopedAudience[], evaluationDigest?: string,
+) {
   const bounded = audiences.slice(0, 64)
+  const evaluationGuard = evaluationDigest === undefined ? '' : `
+        WHEN NOT EXISTS(
+          SELECT 1 FROM evaluation_sessions s JOIN evaluation_activation c
+            ON c.singleton=1 AND c.suspended=0
+            AND c.generation=s.activation_generation AND c.access_secret_digest=s.access_secret_digest
+          WHERE s.session_id=json_extract(request.value,'$.evaluation.sessionId')
+            AND s.activation_generation=json_extract(request.value,'$.evaluation.generation')
+            AND s.access_secret_digest=? AND s.revoked_at IS NULL AND s.expires_at>${DB_NOW}
+        ) THEN 'detached'`
+  const evaluationExpiry = evaluationDigest === undefined ? 'NULL' : `(
+    SELECT s.expires_at FROM evaluation_sessions s
+    WHERE s.session_id=json_extract(request.value,'$.evaluation.sessionId')
+  )`
   const q: Query = query(`
     WITH lane AS (
       SELECT l.business_id,l.id,l.branch_id,p.published,coalesce(d.enabled,0) AS display_enabled
@@ -54,7 +80,7 @@ export async function revalidateSubscriptions(store: Store, target: RoomTarget, 
       WHERE l.business_id=? AND l.id=? AND NOT EXISTS(SELECT 1 FROM restore_quarantine)
     )
     SELECT CAST(request.key AS INTEGER) AS "index",
-      CASE
+      CASE${evaluationGuard}
         WHEN json_extract(request.value,'$.kind')='public' THEN
           CASE WHEN lane.published=1 AND lane.display_enabled=1 THEN 'active' ELSE 'detached' END
         WHEN e.id IS NULL OR e.joined_at<=${DB_NOW}-? THEN 'detached'
@@ -93,7 +119,8 @@ export async function revalidateSubscriptions(store: Store, target: RoomTarget, 
         WHEN coalesce(json_extract(request.value,'$.authMode'),'legacy')='candidate' AND g.session_expires IS NOT NULL
           THEN min(e.joined_at+?, g.session_expires)
         ELSE e.joined_at+?
-      END AS guestExpires
+      END AS guestExpires,
+      ${evaluationExpiry} AS evaluationExpires
     FROM lane CROSS JOIN json_each(?) request
     LEFT JOIN queue_entries e
       ON e.business_id=lane.business_id AND e.id=json_extract(request.value,'$.entryId')
@@ -107,6 +134,7 @@ export async function revalidateSubscriptions(store: Store, target: RoomTarget, 
       AND g.session_digest=json_extract(request.value,'$.digest')
     LEFT JOIN appointments a
       ON g.kind='appointment' AND a.business_id=lane.business_id AND a.id=g.visit_id
-  `, target.businessId, target.laneId, 7 * DAY, 7 * DAY, 7 * DAY, JSON.stringify(bounded))
-  return store.list<{ index: number; state: SubscriptionState; guestExpires: number | null }>(q)
+  `, target.businessId, target.laneId, ...(evaluationDigest === undefined ? [] : [evaluationDigest]),
+  7 * DAY, 7 * DAY, 7 * DAY, JSON.stringify(bounded))
+  return store.list<{ index: number; state: SubscriptionState; guestExpires: number | null; evaluationExpires: number | null }>(q)
 }

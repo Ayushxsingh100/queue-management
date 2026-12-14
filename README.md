@@ -2,7 +2,7 @@
 
 Queue Management combines scheduled appointments and walk-in visits in one queue for service businesses. It gives staff a workspace to manage daily operations and lets customers book, check in and follow their visit in a browser.
 
-**Release status: partial local release candidate.** The application is available for local evaluation with synthetic data. Production deployment, hosted security validation and regulated use require separate review.
+**Release status: hosted preparation baseline, evaluation disabled.** Local synthetic evaluation is available. The Phase 15A activation safeguards are pending independent review. Hosted evaluation, production deployment and regulated use require separate approval.
 
 ## Features
 

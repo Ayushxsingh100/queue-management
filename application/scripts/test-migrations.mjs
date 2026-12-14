@@ -235,6 +235,19 @@ try {
   assert.equal(select('SELECT count(*) AS count FROM evaluation_invitations')[0].count, 0)
   assert.equal(select('SELECT count(*) AS count FROM evaluation_sessions')[0].count, 0)
   console.log('Local D1 v44 to v45 upgrade preserved records and passed foreign_key_check.')
+  run(['execute','DB','--command', [
+    "INSERT INTO evaluation_invitations VALUES('old-invite','old-code','tester','Old invitation','old-secret',NULL,1,9999999999999,1,1,NULL)",
+    "INSERT INTO evaluation_sessions VALUES('old-token','old-session','old-invite','tester','Old session','old-secret',1,9999999999999,NULL)",
+  ].join('; ')])
+  copyFileSync(join('migrations', '0046_evaluation_activation_fence.sql'), join(migrations, '0046_evaluation_activation_fence.sql'))
+  console.log(run(['migrations', 'apply', 'DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 46)
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  assert.deepEqual(select(`SELECT
+    (SELECT count(*) FROM evaluation_sessions WHERE session_id='old-session' AND revoked_at IS NOT NULL) AS sessions,
+    (SELECT uses_count FROM evaluation_invitations WHERE id='old-invite' AND revoked_at IS NOT NULL) AS uses,
+    (SELECT count(*) FROM evaluation_activation) AS activations`), [{ sessions: 1, uses: 1, activations: 0 }])
+  console.log('Local D1 v45 to v46 fenced prior sessions and invitations while preserving history.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

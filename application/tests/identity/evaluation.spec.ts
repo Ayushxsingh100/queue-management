@@ -87,9 +87,11 @@ async function mountHostedRoute(context: BrowserContext, runtime: Miniflare, eva
 }
 
 test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isolate DO room throttling, emergency revocation & LR-R01 closure', async () => {
+  test.setTimeout(120_000)
   const evalHost = 'queue-eval-synthetic.example.workers.dev'
   const evalOrigin = `https://${evalHost}`
   const accessSecret = randomSecret(32)
+  const rotatedSecret = randomSecret(32)
   const turnstileSiteKey = '0x4AAAAAA_SYNTHETIC_SITE_KEY_' + 's'.repeat(12)
   const turnstileSecret = '0x4AAAAAA_SYNTHETIC_HOSTED_SECRET_KEY_' + 'd'.repeat(16)
   const usedTokens = new Set<string>()
@@ -122,11 +124,13 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
         compatibilityDate: '2026-12-10',
         modules: true,
         script: `export default { fetch(req, env) {
-          return req.headers.get('X-Test-Isolate') === 'B' ? env.WORKER_B.fetch(req) : env.WORKER_A.fetch(req);
+          const target = req.headers.get('X-Test-Isolate')
+          return (target === 'B' ? env.WORKER_B : target === 'C' ? env.WORKER_C : env.WORKER_A).fetch(req);
         } }`,
         serviceBindings: {
           WORKER_A: 'queue-management-evaluation-test',
           WORKER_B: 'queue-management-evaluation-isolate-b',
+          WORKER_C: 'queue-management-evaluation-isolate-c',
         },
       },
       {
@@ -187,6 +191,17 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
           })()
         },
       },
+      {
+        name: 'queue-management-evaluation-isolate-c',
+        compatibilityDate: '2026-12-10',
+        modules: true,
+        scriptPath: resolve('.wrangler/evaluation-fixture/evaluation-worker.js'),
+        bindings: { ...commonBindings, EVALUATION_ACCESS_SECRET: rotatedSecret },
+        d1Databases: { DB: 'queue-evaluation-spec-db' },
+        durableObjects: {
+          QUEUE_ROOMS: { className: 'QueueInvalidationRoom', scriptName: 'queue-management-evaluation-test' },
+        },
+      },
     ],
   }))
 
@@ -213,6 +228,7 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
     ) => {
       const headers: Record<string, string> = { ...(init.headers ?? {}) }
       if (workerName === 'queue-management-evaluation-isolate-b') headers['X-Test-Isolate'] = 'B'
+      if (workerName === 'queue-management-evaluation-isolate-c') headers['X-Test-Isolate'] = 'C'
       if (init.body !== undefined && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
         headers['Content-Type'] = 'application/json'
       }
@@ -258,11 +274,51 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
       body: { audience: 'tester', label: 'Workerd Tester', ttlMinutes: 60, maxUses: 1 },
     })
     expect(inviteRes.status).toBe(201)
-    const { code: inviteCode } = await inviteRes.json() as { code: string }
+    const { id: inviteId, code: inviteCode } = await inviteRes.json() as { id: string; code: string }
 
-    const testerGateRes = await call('/api/v2/evaluation/gate', { body: { code: inviteCode } })
-    expect(testerGateRes.status).toBe(200)
+    const redeem = (code: string, isolate = 'a') => callWorker('queue-management-evaluation-isolate-' + isolate,
+      '/api/v2/evaluation/gate', { body: { code } })
+    const contenders = await Promise.all([redeem(inviteCode), redeem(inviteCode, 'b')])
+    expect(contenders.map(item => item.status).sort()).toEqual([200, 403])
+    const testerGateRes = contenders.find(item => item.status === 200)!
     const testerGateCookie = (testerGateRes.headers.get('Set-Cookie') ?? '').split(';')[0]!
+    const { sessionId: testerSessionId } = await testerGateRes.json() as { sessionId: string }
+    const committed = (id: string) => db.prepare(`SELECT uses_count AS uses,
+      (SELECT count(*) FROM evaluation_sessions WHERE invitation_id=i.id) AS sessions,
+      (SELECT count(*) FROM evaluation_sessions WHERE invitation_id=i.id AND revoked_at IS NULL) AS active
+      FROM evaluation_invitations i WHERE id=?`).bind(id).first()
+    expect(await committed(inviteId)).toEqual({ uses: 1, sessions: 1, active: 1 })
+    const issue = async (label: string, maxUses = 1) => {
+      const response = await call('/api/v2/evaluation/invitations', {
+        headers: { 'X-Evaluation-Access': accessSecret }, body: { audience: 'tester', label, maxUses },
+      })
+      expect(response.status).toBe(201)
+      return await response.json() as { code: string; id: string }
+    }
+    const multi = await issue('Multiple uses', 2)
+    const results = await Promise.all([redeem(multi.code), redeem(multi.code, 'b'), redeem(multi.code), redeem(multi.code, 'b')])
+    expect(results.map(item => item.status).sort()).toEqual([200, 200, 403, 403])
+    expect(await committed(multi.id)).toEqual({ uses: 2, sessions: 2, active: 2 })
+
+    const rollback = await issue('Rollback fixture')
+    await db.prepare(`CREATE TRIGGER reject_test_session BEFORE UPDATE OF uses_count ON evaluation_invitations
+      WHEN NEW.label='Rollback fixture' BEGIN SELECT RAISE(ABORT,'synthetic transaction failure'); END`).run()
+    expect((await redeem(rollback.code, 'b')).status).toBe(503)
+    expect(await committed(rollback.id)).toEqual({ uses: 0, sessions: 0, active: 0 })
+    await db.prepare('DROP TRIGGER reject_test_session').run()
+    expect((await redeem(rollback.code)).status).toBe(200)
+    expect(await committed(rollback.id)).toEqual({ uses: 1, sessions: 1, active: 1 })
+
+    const raced = await issue('Concurrent invitation revoke')
+    const [racedRedemption, racedRevocation] = await Promise.all([
+      redeem(raced.code, 'b'),
+      call('/api/v2/evaluation/invitations/' + raced.id, { method: 'DELETE', headers: { 'X-Evaluation-Access': accessSecret } }),
+    ])
+    expect(racedRevocation.status).toBe(200)
+    expect([200, 403]).toContain(racedRedemption.status)
+    const racedUses = Number(racedRedemption.status === 200)
+    expect(await committed(raced.id)).toEqual({ uses: racedUses, sessions: racedUses, active: racedUses })
+    expect((await redeem(raced.code, 'b')).status).toBe(403)
 
     // 3. Invited tester accesses catalog & checks in appointment; opens guest cookie & public display
     expect((await call('/api/v2/public/synthetic-eval-studio/booking/catalog', { headers: { Cookie: testerGateCookie } })).status).toBe(200)
@@ -299,6 +355,12 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
           ...(workerName === 'queue-management-evaluation-isolate-b' ? { 'X-Test-Isolate': 'B' } : {}),
         },
       })
+
+    expect((await openWs('queue-management-evaluation-test',
+      '/api/v2/guest-access/appointment/appt-eval-1/queue/entry-eval-walkin-1/live',
+      `${testerGateCookie}; ${guestCookie}`)).status).toBe(404)
+    expect((await openWs('queue-management-evaluation-test',
+      '/api/v2/public/synthetic-other-business/waiting/lane-eval-main/live', testerGateCookie)).status).toBe(404)
 
     const ws1 = await openWs('queue-management-evaluation-test', `/api/v2/guest-access/appointment/appt-eval-1/queue/${linkedEntryId}/live`, `${testerGateCookie}; ${guestCookie}`)
     expect(ws1.status).toBe(101)
@@ -351,15 +413,105 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
     expect(pdfRes.status).toBe(200)
     expect(pdfRes.headers.get('Content-Type')).toContain('application/pdf')
 
-    // 7. HE-06 Emergency session revocation immediately revokes D1 sessions & closes remaining active DO WebSockets
-    const revokeAllRes = await call('/api/v2/evaluation/sessions/revoke-all', {
-      headers: { 'X-Evaluation-Access': accessSecret },
-      body: {},
+    const publicLive = '/api/v2/public/synthetic-eval-studio/waiting/lane-eval-main/live'
+    const closeCode = (socket: NonNullable<typeof ws1.webSocket>) =>
+      new Promise<number>(resolve => socket.addEventListener('close', event => resolve(event.code), { once: true }))
+    const openPublic = async (cookie: string) => {
+      const response = await openWs('queue-management-evaluation-test', publicLive, cookie)
+      expect(response.status).toBe(101)
+      const socket = response.webSocket!
+      socket.accept()
+      return socket
+    }
+    const revokeSession = (sessionId: string) => call('/api/v2/evaluation/sessions/' + sessionId, {
+      method: 'DELETE', headers: { 'X-Evaluation-Access': accessSecret },
     })
-    expect(revokeAllRes.status).toBe(200)
+
+    // Force the actual Workerd object to hibernate, preserving its socket
+    // attachments. The next event must rediscover and close the revoked session.
+    const namespace = await runtime.getDurableObjectNamespace('QUEUE_ROOMS', 'queue-management-evaluation-test')
+    const room = namespace.idFromName('biz-eval-studio:lane-eval-main')
+    const hibernate = async () => {
+      expect((await namespace.get(room).fetch('https://queue.internal/revalidate', { method: 'POST' })).status).toBe(204)
+      await runtime.unsafeEvictDurableObject('queue-management-evaluation-test', 'QueueInvalidationRoom',
+        { id: room.toString(), webSockets: 'hibernate' })
+    }
+    await hibernate()
+    expect((await revokeSession(testerSessionId)).status).toBe(200)
     expect(await sock2Closed).toBe(subscriptionRefreshCode)
+    expect((await openWs('queue-management-evaluation-test', publicLive, testerGateCookie)).status).toBe(403)
+
+    const emergencyInvite = await issue('Emergency race')
+    const [logoutGate, expiryGate] = results.filter(item => item.status === 200)
+    const logoutCookie = logoutGate!.headers.get('Set-Cookie')!.split(';')[0]!
+    const expiryCookie = expiryGate!.headers.get('Set-Cookie')!.split(';')[0]!
+    const expiryState = await call('/api/v2/evaluation/gate', { headers: { Cookie: expiryCookie } })
+    const { sessionId: expirySessionId } = await expiryState.json() as { sessionId: string }
+    const expiryAt = Date.now() + 5_000
+    await db.prepare('UPDATE evaluation_sessions SET expires_at=? WHERE session_id=?').bind(expiryAt, expirySessionId).run()
+    const logoutSocket = await openPublic(logoutCookie)
+    const logoutClosed = closeCode(logoutSocket)
+    const expirySocket = await openPublic(expiryCookie)
+    const expiryClosed = closeCode(expirySocket)
+    expect((await call('/api/v2/evaluation/gate', { method: 'DELETE', headers: { Cookie: logoutCookie } })).status).toBe(204)
+    expect(await logoutClosed).toBe(subscriptionRefreshCode)
+    expect((await openWs('queue-management-evaluation-test', publicLive, logoutCookie)).status).toBe(403)
+    expect(await expiryClosed).toBe(subscriptionRefreshCode)
+    expect((await openWs('queue-management-evaluation-test', publicLive, expiryCookie)).status).toBe(403)
+
+    const racingSession = await redeem((await issue('Concurrent socket')).code)
+    const racingCookie = racingSession.headers.get('Set-Cookie')!.split(';')[0]!
+    const { sessionId: racingId } = await racingSession.json() as { sessionId: string }
+    const [racingSocket, racingRevoke] = await Promise.all([
+      openWs('queue-management-evaluation-isolate-b', publicLive, racingCookie),
+      revokeSession(racingId),
+    ])
+    expect(racingRevoke.status).toBe(200)
+    expect([101, 403, 404]).toContain(racingSocket.status)
+    if (racingSocket.webSocket) {
+      const closed = closeCode(racingSocket.webSocket)
+      racingSocket.webSocket.accept()
+      expect(await closed).toBe(subscriptionRefreshCode)
+    }
+    expect((await openWs('queue-management-evaluation-test', publicLive, racingCookie)).status).toBe(403)
+
+    // HE-06 and HA-02: honest outcomes on either side of the D1 commit order.
+    await hibernate()
+    const emergencySocket = await openPublic(opGateCookie)
+    const emergencyClosed = closeCode(emergencySocket)
+    const [revokeAllRes, emergencyRedemption] = await Promise.all([
+      call('/api/v2/evaluation/sessions/revoke-all', { headers: { 'X-Evaluation-Access': accessSecret }, body: {} }),
+      redeem(emergencyInvite.code, 'b'),
+    ])
+    expect(revokeAllRes.status).toBe(200)
+    expect(await emergencyClosed).toBe(subscriptionRefreshCode)
+    expect([200, 403]).toContain(emergencyRedemption.status)
+    const emergencyUses = Number(emergencyRedemption.status === 200)
+    expect(await committed(emergencyInvite.id)).toEqual({ uses: emergencyUses, sessions: emergencyUses, active: 0 })
     expect((await call('/api/v2/public/synthetic-eval-studio/booking/catalog', { headers: { Cookie: testerGateCookie } })).status).toBe(403)
     expect((await call('/api/v2/platform', { headers: { Cookie: `${opGateCookie}; ${staffCookie}` } })).status).toBe(403)
+    const { generation } = await revokeAllRes.json() as { generation: number }
+    const resume = (expected: number) => callWorker('queue-management-evaluation-isolate-c',
+      '/api/v2/evaluation/sessions/resume', { headers: { 'X-Evaluation-Access': rotatedSecret }, body: { generation: expected } })
+    expect((await resume(generation - 1)).status).toBe(409)
+    const [resumed, staleIssue] = await Promise.all([
+      resume(generation),
+      call('/api/v2/evaluation/gate', { headers: { 'X-Evaluation-Access': accessSecret }, body: {} }),
+    ])
+    expect(resumed.status).toBe(200)
+    expect(staleIssue.status).toBe(403)
+    expect((await resume(generation)).status).toBe(409)
+    expect((await redeem(emergencyInvite.code, 'c')).status).toBe(403)
+    expect((await callWorker('queue-management-evaluation-isolate-c', '/api/v2/evaluation/gate',
+      { headers: { 'X-Evaluation-Access': rotatedSecret }, body: {} })).status).toBe(200)
+
+    const fresh = await callWorker('queue-management-evaluation-isolate-c', '/api/v2/evaluation/invitations',
+      { headers: { 'X-Evaluation-Access': rotatedSecret }, body: { audience: 'tester', label: 'Quarantine fixture' } })
+    expect(fresh.status).toBe(201)
+    const quarantined = await fresh.json() as { code: string; id: string }
+    await db.prepare('INSERT INTO restore_quarantine VALUES(1,?,?,?)').bind('test-epoch', 'a'.repeat(64), now).run()
+    expect((await redeem(quarantined.code, 'c')).status).toBe(403)
+    expect(await committed(quarantined.id)).toEqual({ uses: 0, sessions: 0, active: 0 })
   } finally {
     await runtime.dispose()
   }

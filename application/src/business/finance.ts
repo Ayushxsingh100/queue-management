@@ -146,8 +146,14 @@ function obligationCommand(action: ObligationAction, data: Record<string,unknown
 function guestAccess(visit: 'appointment' | 'walk-in', visitId: string, tokenDigest: string) {
   const table = visit==='appointment' ? 'appointments' : 'queue_entries'
   const column = visit==='appointment' ? 'appointment_id' : 'queue_id'
+  const revocationFilter = visit === 'appointment'
+    ? `(gs.kind='appointment' AND gs.visit_id=v.id) OR EXISTS(SELECT 1 FROM queue_entries qe WHERE qe.business_id=v.business_id AND qe.appointment_id=v.id AND gs.kind='queue' AND gs.visit_id=qe.id)`
+    : `(gs.kind='queue' AND gs.visit_id=v.id) OR (v.appointment_id IS NOT NULL AND gs.kind='appointment' AND gs.visit_id=v.appointment_id)`
   return query(`o.business_id=(SELECT v.business_id FROM ${table} v JOIN businesses b ON b.id=v.business_id
-    WHERE b.status='active' AND v.id=? AND v.guest_digest=? LIMIT 1) AND o.${column}=?`,
+    WHERE b.status='active' AND v.id=? AND v.guest_digest=?
+      AND NOT EXISTS(SELECT 1 FROM guest_credential_states gs
+        WHERE gs.business_id=v.business_id AND (gs.legacy_proof_revoked=1 OR gs.fully_revoked=1) AND (${revocationFilter}))
+    LIMIT 1) AND o.${column}=?`,
   visitId,tokenDigest,visitId)
 }
 

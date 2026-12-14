@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, it } from 'vitest'
 import { claimLocalNoShow, finishLocalNoShow, runLocalScheduler } from '../../src/business/local-system-jobs'
+import { generateUpcomingTurnNotifications } from '../../src/business/communications'
 import { Store } from '../../src/persistence/d1/store'
 import { testSQLiteBinding } from '../fixtures/native-sqlite-d1'
 
@@ -70,5 +71,46 @@ it('skips grant lease writes when no work is due in non-empty idle scheduler cyc
     expect(await runLocalScheduler(store)).toMatchObject({ claimed: false, completed: false })
     expect(db.prepare('SELECT total_changes() AS n').get()?.n).toBe(beforeChanges)
     expect(db.prepare('SELECT count(*) AS n FROM local_system_job_runs').get()?.n).toBe(0)
+  } finally { db.close() }
+})
+
+it('generates consent-gated upcoming-turn notices without duplicate alerts and processes post-service follow-up', async () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec('PRAGMA foreign_keys=ON')
+    const migrations = new URL('../../migrations/', import.meta.url)
+    for (const file of readdirSync(migrations).filter(name => /^\d{4}_.+\.sql$/.test(name)).sort()) db.exec(readFileSync(new URL(file, migrations), 'utf8'))
+    const dHex = 'x'.repeat(43)
+    const now = Date.now()
+    db.exec(`INSERT INTO businesses VALUES('notif','synthetic-notif','active');
+      INSERT INTO branches(business_id,id,display_name) VALUES('notif','main','Main');
+      INSERT OR IGNORE INTO operation_branches(business_id,id,time_zone) VALUES('notif','main','UTC');
+      INSERT INTO operation_staff(business_id,id,name,designation,bio,skills,specialisations,active)
+        VALUES('notif','provider','Provider','','','[]','[]',1);
+      INSERT INTO operation_services(business_id,id,name,description,mode,duration_minutes,before_minutes,after_minutes,
+        price_minor,currency,notice_minutes,advance_minutes,instructions,questions,active)
+        VALUES('notif','svc','Svc','','hybrid',15,0,0,0,'INR',0,1440,'','[]',1);
+      INSERT INTO operation_staff_branches VALUES('notif','provider','main');
+      INSERT INTO operation_service_staff VALUES('notif','svc','provider');
+      INSERT INTO operation_service_branches VALUES('notif','svc','main');
+      INSERT INTO queue_lanes(business_id,id,branch_id,name,status,mode,epoch) VALUES('notif','lane','main','Desk','open','fcfs','ep-n1');
+      INSERT INTO communication_settings(business_id,upcoming_turn_threshold,followup_enabled,followup_delay_minutes,followup_message,updated_at)
+        VALUES('notif',2,1,5,'Thanks!',${now});
+      INSERT INTO queue_entries(business_id,lane_id,id,branch_id,service_id,source,status,token,local_day,customer_name,guest_digest,joined_at,version)
+        VALUES('notif','lane','e1','main','svc','walk-in','waiting',1,'2027-01-04','A','${dHex}',${now - 2000},1),
+              ('notif','lane','e2','main','svc','walk-in','waiting',2,'2027-01-04','B','${dHex}',${now - 1000},1);
+      INSERT INTO communication_preferences VALUES('notif','walk-in','e2',NULL,'e2',1,${now});`)
+    const store = new Store(testSQLiteBinding(db))
+    // e2 is at position 2 <= threshold 2 with consent enabled -> generates once
+    const first = await generateUpcomingTurnNotifications(store, 'notif', 'main')
+    expect(first).toBe(1)
+    const second = await generateUpcomingTurnNotifications(store, 'notif', 'main')
+    expect(second).toBe(0)
+    // Opt-in post-service follow-up outbox created on completion trigger (delay=0 -> due immediately)
+    db.exec(`UPDATE queue_entries SET status='called',staff_id='provider',version=2 WHERE id='e2';
+      UPDATE queue_entries SET status='serving',started_at=${now},version=3 WHERE id='e2';
+      UPDATE queue_entries SET status='completed',completed_at=${now},version=4 WHERE id='e2';`)
+    const followups = db.prepare("SELECT count(*) AS n FROM communication_outbox WHERE business_id='notif' AND event='post_service_followup'").get()?.n
+    expect(followups).toBe(1)
   } finally { db.close() }
 })

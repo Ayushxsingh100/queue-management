@@ -49,10 +49,21 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
       (SELECT local_day FROM appointments WHERE business_id=e.business_id AND id=?) AS existingDate
     FROM platform_entitlements e WHERE e.business_id=? AND ${scope.text}`,except??null,business,...scope.values))
   if (plan && !plan.effective && !plan.existingDate) return {slots:[]}
-  const rules = await store.list<Rule>(query(`
-    SELECT scope,staff_id AS staffId,week,overrides,blocked FROM operation_calendars WHERE business_id=?
-      AND (scope='business' OR branch_id=? OR staff_id IN(SELECT value FROM json_each(?))) AND ${scope.text}`,
-      business,branch,JSON.stringify(eligible.map(staff=>staff.staffId)),...scope.values))
+  const [rules, serviceRule, approvedLeaves] = await Promise.all([
+    store.list<Rule>(query(`
+      SELECT scope,staff_id AS staffId,week,overrides,blocked FROM operation_calendars WHERE business_id=?
+        AND (scope='business' OR branch_id=? OR staff_id IN(SELECT value FROM json_each(?))) AND ${scope.text}`,
+      business,branch,JSON.stringify(eligible.map(staff=>staff.staffId)),...scope.values)),
+    store.first<{ timeZone: string; weeklyJson: string; overridesJson: string }>(query(`
+      SELECT time_zone AS timeZone,weekly_json AS weeklyJson,overrides_json AS overridesJson
+      FROM service_calendars WHERE business_id=? AND service_id=? AND ${scope.text}`,
+      business, service, ...scope.values)),
+    store.list<{ staffId: string; start: number; end: number }>(query(`
+      SELECT staff_id AS staffId,starts_at AS start,ends_at AS end FROM staff_leave_requests
+      WHERE business_id=? AND status='approved' AND staff_id IN(SELECT value FROM json_each(?))
+        AND starts_at<? AND ends_at>? AND ${scope.text} LIMIT 200`,
+      business, JSON.stringify(eligible.map(staff=>staff.staffId)), to+480*60000, from-480*60000, ...scope.values)),
+  ])
   const common = rules.filter(rule=>rule.scope !== 'staff')
   if (common.length !== 2) return {slots:[]}
   const occupied = await store.list<{staffId:string;start:number;end:number}>(query(`
@@ -93,14 +104,23 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
     const match = rules.find(rule=>rule.staffId === staff.staffId)
     if (!match) return []
     const applicable = [...common,match]
-    const calendars: Calendar[] = applicable.map(rule=>({
-      timeZone: rule.scope==='branch' ? staff.branchZone : staff.businessZone,
-      weekly: JSON.parse(rule.week) as WeeklyWindow[],
-      overrides: Object.fromEntries((JSON.parse(rule.overrides) as {date:string;windows:CivilWindow[]}[])
-        .map(override=>[override.date,override.windows])),
-    }))
+    const calendars: Calendar[] = [
+      ...applicable.map(rule=>({
+        timeZone: rule.scope==='branch' ? staff.branchZone : staff.businessZone,
+        weekly: JSON.parse(rule.week) as WeeklyWindow[],
+        overrides: Object.fromEntries((JSON.parse(rule.overrides) as {date:string;windows:CivilWindow[]}[])
+          .map(override=>[override.date,override.windows])),
+      })),
+      ...(serviceRule ? [{
+        timeZone: serviceRule.timeZone,
+        weekly: JSON.parse(serviceRule.weeklyJson) as WeeklyWindow[],
+        overrides: Object.fromEntries((JSON.parse(serviceRule.overridesJson) as {date:string;windows:CivilWindow[]}[])
+          .map(override=>[override.date,override.windows])),
+      }] : []),
+    ]
     const blocked = [...applicable.flatMap(rule=>JSON.parse(rule.blocked) as InstantRange[]),
-      ...occupied.filter(item=>item.staffId===staff.staffId)]
+      ...occupied.filter(item=>item.staffId===staff.staffId),
+      ...approvedLeaves.filter(item=>item.staffId===staff.staffId)]
     return findAvailability({from,to,now,calendars,blocked,durationMinutes:staff.duration,
       beforeMinutes:staff.before,afterMinutes:staff.after,noticeMinutes:staff.notice,advanceMinutes:staff.advance,
       limit:128}).filter(slot=>dateAllowed(bookingDay(staff.branchZone,slot.start),staff.staffId)).map(slot=>({...staff,...slot}))

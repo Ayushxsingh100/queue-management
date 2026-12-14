@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chooseQueueEntry, estimateQueue, type QueueCandidate, type QueueInput, type QueuePolicy, type QueueStaff } from '../../src/domain/queue'
+import { chooseQueueDispatch, chooseQueueEntry, estimateQueue, type QueueCandidate, type QueueInput, type QueuePolicy, type QueueStaff } from '../../src/domain/queue'
 
 const minute = 60_000
 const now = Date.UTC(2027, 0, 4, 10)
@@ -69,6 +69,17 @@ describe('hybrid queue dispatch', () => {
     const input = { ...fixture, staff: [{ ...staff, working: [window(0, 10), window(10, 25)] }] }
     expect(choose({ ...input, entries: [z, a] })).toBe('a')
     expect(choose({ ...input, entries: [a, z] })).toBe('a')
+  })
+
+  it('honours manual ordinal ordering and balances staff workload targets', () => {
+    const firstJoined = { ...walkIn, id: 'earlier', joinedAt: time(-30), eligibleAt: time(-30), manualOrder: 5 }
+    const reordered = { ...walkIn, id: 'bumped', joinedAt: time(-5), eligibleAt: time(-5), manualOrder: 1 }
+    expect(choose({ ...fixture, entries: [firstJoined, reordered] })).toBe('bumped')
+
+    const s1 = { ...staff, id: 'busy-staff', activeLoad: 4, workloadTarget: 4 }
+    const s2 = { ...staff, id: 'light-staff', activeLoad: 1, workloadTarget: 4 }
+    const dispatched = chooseQueueDispatch({ ...fixture, entries: [walkIn], staff: [s1, s2] })
+    expect(dispatched?.staffId).toBe('light-staff')
   })
 })
 

@@ -979,13 +979,17 @@ test('exports and imports tenant shard including shared identities, credentials,
     INSERT OR IGNORE INTO memberships(business_id,user_id,role_id,status)
       VALUES('alpha','owner','owner','active'),('alpha','staff-user','staff','active'),('beta','other-user','owner','active');
     INSERT INTO credentials(id,user_id,public_key,signature_counter,created_at,revoked_at)
-      VALUES('cred-owner','owner',X'010203',1,1000,NULL),('cred-other','other-user',X'040506',1,1000,NULL);
+      VALUES('cred-owner','owner',X'010203',1,1000,NULL),('cred-owner-backup','owner',X'070809',1,1000,NULL),('cred-other','other-user',X'040506',1,1000,NULL);
     INSERT INTO business_media_blobs(business_id,digest,mime_type,byte_size,width,height,png,created_at)
       VALUES('alpha','${blobDigest}','image/png',60,1,1,X'${hexPng}',1000);
     INSERT INTO entity_media(business_id,kind,entity_id,digest,visibility,updated_at)
       VALUES('alpha','service','service','${blobDigest}','public',1000);
     INSERT INTO platform_audit(id,actor_id,business_id,action,reason,at)
       VALUES('audit-sub-1','owner','alpha','create-subscription-invoice','shard audit',1000);
+    INSERT OR IGNORE INTO commercial_plans(plan_id,version,name,description,interval,price_minor,trial_days,staff_limit,branch_limit,service_limit,booking_limit,queue_feature,analytics_feature,integration_feature,audit_id)
+      VALUES('plan-1',1,'Shard Plan','Shard commercial plan','monthly',50000,14,10,5,20,100,1,1,1,'audit-sub-1');
+    INSERT OR IGNORE INTO commercial_access_periods(business_id,version,request_id,plan_id,plan_version,mode,period_start,period_end,audit_id)
+      VALUES('alpha',1,NULL,'plan-1',1,'complimentary',1000,2000,'audit-sub-1');
     INSERT INTO platform_subscription_invoices(id,business_id,invoice_number,period_kind,period_version,status,plan_id,plan_name,
       period_start,period_end,subtotal_minor,discount_minor,tax_bps,tax_minor,total_minor,currency,snapshot_json,issued_at,created_by,audit_id,created_at)
       VALUES('sub-inv-1','alpha','SYN-SUB-SHARD-1','commercial',1,'issued','plan-1','Shard Plan',1000,2000,50000,0,0,0,50000,'INR',
@@ -1005,6 +1009,7 @@ test('exports and imports tenant shard including shared identities, credentials,
     const cols = db.prepare('SELECT name FROM pragma_table_info(?) ORDER BY cid').all(table).map(c => c.name)
     let rows = []
     if (table === 'businesses') rows = db.prepare(`SELECT * FROM "businesses" WHERE id='alpha'`).all()
+    else if (table === 'commercial_plans') rows = db.prepare('SELECT * FROM commercial_plans').all()
     else if (cols.includes('business_id')) rows = db.prepare(`SELECT * FROM ${quoted(table)} WHERE business_id='alpha' OR business_id IS NULL`).all()
     else if (table === 'users') rows = db.prepare(`SELECT * FROM users WHERE id IN (${memberPlaceholders})`).all(...memberIds)
     else if (['account_profiles', 'credentials'].includes(table)) rows = db.prepare(`SELECT * FROM ${quoted(table)} WHERE user_id IN (${memberPlaceholders})`).all(...memberIds)
@@ -1028,23 +1033,75 @@ test('exports and imports tenant shard including shared identities, credentials,
     assert.deepEqual(shard.prepare('PRAGMA foreign_key_check').all(), [])
     assert.equal(shard.prepare('SELECT count(*) AS n FROM businesses').get().n, 1)
     assert.equal(shard.prepare('SELECT count(*) AS n FROM memberships').get().n, 2)
-    assert.equal(shard.prepare('SELECT count(*) AS n FROM credentials').get().n, 1)
+    assert.equal(shard.prepare('SELECT count(*) AS n FROM credentials').get().n, 2)
     assert.equal(shard.prepare('SELECT count(*) AS n FROM business_media_blobs').get().n, 1)
     assert.equal(shard.prepare('SELECT amount_minor FROM platform_subscription_payments').get().amount_minor, 50000)
 
-    // Directory placement routing state machine supporting generation-fenced cutover AND rollback
-    const routingDirectory = new Map([['alpha', { shard: 'primary', gen: 1 }], ['beta', { shard: 'primary', gen: 1 }]])
-    const cutover = (tenant, target, expectedGen) => {
-      const cur = routingDirectory.get(tenant)
-      if (!cur || cur.gen !== expectedGen) return false
-      routingDirectory.set(tenant, { shard: target, gen: expectedGen + 1 })
-      return true
+    // Durable SQLite tenant routing directory supporting generation-fenced cutover, failure recovery, revocation propagation & rollback
+    for (const targetDb of [db, shard]) {
+      targetDb.exec(`CREATE TABLE IF NOT EXISTS tenant_routing_directory (
+        business_id TEXT PRIMARY KEY,
+        shard_id TEXT NOT NULL,
+        routing_generation INTEGER NOT NULL CHECK(routing_generation > 0),
+        status TEXT NOT NULL CHECK(status IN ('active','migrating','rolled_back')),
+        updated_at INTEGER NOT NULL
+      ) STRICT;`)
     }
-    assert.equal(cutover('alpha', 'shard-2', 1), true)
-    assert.equal(cutover('alpha', 'shard-3', 1), false) // stale fence
-    assert.equal(routingDirectory.get('alpha')?.shard, 'shard-2')
-    assert.equal(cutover('alpha', 'primary', 2), true) // rollback to primary
-    assert.equal(routingDirectory.get('alpha')?.shard, 'primary')
-    assert.equal(routingDirectory.get('beta')?.shard, 'primary')
+    db.exec(`INSERT OR REPLACE INTO tenant_routing_directory VALUES('alpha','primary',1,'active',1000),('beta','primary',1,'active',1000)`)
+    const dirCutover = db.prepare(`UPDATE tenant_routing_directory SET shard_id=?,routing_generation=routing_generation+1,status=?,updated_at=?
+      WHERE business_id=? AND routing_generation=? RETURNING shard_id,routing_generation,status`)
+    // Begin controlled cutover (gen 1 -> 2), simulate credential revocation propagation on both primary and shard
+    const staging = dirCutover.get('shard-2', 'migrating', 1100, 'alpha', 1)
+    assert.equal(staging.routing_generation, 2)
+    assert.equal(dirCutover.get('shard-3', 'active', 1200, 'alpha', 1), undefined) // stale fence rejected
+    for (const targetDb of [db, shard]) {
+      targetDb.exec(`UPDATE credentials SET revoked_at=1150 WHERE id='cred-owner'`)
+    }
+    // Simulate failed write inside shard transaction leaving destination untouched & safe rollback (gen 2 -> 3)
+    assert.throws(() => {
+      shard.exec('BEGIN IMMEDIATE;')
+      try {
+        shard.exec("UPDATE businesses SET status='invalid-status' WHERE id='alpha'") // violates CHECK -> rollback
+        shard.exec('COMMIT')
+      } catch (err) {
+        shard.exec('ROLLBACK')
+        throw err
+      }
+    }, /constraint failed/)
+    assert.equal(shard.prepare("SELECT status FROM businesses WHERE id='alpha'").get().status, 'active')
+    assert.equal(shard.prepare("SELECT revoked_at FROM credentials WHERE id='cred-owner'").get().revoked_at, 1150)
+    const rolledBack = dirCutover.get('primary', 'rolled_back', 1250, 'alpha', 2)
+    assert.equal(rolledBack.shard_id, 'primary')
+    assert.equal(rolledBack.routing_generation, 3)
+    // Reconciliation parity: shard count matches primary tenant rows after revocation propagation
+    assert.equal(
+      db.prepare("SELECT count(*) AS n FROM credentials WHERE user_id='owner' AND revoked_at=1150").get().n,
+      shard.prepare("SELECT count(*) AS n FROM credentials WHERE user_id='owner' AND revoked_at=1150").get().n,
+    )
+    assert.deepEqual(shard.prepare('PRAGMA foreign_key_check').all(), [])
   } finally { shard.close(); rmSync(destPath, { force: true }) }
+})
+
+test('v43 enforces cross-lane staff daily token limits and leave/break/service-calendar invariants', t => {
+  const { db } = fresh(t)
+  db.exec(`UPDATE operation_staff SET daily_token_limit=2 WHERE business_id='alpha' AND id='shared'`)
+  // Two entries assigned across DIFFERENT lanes ('front' token 1 and 'other' token 1) on same local_day consume the staff daily limit (2)
+  db.prepare(`INSERT INTO queue_entries(business_id,lane_id,id,branch_id,service_id,staff_id,source,status,token,local_day,
+    customer_name,guest_digest,joined_at,version)
+    VALUES('alpha','front','tok-1','main','service','shared','walk-in','waiting',1,'2027-01-04','A',?,0,1),
+          ('alpha','other','tok-2','main','service','shared','walk-in','waiting',1,'2027-01-04','B',?,0,1)`).run(guestDigest, guestDigest)
+  assert.throws(() => db.prepare(`INSERT INTO queue_entries(business_id,lane_id,id,branch_id,service_id,staff_id,source,status,token,local_day,
+    customer_name,guest_digest,joined_at,version)
+    VALUES('alpha','front','tok-3','main','service','shared','walk-in','waiting',2,'2027-01-04','C',?,0,1)`).run(guestDigest), /queue_staff_daily_token_limit/)
+  // Cancelling one frees room under the daily token limit
+  db.exec(`UPDATE queue_entries SET status='cancelled',version=2 WHERE id='tok-1'`)
+  db.prepare(`INSERT INTO queue_entries(business_id,lane_id,id,branch_id,service_id,staff_id,source,status,token,local_day,
+    customer_name,guest_digest,joined_at,version)
+    VALUES('alpha','front','tok-3','main','service','shared','walk-in','waiting',2,'2027-01-04','C',?,0,1)`).run(guestDigest)
+  // Valid break & leave & service calendar rows pass FK check
+  db.exec(`INSERT INTO users(id,status) VALUES('mgr','active');
+    INSERT INTO queue_lane_breaks VALUES('alpha','brk-1','front',1000,2000,'Deep clean',1,'mgr',1000);
+    INSERT INTO staff_leave_requests VALUES('alpha','lv-1','shared',3000,4000,'Medical checkup','approved','mgr',3000,'mgr',2900);
+    INSERT INTO service_calendars VALUES('alpha','service','UTC','[{"weekday":1,"startMinute":540,"endMinute":900}]','[]','mgr',1000);`)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
 })

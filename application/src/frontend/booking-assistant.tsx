@@ -80,7 +80,7 @@ export function BookingAssistant({branches,services,staff,zone,submit,busy,queue
     <div className="booking-form">
       <p>Ask about appointments, prices, recommendations or queue status in English, Hindi, or Hinglish. You choose the slot and confirm the booking.</p>
       <div className="phase-actions">
-        {['Book an appointment','Recommend a service','Check service price','Opening hours','Walk-in queue'].map(suggestion=>
+        {['Book an appointment','Recommend a service','Check service price','Opening hours','Booking policy','Walk-in queue'].map(suggestion=>
           <Button type="button" key={suggestion} onClick={()=>setMessage(suggestion)}>{suggestion}</Button>)}
       </div>
       <form className="booking-form" onSubmit={interpret}>
@@ -118,6 +118,10 @@ export function BookingAssistant({branches,services,staff,zone,submit,busy,queue
             )}
         </div>
       )}
+      {request?.intent==='policy' && <div className="booking-notice" role="status">
+        <p>Use your private appointment link to reschedule or cancel within branch policy, or review published branch contact details below.</p>
+        <ul>{branches.map(item=><li key={item.id}><strong>{item.name}</strong>{item.address ? ` · ${item.address}` : ''} ({item.timeZone})</li>)}</ul>
+      </div>}
       {(request?.intent==='cancel'||request?.intent==='reschedule') && <form className="booking-form" onSubmit={openManagement}>
         <p>Open your private appointment before {request.intent==='cancel'?'cancelling it':'choosing a replacement slot'}.</p>
         <label className="booking-field">Private appointment link<input className="ui-input" value={managementLink}

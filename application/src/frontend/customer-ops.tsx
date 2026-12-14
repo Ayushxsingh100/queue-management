@@ -13,7 +13,8 @@ interface Customer {
 interface Visit { id:string; kind:'walk-in'|'appointment'; name?:string; service?:string; happenedAt:number; status:string;linkedCustomerId?:string }
 interface TimelineItem { kind: string; at: number; title: string; id: string }
 interface Detail { customer:Customer; history:Visit[]; timeline?:TimelineItem[]; completed:number; lastVisit:number|null;
-  merges:{id:string;name:string}[]; mergedInto?:string; spending?:{minor:number|null;currency:string} }
+  merges:{id:string;name:string}[]; mergedInto?:string;
+  spending?:{minor:number|null;directMinor?:number|null;mergedAliasMinor?:number|null;currency:string} }
 interface CustomerList { customers:Customer[]; next?:string }
 
 function Field({name,children}:{name:string;children:ReactNode}) {
@@ -254,6 +255,7 @@ export function CustomerScreen({business}:{business:string}) {
       {active?.spending && <p className="mt-3">
         Recorded net receipts for this profile in authorised branches · {active.spending.minor===null?'Unavailable':
           new Intl.NumberFormat(undefined,{style:'currency',currency:active.spending.currency}).format(active.spending.minor/100)}
+        {(active.spending.mergedAliasMinor ?? 0) > 0 && ` (includes ${new Intl.NumberFormat(undefined,{style:'currency',currency:active.spending.currency}).format((active.spending.mergedAliasMinor ?? 0)/100)} from merged aliases)`}
       </p>}
       {active && <CustomerVisits key={active.customer.id} path={path} detail={active} changed={setDetail} />}
       {active?.timeline && active.timeline.length > 0 && <section className="phase-form mt-4" aria-label="Customer timeline">
@@ -283,7 +285,7 @@ interface Report {
   visitTrends:{day:string;customers:number;visits:number}[]
   feedback:{total:number;average:number|null;comments:{rating:number;comment:string;recordedAt:number}[]}
   hourlyUnavailable?:boolean
-  customers:{linked:number;repeat:number;repeatRatePct?:number|null;newCustomers?:number;frequencyBuckets?:{oneVisit:number;twoToThree:number;fourPlus:number}}
+  customers:{linked:number;repeat:number;repeatRatePct?:number|null;newCustomers?:number;frequencyBuckets?:{oneVisit:number;twoToThree:number;fourPlus:number};retention?:{priorWindow:string;priorCustomers:number;retainedCustomers:number;retentionRatePct:number|null}}
   revenue?: { totalNetMinor: number; daily: { day: string; netMinor: number }[]; monthly: { month: string; netMinor: number }[]; currency: string } | null
   filters:{branches:Named[];services:Named[];staff:Named[]}
 }
@@ -354,19 +356,20 @@ export function OperationsReport({business}:{business:string}) {
     ['Repeat linked customers',report.customers.repeat],['Linked customers served',report.customers.linked],
     ['Repeat customer rate (%)',report.customers.repeatRatePct ?? 'Unavailable'],
     ['New single-visit customers',report.customers.newCustomers ?? 0],
+    ['Cross-period retention (%)',report.customers.retention?.retentionRatePct ?? 'Unavailable'],
     ['Feedback responses',report.feedback.total],['Mean visit rating',report.feedback.average?.toFixed(2) ?? 'Unavailable'],
     ...(report.revenue ? [['Recorded net receipts ('+report.revenue.currency+')', (report.revenue.totalNetMinor/100).toFixed(2)] as [string,string]] : []),
   ] : []
 
-  async function downloadXlsx() {
+  async function downloadBinary(format: 'xlsx' | 'pdf', filename: string) {
     try {
-      const response = await fetch('/api/v2' + path + '/export?' + new URLSearchParams({ ...criteria, format: 'xlsx' }), { credentials: 'include' })
+      const response = await fetch('/api/v2' + path + '/export?' + new URLSearchParams({ ...criteria, format }), { credentials: 'include' })
       if (!response.ok) throw new Error('Export failed')
       const blob = await response.blob()
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
-      link.download = 'operational-report.xlsx'
+      link.download = filename
       link.click()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (error) { setFeedback(describeError(error)) }
@@ -443,8 +446,9 @@ export function OperationsReport({business}:{business:string}) {
       <p className="muted mt-3">Mean customers waiting uses weighted time in waiting or called for selected arrivals, over the elapsed UTC report window. It includes empty time and excludes arrivals outside the selected local dates.</p>
       <div className="customer-actions mt-3">
         <Button type="button" onClick={exportReport}>Export report CSV</Button>
-        <Button type="button" onClick={() => void downloadXlsx()}>Export spreadsheet (.xlsx)</Button>
-        <Button type="button" onClick={()=>window.print()}>Print report or save as PDF</Button>
+        <Button type="button" onClick={() => void downloadBinary('xlsx', 'operational-report.xlsx')}>Export spreadsheet (.xlsx)</Button>
+        <Button type="button" onClick={() => void downloadBinary('pdf', 'operational-report.pdf')}>Download PDF report</Button>
+        <Button type="button" onClick={()=>window.print()}>Print view</Button>
       </div>
     </>}
   </section>

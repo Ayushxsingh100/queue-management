@@ -7,7 +7,7 @@ import { workspaceGuard, workspaceReadGuard } from './profile'
 import { flag, id, ids, integer, invalid, nullableId, schedule, strings, text, zone } from './operations-input'
 
 const tables = { branch:'branches', staff:'operation_staff', service:'operation_services',
-  category:'operation_categories', schedule:'operation_calendars' } as const
+  category:'operation_categories', schedule:'operation_calendars', department:'operation_departments' } as const
 type Kind = keyof typeof tables
 
 function scoped(business: string, resource: string, table: string, extra = '') {
@@ -32,16 +32,18 @@ export async function listOperations(store: Store, session: Session, business: s
      JOIN operation_branches o ON o.business_id=d.business_id AND o.id=d.branch_id
      WHERE d.business_id=? AND ${scope.text}`, business, ...scope.values))
   const today = bookingDay(defaultBranch?.timeZone ?? 'UTC', Date.now())
-  const [branches,staff,services,categories,members,rules,mediaUsage] = await Promise.all([
+  const [branches,staff,services,categories,members,rules,mediaUsage,departments,serviceCalendars,staffLeave] = await Promise.all([
     list(`SELECT b.id,b.display_name AS name,o.address,o.contact,o.time_zone AS timeZone,o.active,b.version,
       coalesce(d.branch_id=b.id,0) AS isDefault FROM operation_branches o JOIN branches b USING(business_id,id)
       LEFT JOIN operation_defaults d ON d.business_id=o.business_id WHERE o.business_id=?`),
     store.list<Record<string, unknown>>(query(`SELECT s.id,s.name,s.designation,s.bio,s.skills,s.specialisations,s.user_id AS userId,s.active,s.version,
-      s.daily_booking_limit AS dailyBookingLimit,s.experience_years AS experienceYears,s.availability_status AS availabilityStatus,
+      s.daily_booking_limit AS dailyBookingLimit,s.daily_token_limit AS dailyTokenLimit,s.workload_target AS workloadTarget,
+      s.experience_years AS experienceYears,s.availability_status AS availabilityStatus,
       (SELECT em.visibility FROM entity_media em WHERE em.business_id=s.business_id AND em.kind='staff' AND em.entity_id=s.id) AS photoVisibility,
       (SELECT count(*) FROM appointments a WHERE a.business_id=s.business_id AND a.staff_id=s.id AND a.local_day=? AND a.status<>'cancelled') AS todayBookings,
+      (SELECT count(*) FROM queue_entries qe WHERE qe.business_id=s.business_id AND qe.staff_id=s.id AND qe.local_day=? AND qe.status<>'cancelled') AS todayTokens,
       (SELECT json_group_array(branch_id) FROM operation_staff_branches a WHERE a.business_id=s.business_id AND a.staff_id=s.id) AS branchIds
-      FROM operation_staff s WHERE s.business_id=? AND ${scope.text} ORDER BY 1 LIMIT 101`, today, business, ...scope.values)),
+      FROM operation_staff s WHERE s.business_id=? AND ${scope.text} ORDER BY 1 LIMIT 101`, today, today, business, ...scope.values)),
     list(`SELECT s.id,s.name,s.description,s.category_id AS categoryId,s.mode,s.duration_minutes AS durationMinutes,
       s.before_minutes AS beforeMinutes,s.after_minutes AS afterMinutes,s.price_minor AS priceMinor,s.currency,s.daily_limit AS dailyLimit,
       s.notice_minutes AS noticeMinutes,s.advance_minutes AS advanceMinutes,s.instructions,s.questions,s.active,s.version,
@@ -59,6 +61,11 @@ export async function listOperations(store: Store, session: Session, business: s
               coalesce((SELECT sum(byte_size) FROM business_media_blobs WHERE business_id=?),0) AS bytes,
               (SELECT count(*) FROM business_media_blobs WHERE business_id=?) AS objects
        WHERE ${scope.text}`, business, business, business, ...scope.values)),
+    list(`SELECT id,branch_id AS branchId,name,active,version FROM operation_departments WHERE business_id=?`),
+    list(`SELECT service_id AS serviceId,time_zone AS timeZone,weekly_json AS weekly,overrides_json AS overrides FROM service_calendars WHERE business_id=?`),
+    list(`SELECT r.id,r.staff_id AS staffId,st.name AS staffName,r.starts_at AS startsAt,r.ends_at AS endsAt,r.reason,r.status,r.decided_at AS decidedAt
+      FROM staff_leave_requests r JOIN operation_staff st ON st.business_id=r.business_id AND st.id=r.staff_id
+      WHERE r.business_id=?`),
   ])
   const decode = (rows: Record<string, unknown>[], json: string[] = [], flags: string[] = []) => rows.map(row => {
     const output = { ...row }
@@ -71,6 +78,9 @@ export async function listOperations(store: Store, session: Session, business: s
     staff: decode(staff,['branchIds','skills','specialisations'],['active']),
     services: decode(services,['branchIds','staffIds','questions'],['active','hasPhoto']),
     categories: decode(categories,[],['active']), members, rules: decode(rules,['week','overrides','blocked']),
+    departments: decode(departments, [], ['active']),
+    serviceCalendars: decode(serviceCalendars, ['weekly', 'overrides']),
+    staffLeave,
     mediaQuota: { usedBytes: mediaUsage?.bytes ?? 0, limitBytes: 1_048_576, blobs: mediaUsage?.objects ?? 0 },
   }
 }
@@ -127,6 +137,13 @@ export async function changeOperations(store: Store, session: Session, business:
       ]
       break
     }
+    case 'department': {
+      const branchId = id(input.branchId)
+      checks.push(scoped(business, branchId, 'operation_branches', 'AND active=1'))
+      const fields = { branch_id: branchId, name: text(input.name, 80, true), active: flag(input.active), created_at: Date.now() }
+      commands = gate => [entity(fields, gate)]
+      break
+    }
     case 'category': {
       const fields = {name:text(input.name,80,true),active:flag(input.active)}
       commands = gate => [entity(fields,gate)]
@@ -140,6 +157,10 @@ export async function changeOperations(store: Store, session: Session, business:
       checks.push(requireActiveList('operation_branches',business,assigned))
       const dailyBookingLimit = input.dailyBookingLimit === undefined ? undefined :
         input.dailyBookingLimit === null ? null : integer(input.dailyBookingLimit,1,1000)
+      const dailyTokenLimit = input.dailyTokenLimit === undefined ? undefined :
+        input.dailyTokenLimit === null ? null : integer(input.dailyTokenLimit,1,1000)
+      const workloadTarget = input.workloadTarget === undefined ? undefined :
+        input.workloadTarget === null ? null : integer(input.workloadTarget,1,200)
       const experienceYears = input.experienceYears === undefined ? undefined :
         input.experienceYears === null ? null : integer(input.experienceYears,0,60)
       const availabilityStatus = input.availabilityStatus === undefined ? undefined :
@@ -148,6 +169,8 @@ export async function changeOperations(store: Store, session: Session, business:
       const fields = {user_id:user,name:text(input.name,80,true),designation:text(input.designation,80),
         bio:text(input.bio,600),skills:strings(input.skills,16,50),specialisations:strings(input.specialisations,16,50),active:flag(input.active),
         ...(dailyBookingLimit === undefined ? {} : { daily_booking_limit: dailyBookingLimit }),
+        ...(dailyTokenLimit === undefined ? {} : { daily_token_limit: dailyTokenLimit }),
+        ...(workloadTarget === undefined ? {} : { workload_target: workloadTarget }),
         ...(experienceYears === undefined ? {} : { experience_years: experienceYears }),
         ...(availabilityStatus === undefined ? {} : { availability_status: availabilityStatus })}
       commands = gate => [entity(fields,gate),...associate('operation_staff_branches','staff_id','branch_id',assigned,gate)]
@@ -239,4 +262,104 @@ export async function setStaffAvailabilityStatus(
   )
   if (!done) throw new Rejected(404, 'workspace_unavailable')
   return { staffId, availabilityStatus: status }
+}
+
+export async function saveServiceCalendar(
+  store: Store,
+  session: Session,
+  business: string,
+  rawServiceId: string,
+  input: Record<string, unknown>,
+) {
+  requireFresh(session)
+  const serviceId = id(rawServiceId)
+  const timeZone = zone(input.timeZone)
+  const [weekly, overrides] = schedule({ ...input, blocked: input.blocked ?? [] })
+  const authority = and(
+    workspaceGuard(session, business, 'manager'),
+    scoped(business, serviceId, 'operation_services'),
+  )
+  const done = await guardedWrite(
+    store,
+    { type: 'operations.service_calendar.saved', actor: session.userId, business },
+    authority,
+    gate => [
+      query(`INSERT INTO service_calendars(business_id,service_id,time_zone,weekly_json,overrides_json,updated_by,updated_at)
+        SELECT ?,?,?,?,?,?,${DB_NOW} WHERE ${gate.text}
+        ON CONFLICT(business_id,service_id) DO UPDATE SET
+          time_zone=excluded.time_zone,weekly_json=excluded.weekly_json,overrides_json=excluded.overrides_json,
+          updated_by=excluded.updated_by,updated_at=excluded.updated_at`,
+      business, serviceId, timeZone, weekly, overrides, session.userId, ...gate.values),
+      query(`UPDATE business_schedule_revision SET version=version+1 WHERE business_id=? AND ${gate.text}`, business, ...gate.values),
+    ],
+  )
+  if (!done) throw new Rejected(404, 'workspace_unavailable')
+  return { serviceId, timeZone, weekly: JSON.parse(weekly), overrides: JSON.parse(overrides) }
+}
+
+export async function requestStaffLeave(
+  store: Store,
+  session: Session,
+  business: string,
+  rawStaffId: string,
+  input: Record<string, unknown>,
+) {
+  requireFresh(session)
+  const staffId = id(rawStaffId)
+  const startsAt = integer(input.startsAt, 0, 8_640_000_000_000_000)
+  const endsAt = integer(input.endsAt, startsAt + 60_000, 8_640_000_000_000_000)
+  const reason = text(input.reason, 200, true)
+  if (reason.length < 3) return invalid()
+  const scope = and(
+    workspaceReadGuard(session, business, false),
+    query(`EXISTS(SELECT 1 FROM operation_staff st WHERE st.business_id=? AND st.id=? AND st.active=1 AND (
+      st.user_id=? OR EXISTS(SELECT 1 FROM memberships m WHERE m.business_id=st.business_id AND m.user_id=?
+        AND m.status='active' AND m.role_id IN ('owner','administrator'))
+    ))`, business, staffId, session.userId, session.userId),
+  )
+  const leaveId = crypto.randomUUID()
+  const done = await guardedWrite(
+    store,
+    { type: 'operations.staff.leave_requested', actor: session.userId, business },
+    scope,
+    gate => [
+      query(`INSERT INTO staff_leave_requests(business_id,id,staff_id,starts_at,ends_at,reason,status,created_by,created_at)
+        SELECT ?,?,?,?,?,?,'pending',?,${DB_NOW} WHERE ${gate.text}`,
+      business, leaveId, staffId, startsAt, endsAt, reason, session.userId, ...gate.values),
+    ],
+  )
+  if (!done) throw new Rejected(404, 'workspace_unavailable')
+  return { id: leaveId, staffId, startsAt, endsAt, reason, status: 'pending' }
+}
+
+export async function decideStaffLeave(
+  store: Store,
+  session: Session,
+  business: string,
+  rawLeaveId: string,
+  input: Record<string, unknown>,
+) {
+  requireFresh(session)
+  const leaveId = id(rawLeaveId)
+  const status = input.status
+  if (status !== 'approved' && status !== 'rejected' && status !== 'cancelled') return invalid()
+  const gate = and(
+    workspaceGuard(session, business, 'manager'),
+    query(`EXISTS(SELECT 1 FROM staff_leave_requests WHERE business_id=? AND id=? AND status='pending')`, business, leaveId),
+  )
+  const done = await guardedWrite(
+    store,
+    { type: `operations.staff.leave_${status}`, actor: session.userId, business },
+    gate,
+    approved => [
+      query(`UPDATE staff_leave_requests SET status=?,decided_by=?,decided_at=${DB_NOW}
+        WHERE business_id=? AND id=? AND status='pending' AND ${approved.text}`,
+      status, session.userId, business, leaveId, ...approved.values),
+      ...(status === 'approved' ? [
+        query(`UPDATE business_schedule_revision SET version=version+1 WHERE business_id=? AND ${approved.text}`, business, ...approved.values),
+      ] : []),
+    ],
+  )
+  if (!done) throw new Rejected(409, 'leave_decision_unavailable')
+  return { id: leaveId, status }
 }

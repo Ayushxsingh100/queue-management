@@ -212,3 +212,97 @@ test('M18.014: issued platform subscription invoices are financially immutable i
   db.exec("UPDATE platform_subscription_invoices SET status='voided' WHERE id='inv-1'")
   assert.equal(db.prepare("SELECT status FROM platform_subscription_invoices WHERE id='inv-1'").get().status, 'voided')
 })
+
+test('PP-R01: voided platform invoices are terminal, draft identity is locked and subscription payments enforce tenant/period/balance/reversal integrity', { timeout: 30_000 }, async t => {
+  const { db, file } = freshFull(t)
+  db.exec(`
+    INSERT INTO businesses VALUES('beta','beta-native','active');
+    INSERT INTO users(id,status) VALUES('owner','active');
+    INSERT INTO platform_audit(id,actor_id,business_id,action,reason,at) VALUES
+      ('audit-d','owner','alpha','create-subscription-invoice','draft audit',1000),
+      ('audit-b','owner','beta','create-subscription-invoice','beta audit',1000);
+    INSERT INTO commercial_plans VALUES
+      ('plan-1',1,'Draft Local','Synthetic plan','monthly',10000,14,5,2,10,50,1,1,1,'audit-d');
+    INSERT INTO commercial_access_periods VALUES
+      ('alpha',1,NULL,'plan-1',1,'complimentary',1000,2000,'audit-d');
+    INSERT INTO platform_subscription_invoices(
+      id,business_id,invoice_number,period_kind,period_version,status,plan_id,plan_name,
+      period_start,period_end,subtotal_minor,discount_minor,tax_bps,tax_minor,total_minor,currency,
+      snapshot_json,issued_at,created_by,audit_id,created_at
+    ) VALUES(
+      'inv-void','alpha','SYN-SUB-000010','commercial',1,'draft','plan-1','Local Plan',
+      1000,2000,10000,0,0,0,10000,'INR',
+      '{"synthetic":true}',NULL,'owner','audit-d',1000
+    ),(
+      'inv-race','alpha','SYN-SUB-000011','commercial',1,'draft','plan-1','Local Plan',
+      1000,2000,10000,0,0,0,10000,'INR',
+      '{"synthetic":true}',NULL,'owner','audit-d',1000
+    );
+  `)
+  // Draft cannot mutate identity fields or alter financial numbers simultaneously when moving to issued
+  assert.throws(() => db.exec("UPDATE platform_subscription_invoices SET business_id='beta' WHERE id='inv-void'"), /platform_invoice_immutable/)
+  assert.throws(() => db.exec("UPDATE platform_subscription_invoices SET status='issued',issued_at=1200,total_minor=5000,discount_minor=5000 WHERE id='inv-void'"), /platform_invoice_immutable/)
+
+  // Draft -> issued -> voided preserves issued_at and original financial amounts, then becomes strictly terminal
+  db.exec("UPDATE platform_subscription_invoices SET status='issued',issued_at=1500 WHERE id='inv-void'")
+  db.exec("UPDATE platform_subscription_invoices SET status='voided' WHERE id='inv-void'")
+  const voided = db.prepare("SELECT status,issued_at,total_minor,subtotal_minor FROM platform_subscription_invoices WHERE id='inv-void'").get()
+  assert.deepEqual({ ...voided }, { status: 'voided', issued_at: 1500, total_minor: 10000, subtotal_minor: 10000 })
+
+  // Direct DB attempts to revert voided -> draft/issued, clear issued_at, or alter amounts fail cleanly
+  assert.throws(() => db.exec("UPDATE platform_subscription_invoices SET status='draft',issued_at=NULL WHERE id='inv-void'"), /platform_invoice_voided_immutable/)
+  assert.throws(() => db.exec("UPDATE platform_subscription_invoices SET status='issued' WHERE id='inv-void'"), /platform_invoice_voided_immutable/)
+  assert.throws(() => db.exec("UPDATE platform_subscription_invoices SET total_minor=1,subtotal_minor=1 WHERE id='inv-void'"), /platform_invoice_voided_immutable/)
+  assert.throws(() => db.exec("UPDATE platform_subscription_invoices SET snapshot_json='{}' WHERE id='inv-void'"), /platform_invoice_voided_immutable/)
+
+  // Concurrent issue vs void race on one draft: at most one valid path applies cleanly
+  db.exec("UPDATE platform_subscription_invoices SET status='issued',issued_at=1550 WHERE id='inv-race'")
+  const race = await runIndependent(file, [
+    { query: "UPDATE platform_subscription_invoices SET status='voided' WHERE id='inv-race' AND status='issued' RETURNING id", params: [] },
+    { query: "UPDATE platform_subscription_invoices SET status='draft',issued_at=NULL WHERE id='inv-race' RETURNING id", params: [] },
+  ])
+  assert.equal(race.filter(r => r.ok).length, 1)
+  assert.match(race.find(r => !r.ok).message, /platform_invoice/)
+
+  // Subscription payments: enforce tenant binding, period linkage, issued status, cap & exact reversal
+  assert.throws(() => db.exec(`
+    INSERT INTO platform_subscription_payments VALUES
+      ('pay-bad-period','alpha',NULL,2,5000,'INR','synthetic-upi','REF-1','recorded',NULL,'owner','audit-d',1600)
+  `), /platform_payment_invalid_period/)
+  assert.throws(() => db.exec(`
+    INSERT INTO platform_subscription_payments VALUES
+      ('pay-void-inv','alpha','inv-void',1,5000,'INR','synthetic-upi','REF-2','recorded',NULL,'owner','audit-d',1600)
+  `), /platform_payment_invoice_mismatch/)
+
+  db.exec(`
+    INSERT INTO platform_subscription_invoices(
+      id,business_id,invoice_number,period_kind,period_version,status,plan_id,plan_name,
+      period_start,period_end,subtotal_minor,discount_minor,tax_bps,tax_minor,total_minor,currency,
+      snapshot_json,issued_at,created_by,audit_id,created_at
+    ) VALUES(
+      'inv-open','alpha','SYN-SUB-000012','commercial',1,'issued','plan-1','Local Plan',
+      1000,2000,10000,0,0,0,10000,'INR','{"synthetic":true}',1500,'owner','audit-d',1000
+    );
+    INSERT INTO platform_subscription_payments VALUES
+      ('pay-ok','alpha','inv-open',1,6000,'INR','synthetic-upi','REF-OK','recorded',NULL,'owner','audit-d',1600);
+  `)
+  // Overpayment beyond remaining 4000 balance is blocked in SQLite
+  assert.throws(() => db.exec(`
+    INSERT INTO platform_subscription_payments VALUES
+      ('pay-over','alpha','inv-open',1,5000,'INR','synthetic-upi','REF-OVR','recorded',NULL,'owner','audit-d',1601)
+  `), /platform_payment_invoice_mismatch/)
+  // Cross-tenant invoice payment is blocked
+  assert.throws(() => db.exec(`
+    INSERT INTO platform_subscription_payments VALUES
+      ('pay-xtenant','beta','inv-open',1,1000,'INR','synthetic-upi','REF-XT','recorded',NULL,'owner','audit-b',1601)
+  `), /platform_payment_invalid_period|platform_payment_invoice_mismatch/)
+  // Mismatched reversal amount is blocked; matching reversal succeeds and restores remaining capacity
+  assert.throws(() => db.exec(`
+    INSERT INTO platform_subscription_payments VALUES
+      ('rev-bad','alpha','inv-open',1,1000,'INR','synthetic-upi','REF-OK','reversed','pay-ok','owner','audit-d',1602)
+  `), /platform_payment_reversal_mismatch/)
+  db.exec(`
+    INSERT INTO platform_subscription_payments VALUES
+      ('rev-ok','alpha','inv-open',1,6000,'INR','synthetic-upi','REF-OK','reversed','pay-ok','owner','audit-d',1602)
+  `)
+})

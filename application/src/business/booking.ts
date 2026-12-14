@@ -23,14 +23,14 @@ export async function publishedBusiness(store: Store, slug: string) {
   return row.id
 }
 
-export async function catalog(store: Store, business: string) {
+export async function catalog(store: Store, business: string, branchFilter?: string) {
   const scope = publicScope(business)
   const load = (sql: string) => store.list<Record<string,unknown>>(query(sql + ` AND ${scope.text} ORDER BY 2 LIMIT 50`,business,...scope.values))
   const today = new Date().toISOString().slice(0, 10)
   const horizon = new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10)
-  const [profileRow,branches,services,staff] = await Promise.all([
-    store.first<{ operatingStatus: string }>(query(
-      `SELECT coalesce(json_extract(profile_json,'$.operatingStatus'),'open') AS operatingStatus
+  const [profileRow,branches,services,staff,revRow,departments] = await Promise.all([
+    store.first<{ operatingStatus: string; profileJson: string }>(query(
+      `SELECT coalesce(json_extract(profile_json,'$.operatingStatus'),'open') AS operatingStatus,profile_json AS profileJson
        FROM business_profiles WHERE business_id=? AND ${scope.text}`, business, ...scope.values)),
     load(`SELECT b.id,b.display_name AS name,o.time_zone AS timeZone,CASE WHEN pub.show_address=1 THEN o.address END AS address,
       json_extract(p.profile_json,'$.timezone') AS businessZone,coalesce(c.week,'[]') AS hours,coalesce(c.overrides,'[]') AS overrides
@@ -54,10 +54,27 @@ export async function catalog(store: Store, business: string) {
       (SELECT json_group_array(DISTINCT service_id) FROM appointment_eligibility e WHERE e.business_id=s.business_id AND e.staff_id=s.id) AS serviceIds
       FROM operation_staff s WHERE s.business_id=? AND EXISTS(
         SELECT 1 FROM appointment_eligibility e WHERE e.business_id=s.business_id AND e.staff_id=s.id)`),
+    store.first<{ version: number }>(query(`SELECT version FROM business_schedule_revision WHERE business_id=?`, business)),
+    store.list<{ id: string; branchId: string; name: string }>(query(
+      `SELECT id,branch_id AS branchId,name FROM operation_departments WHERE business_id=? AND active=1 AND ${scope.text} ORDER BY name LIMIT 40`,
+      business, ...scope.values)),
   ])
+  let profileData: Record<string, unknown>
+  try { profileData = JSON.parse(profileRow?.profileJson ?? '{}') as Record<string, unknown> } catch { profileData = {} }
+  const cleanBranch = branchFilter ? id(branchFilter) : undefined
+  const scopedBranches = branches.filter(b => !cleanBranch || b.id === cleanBranch)
+  if (cleanBranch && !scopedBranches.length) throw unavailable()
   return {
     operatingStatus: profileRow?.operatingStatus ?? 'open',
-    branches:branches.map(b=>{
+    scheduleRevision: revRow?.version ?? 0,
+    branding: {
+      name: typeof profileData.name === 'string' ? profileData.name : undefined,
+      accentColor: typeof profileData.accentColor === 'string' ? profileData.accentColor : undefined,
+      layout: typeof profileData.layout === 'string' ? profileData.layout : undefined,
+      contact: profileData.publicContact === true && typeof profileData.phone === 'string' ? profileData.phone : undefined,
+    },
+    departments: departments.filter(d => !cleanBranch || d.branchId === cleanBranch),
+    branches:scopedBranches.map(b=>{
       const overrides=JSON.parse(String(b.overrides)) as {date:string;windows:unknown[]}[]
       const closures=overrides.filter(o=>o.windows.length===0 && o.date>=today && o.date<=horizon).map(o=>o.date).sort()
       const rest = { ...b }
@@ -65,15 +82,18 @@ export async function catalog(store: Store, business: string) {
       return {...rest,hours:JSON.parse(String(b.hours)),closures}
     }),
     services: services.map(s=>({...s,hasPhoto:Boolean(s.hasPhoto),branchIds:JSON.parse(String(s.branchIds)),
-      questions:JSON.parse(String(s.questions)),aliases:JSON.parse(String(s.aliases))})),
+      questions:JSON.parse(String(s.questions)),aliases:JSON.parse(String(s.aliases))}))
+      .filter(s => !cleanBranch || s.branchIds.includes(cleanBranch)),
     staff: staff.map(s=>({...s,hasPublicPhoto:Boolean(s.hasPublicPhoto),specialisations:JSON.parse(String(s.specialisations)),
-      branchIds:JSON.parse(String(s.branchIds)),serviceIds:JSON.parse(String(s.serviceIds))})),
+      branchIds:JSON.parse(String(s.branchIds)),serviceIds:JSON.parse(String(s.serviceIds))}))
+      .filter(s => !cleanBranch || s.branchIds.includes(cleanBranch)),
   }
 }
 
 export async function publicSlots(store: Store, business: string, params: URLSearchParams) {
   const result = await bookingSlots(store,business,params,publicOpenScope(business))
-  return {slots:result.slots.map(({staffId,start,end})=>({staffId,start,end}))}
+  const revRow = await store.first<{ version: number }>(query(`SELECT version FROM business_schedule_revision WHERE business_id=?`, business))
+  return {scheduleRevision: revRow?.version ?? 0, slots:result.slots.map(({staffId,start,end})=>({staffId,start,end}))}
 }
 
 const projection = `SELECT a.id,a.business_id AS businessId,a.branch_id AS branchId,a.service_id AS serviceId,
@@ -205,28 +225,71 @@ export async function listBookings(store: Store, business: string, session: Sess
 export async function guestScope(id: string, token: string | undefined) {
   if (!validSecret(token)) throw unavailable()
   return query(`a.id=? AND a.guest_digest=? AND EXISTS(
-    SELECT 1 FROM businesses t WHERE t.id=a.business_id AND t.status='active')`,id,await digest(token))
+    SELECT 1 FROM businesses t WHERE t.id=a.business_id AND t.status='active')
+    AND NOT EXISTS(SELECT 1 FROM guest_credential_states gs
+      WHERE gs.business_id=a.business_id AND (gs.legacy_proof_revoked=1 OR gs.fully_revoked=1)
+        AND ((gs.kind='appointment' AND gs.visit_id=a.id)
+          OR EXISTS(SELECT 1 FROM queue_entries qe WHERE qe.business_id=a.business_id AND qe.appointment_id=a.id
+            AND gs.kind='queue' AND gs.visit_id=qe.id)))`, id, await digest(token))
 }
 
 export async function bookingDetails(store: Store, scope: Query) {
   const row=await read(store,scope,',a.notes,a.answers_json AS answersJson')
   if (!row) throw unavailable()
   const {businessId: _businessId,answersJson,...safe} = row
-  const queue=await store.first<{passId:string|null;checkInWindow:number|null;checkedInAt:number|null}>(query(`
+  const queue=await store.first<{passId:string|null;checkInWindow:number|null;checkedInAt:number|null;delayMinutes:number|null;delayNote:string|null}>(query(`
     SELECT (SELECT e.id FROM queue_entries e WHERE e.business_id=a.business_id AND e.appointment_id=a.id) AS passId,
       (SELECT coalesce(p.arrival_minutes,30) FROM queue_lanes l LEFT JOIN queue_lane_policies p
         ON p.business_id=l.business_id AND p.lane_id=l.id WHERE l.business_id=a.business_id AND l.branch_id=a.branch_id
         AND (l.service_id IS NULL OR l.service_id=a.service_id) AND (l.staff_id IS NULL OR l.staff_id=a.staff_id) AND l.status<>'closed'
         ORDER BY (l.service_id IS NOT NULL) DESC,(l.staff_id IS NOT NULL) DESC,l.id LIMIT 1) AS checkInWindow,
-      (SELECT max(ev.at) FROM appointment_events ev WHERE ev.business_id=a.business_id AND ev.appointment_id=a.id AND ev.status='checked-in') AS checkedInAt
-    FROM appointments a WHERE a.business_id=? AND a.id=? AND ${scope.text}`,String(_businessId),String(row.id),...scope.values))
+      (SELECT max(ev.at) FROM appointment_events ev WHERE ev.business_id=a.business_id AND ev.appointment_id=a.id AND ev.status='checked-in') AS checkedInAt,
+      d.delay_minutes AS delayMinutes,d.note AS delayNote
+    FROM appointments a LEFT JOIN appointment_delays d ON d.business_id=a.business_id AND d.appointment_id=a.id
+    WHERE a.business_id=? AND a.id=? AND ${scope.text}`,String(_businessId),String(row.id),...scope.values))
   return {
     ...safe,
     answers: typeof answersJson === 'string' ? JSON.parse(answersJson) : [],
     queuePassId:queue?.passId ?? undefined,
     checkInWindow:queue?.checkInWindow ?? null,
     checkedInAt:queue?.checkedInAt ?? null,
+    checkedIn: Boolean(queue?.checkedInAt || queue?.passId),
+    delayMinutes: queue?.delayMinutes ?? 0,
+    delayNote: queue?.delayNote ?? '',
   }
+}
+
+export async function delayBooking(
+  store: Store,
+  business: string,
+  session: Session,
+  appointmentId: string,
+  input: Record<string, unknown>,
+) {
+  requireFresh(session)
+  const delayMinutes = integer(input.delayMinutes, 0, 240)
+  const note = text(input.note, 200)
+  const scope = and(
+    query(`a.business_id=? AND a.id=? AND a.status IN ('pending','confirmed','checked-in','waiting')`, business, appointmentId),
+    appointmentGuard(session, business, 'appointment.reschedule'),
+  )
+  const appt = await store.first<{ id: string; customerName: string }>(query(
+    `SELECT a.id,a.customer_name AS customerName FROM appointments a WHERE ${scope.text}`, ...scope.values))
+  if (!appt) throw unavailable()
+  const ok = await guardedWrite(
+    store,
+    { type: 'appointment.delayed', actor: session.userId, business },
+    query(`EXISTS(SELECT 1 FROM appointments a WHERE ${scope.text})`, ...scope.values),
+    approved => [
+      query(`INSERT INTO appointment_delays(business_id,appointment_id,delay_minutes,note,updated_by,updated_at)
+        SELECT ?,?,?,?,?,${DB_NOW} WHERE ${approved.text}
+        ON CONFLICT(business_id,appointment_id) DO UPDATE SET
+          delay_minutes=excluded.delay_minutes,note=excluded.note,updated_by=excluded.updated_by,updated_at=excluded.updated_at`,
+      business, appointmentId, delayMinutes, note, session.userId, ...approved.values),
+    ],
+  )
+  if (!ok) throw stale()
+  return { appointmentId, delayMinutes, note }
 }
 
 export const appointmentArrivalElapsed=`a.starts_at < ${DB_NOW}-60000*coalesce((SELECT max(coalesce(p.late_minutes,15))

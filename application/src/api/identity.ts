@@ -8,7 +8,7 @@ import { LOCAL_COOKIE, Rejected, validSecret, type LocalIdentityConfig } from '.
 import { acceptInvitation, changeMember, invitation, memberRoster, revokeInvitation } from '../business/membership'
 import { entityMediaKind, mediaSlot, readEntityMedia, readMedia, setStaffMediaVisibility, storeEntityMedia, storeMedia } from '../business/media'
 import { onboard, publicSlug, readPublic, readWorkspace, saveProfile, workspaces } from '../business/profile'
-import { authorizedBookingCatalog, authorizedBookingSlots, bookingDetails, bookingPolicy, cancelBookingSeries, catalog, changeBooking, createBooking, guestScope, listBookings, publicRecurringBooking, publishedBusiness,
+import { authorizedBookingCatalog, authorizedBookingSlots, bookingDetails, bookingPolicy, cancelBookingSeries, catalog, changeBooking, createBooking, delayBooking, guestScope, listBookings, publicRecurringBooking, publishedBusiness,
   publicSlots, recurringBooking, rescheduleBooking, rescheduleBookingSeries, seriesDetails, updateBookingPolicy } from '../business/booking'
 import { and } from '../identity/authority'
 import { availability } from '../business/availability'
@@ -32,9 +32,9 @@ import { readAssistantConfiguration, saveAssistantConfiguration } from '../busin
 import { appointmentGuard } from '../business/operational-permissions'
 import { admit, localAdmission, type AdmissionAction, type AdmissionVerifier } from './public-admission'
 import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, waitlistDesk, withdrawWaitlist } from '../business/waitlist'
-import { changeOperations, listOperations, setStaffAvailabilityStatus } from '../business/operations'
+import { changeOperations, decideStaffLeave, listOperations, requestStaffLeave, saveServiceCalendar, setStaffAvailabilityStatus } from '../business/operations'
 import { candidateGuestPass, candidateLinkedQueue, changeCandidateAppointment, consumeCandidateExchange, issueCandidateExchange,
-  issueStaffGuestRecovery, listGuestRecoveryEvents, revokeCandidateGuest, revokeStaffGuestRecovery, type GuestVisit } from '../business/candidate-guest-access'
+  issueStaffGuestRecovery, listGuestRecoveryEvents, restoreStaffGuestAccess, revokeCandidateGuest, revokeStaffGuestRecovery, type GuestVisit } from '../business/candidate-guest-access'
 import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
 import { identifierKey, isResourceId, securityHeaders } from './security'
@@ -121,7 +121,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
       await admitPublic('track',c)
       const kind = visit(c), id = identifier(c.req.param('id'))
       const legacy = c.req.header(kind === 'appointment' ? 'X-Booking-Key' : 'X-Queue-Key')
-      const exchange = await issueCandidateExchange(store, kind, id, legacy)
+      const exchange = await issueCandidateExchange(store, kind, id, legacy, getCookie(c, guestCookie(kind, id)))
       return c.json({ exchange }, 201)
     })
     app.post(pass+'/exchange', async c => {
@@ -143,7 +143,9 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     app.post(pass, async c => {
       const kind = visit(c), id = identifier(c.req.param('id'))
       if (kind !== 'appointment') throw new Rejected(404, 'guest_access_unavailable')
-      return c.json(await changeCandidateAppointment(store, id, getCookie(c, guestCookie(kind,id)), await input(c)))
+      return c.json(await changeCandidateAppointment(
+        store, id, getCookie(c, guestCookie(kind,id)), await input(c), keyOf(c), notifyQueue,
+      ))
     })
     app.post(pass+'/revoke', async c => {
       const kind = visit(c), id = identifier(c.req.param('id'))
@@ -316,12 +318,29 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
       store, await requireSession(c), identifier(c.req.param('id')), identifier(c.req.param('staffId')), data.status,
     ))
   })
+  app.post('/workspaces/:id/staff/:staffId/leave', async c => {
+    return c.json(await requestStaffLeave(
+      store, await requireSession(c), identifier(c.req.param('id')), identifier(c.req.param('staffId')), await input(c),
+    ), 201)
+  })
+  app.post('/workspaces/:id/staff/leave/:leaveId/decide', async c => {
+    return c.json(await decideStaffLeave(
+      store, await requireSession(c), identifier(c.req.param('id')), identifier(c.req.param('leaveId')), await input(c),
+    ))
+  })
+  app.post('/workspaces/:id/services/:serviceId/calendar', async c => {
+    return c.json(await saveServiceCalendar(
+      store, await requireSession(c), identifier(c.req.param('id')), identifier(c.req.param('serviceId')), await input(c),
+    ))
+  })
   app.get('/public/:slug', async c => c.json(await readPublic(store, publicSlug(c.req.param('slug')))))
   app.get('/public/:slug/media/:slot', async c => readMedia(store, publicSlug(c.req.param('slug')), mediaSlot(c.req.param('slot'))))
   app.get('/public/:slug/media/:kind/:entityId', async c =>
     readEntityMedia(store, publicSlug(c.req.param('slug')), entityMediaKind(c.req.param('kind')), identifier(c.req.param('entityId'))))
   app.get('/public/:slug/booking/catalog', async c =>
     c.json(await catalog(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))))))
+  app.get('/public/:slug/b/:branch/booking/catalog', async c =>
+    c.json(await catalog(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))),identifier(c.req.param('branch')))))
   app.get('/workspaces/:id/assistant-configuration',async c=>
     c.json(await readAssistantConfiguration(store,await requireSession(c),identifier(c.req.param('id')))))
   app.post('/workspaces/:id/assistant-configuration',async c=>{
@@ -404,13 +423,19 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.get('/workspaces/:id/guest-recovery',async c=>c.json(await listGuestRecoveryEvents(store,await requireSession(c,true),
     identifier(c.req.param('id')))))
   app.post('/workspaces/:id/guest-recovery',async c=>c.json(await issueStaffGuestRecovery(store,await requireSession(c,true),
-    identifier(c.req.param('id')),await input(c)),201))
+    identifier(c.req.param('id')),await input(c),notifyQueue),201))
   app.post('/workspaces/:id/guest-recovery/revoke',async c=>c.json(await revokeStaffGuestRecovery(store,await requireSession(c,true),
-    identifier(c.req.param('id')),await input(c))))
+    identifier(c.req.param('id')),await input(c),notifyQueue)))
+  app.post('/workspaces/:id/guest-recovery/restore',async c=>c.json(await restoreStaffGuestAccess(store,await requireSession(c,true),
+    identifier(c.req.param('id')),await input(c)),201))
   app.get('/workspaces/:id/waitlist/:appointment',async c=>c.json(await waitlistDesk(store,identifier(c.req.param('id')),
     await requireSession(c,true),identifier(c.req.param('appointment')))))
   app.post('/workspaces/:id/waitlist',async c=>c.json(await offerCancelledSlot(store,identifier(c.req.param('id')),
     await requireSession(c,true),await input(c))))
+  app.post('/workspaces/:id/appointments/:appointmentId/delay', async c =>
+    c.json(await delayBooking(
+      store, identifier(c.req.param('id')), await requireSession(c, true), identifier(c.req.param('appointmentId')), await input(c),
+    )))
   app.post('/workspaces/:id/appointments/:appointmentId', async c => {
     const session=await requireSession(c,true), business=identifier(c.req.param('id'))
     const data=await input(c)
@@ -515,7 +540,8 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     await requireSession(c),new URL(c.req.url).searchParams)))
   app.get('/workspaces/:id/reports/export',async c=>{
     const params=new URL(c.req.url).searchParams
-    const format=params.get('format')==='xlsx' ? 'xlsx' : 'csv'
+    const rawFmt = params.get('format')
+    const format = rawFmt === 'xlsx' ? 'xlsx' : rawFmt === 'pdf' ? 'pdf' : 'csv'
     const exported=await exportOperationalReport(store,identifier(c.req.param('id')),await requireSession(c,true),params,format)
     const bodyData = typeof exported.body === 'string'
       ? exported.body

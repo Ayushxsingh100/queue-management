@@ -60,4 +60,6 @@ it('extracts customer details without inventing fields and provides safe determi
   const medical = recommendServices('recommend treatment to diagnose fever and chest pain', catalog)
   expect(medical.medicalSafetyBlocked).toBe(true)
   expect(medical.recommendations).toEqual([])
+
+  expect(parseBookingRequest('What is the late arrival policy and phone contact?', zone, now)).toMatchObject({ intent: 'policy' })
 })

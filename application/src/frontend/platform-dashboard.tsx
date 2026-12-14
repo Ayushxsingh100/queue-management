@@ -2,17 +2,17 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { Button, Input } from './components'
 import { call, describeError, signInWithPasskey, write } from './identity-client'
 
-type Business={id:string;slug:string;status:string;approved:number;published:number;plan?:string;subscription?:string;periodVersion?:number;periodEnd?:number;invoicedMinor?:number;settledMinor?:number}
+type Business={id:string;slug:string;status:string;approved:number;published:number;plan?:string;subscription?:string;periodVersion?:number;periodEnd?:number;invoicedMinor?:number;settledMinor?:number;unappliedMinor?:number;onboardingProgress?:{stepsDone:number;totalSteps:number}}
 type Plan={plan_id:string;version:number;name:string;state:string;interval:string;price_minor:number}
-type Request={id:string;business_id:string;plan_id:string;plan_version:number;state:string}
+type Request={id:string;business_id:string;plan_id:string;plan_version:number;state:string;action_kind?:string;note?:string}
 type SubInvoice={id:string;businessId:string;slug:string;invoiceNumber:string;periodKind:string;periodVersion:number;status:string;planId:string;planName:string;subtotalMinor:number;discountMinor:number;taxBps:number;taxMinor:number;totalMinor:number;currency:string;issuedAt:number|null;createdAt:number}
 type SubPayment={id:string;businessId:string;slug:string;invoiceId:string|null;periodVersion:number;amountMinor:number;currency:string;method:string;reference:string;status:string;reversesPaymentId:string|null;recordedAt:number}
 type MessagingUsage={localEventsTotal:number;pending:number;recorded:number;suppressed:number;stale:number;failed:number;retriedAttempts:number;fanoutPending:number;externalDeliveryEnabled:boolean}
 type IntegrationPolicy={businessId:string;slug:string;integrationsEnabled:boolean;allowedCapabilities:string[];webhookMode:string;activeCredentials:number;revokedCredentials:number;pendingEvents:number;deliveredEvents:number;failedEvents:number}
 type View={
-  businesses:Business[];counts:{businesses:number;active:number|null};bookings:{n:number};walkIns:{n:number}
+  businesses:Business[];pagination?:{limit:number;offset:number;total:number};counts:{businesses:number;active:number|null};bookings:{n:number};walkIns:{n:number}
   plans:Plan[];requests:Request[];audit:{id:string;action:string;reason:string;at:number}[];
-  notices:{id:string;message:string}[];support:{id:string;business_id:string;category:string;status:string}[]
+  notices:{id:string;message:string;expiresAt?:number|null}[];support:{id:string;business_id:string;category:string;status:string;resolutionNote?:string|null}[]
   subscriptionInvoices?:SubInvoice[];subscriptionPayments?:SubPayment[];messagingUsage?:MessagingUsage;integrations?:IntegrationPolicy[]
   policy?:{open:number;max_active:number};health:{database:string;hostedMetrics:string;externalIntegrations:string}
 }
@@ -25,17 +25,23 @@ export function PlatformDashboard() {
   const [notice,setNotice]=useState('')
   const [busy,setBusy]=useState(false)
   const [revision,setRevision]=useState(0)
+  const [searchQ,setSearchQ]=useState('')
+  const [statusFilter,setStatusFilter]=useState('')
+  const [offset,setOffset]=useState(0)
   const [showDraft,setShowDraft]=useState(false)
   const [openIntegration,setOpenIntegration]=useState<string|null>(null)
   useEffect(()=>{
     const controller=new AbortController()
-    void call<View>('/platform',{signal:controller.signal}).then(result=>{
+    const params=new URLSearchParams({limit:'25',offset:String(offset)})
+    if(searchQ.trim()) params.set('q',searchQ.trim())
+    if(statusFilter) params.set('status',statusFilter)
+    void call<View>('/platform?'+params,{signal:controller.signal}).then(result=>{
       if (!controller.signal.aborted) {setView(result);setError('')}
     }).catch((failure:unknown)=>{
       if (!controller.signal.aborted) {setView(undefined);setError(describeError(failure))}
     })
     return ()=>controller.abort()
-  },[revision])
+  },[revision,searchQ,statusFilter,offset])
   async function perform(data:Record<string,unknown>) {
     if (busy || !window.confirm('Record this platform operation?')) return
     setBusy(true);setNotice('')
@@ -73,9 +79,20 @@ export function PlatformDashboard() {
       </section>
       <section className="panel">
         <h2>Registered businesses</h2>
+        <div className="finance-form">
+          <Input id="platform-biz-search" label="Search businesses by slug" value={searchQ} onChange={e=>{setOffset(0);setSearchQ(e.target.value)}} />
+          <label className="phase-field">Status filter<select className="ui-input" value={statusFilter} onChange={e=>{setOffset(0);setStatusFilter(e.target.value)}}>
+            <option value="">All statuses</option><option value="active">Active</option><option value="suspended">Suspended</option>
+          </select></label>
+          {view.pagination && <p className="muted">Showing {view.businesses.length} of {view.pagination.total} matching businesses</p>}
+          {view.pagination && view.pagination.total > view.pagination.limit && <div className="booking-actions">
+            <Button type="button" disabled={offset===0} onClick={()=>setOffset(Math.max(0,offset-(view.pagination?.limit??25)))}>Previous page</Button>
+            <Button type="button" disabled={offset+(view.pagination?.limit??25)>=view.pagination.total} onClick={()=>setOffset(offset+(view.pagination?.limit??25))}>Next page</Button>
+          </div>}
+        </div>
         {view.businesses.map(business=><details key={business.id}>
           <summary>{business.slug} · {business.status} · {business.approved?'approved':'pending review'}</summary>
-          <p>Public booking {business.published?'enabled':'paused'} · Subscription {business.subscription??'unconfigured'}</p>
+          <p>Public booking {business.published?'enabled':'paused'} · Subscription {business.subscription??'unconfigured'}{business.onboardingProgress ? ` · Onboarding ${business.onboardingProgress.stepsDone}/${business.onboardingProgress.totalSteps} milestones` : ''}</p>
           <form className="finance-form" onSubmit={event=>form(event,f=>({action:f.get('action'),business:business.id,
             category:f.get('category'),reason:f.get('reason')}))}>
             <label className="phase-field">Business action<select name="action" className="ui-input">
@@ -125,7 +142,8 @@ export function PlatformDashboard() {
         <h2>Business plan requests</h2>
         {!view.requests.length && <p>No plan requests.</p>}
         {view.requests.map(request=><details key={request.id}>
-          <summary>{request.plan_id} · {request.state} · {request.business_id}</summary>
+          <summary>{request.plan_id} · {request.state} · {request.action_kind ?? 'new'} · {request.business_id}</summary>
+          {request.note && <p className="muted">{request.note}</p>}
           {request.state==='requested' && <form className="finance-form" onSubmit={event=>form(event,f=>({
             action:f.get('action'),business:request.business_id,request:request.id,mode:f.get('mode'),reason:f.get('reason'),
           }))}>
@@ -149,7 +167,7 @@ export function PlatformDashboard() {
           const outstanding = Math.max(0, invoiced - settled)
           const inGrace = business.subscription === 'grace' || (typeof business.periodEnd === 'number' && business.periodEnd > Date.now() && outstanding > 0)
           return <p key={'mon-' + business.id}>
-            {business.slug} · {business.subscription ?? 'unconfigured'} · invoiced {invoiced} paise · settled {settled} paise · outstanding {outstanding} paise{inGrace ? ' · grace/due period' : ''}
+            {business.slug} · {business.subscription ?? 'unconfigured'} · invoiced {invoiced} paise · settled {settled} paise · outstanding {outstanding} paise{(business.unappliedMinor ?? 0) > 0 ? ` · unapplied credit ${business.unappliedMinor} paise` : ''}{inGrace ? ' · grace/due period' : ''}
           </p>
         })}
         <div className="finance-stack"><Button type="button" aria-expanded={showDraft} onClick={() => setShowDraft(v => !v)}>Create synthetic subscription invoice draft</Button>
@@ -256,8 +274,19 @@ export function PlatformDashboard() {
           <Input id="platform-message-reason" name="reason" label="Announcement reason" minLength={3} required />
           <Button>Save announcement</Button>
         </form>
-        <ul>{view.notices.map(item=><li key={item.id}>{item.message}</li>)}</ul>
-        <ul>{view.support.map(item=><li key={item.id}>{item.business_id} · {item.category} · {item.status}</li>)}</ul>
+        <ul>{view.notices.map(item=><li key={item.id}>
+          {item.message}
+          <div className="booking-actions mt-1">
+            <Button type="button" disabled={busy} onClick={()=>void perform({action:'expire-announcement',announcementId:item.id,reason:'Expire announcement'})}>Archive notice</Button>
+          </div>
+        </li>)}</ul>
+        <ul>{view.support.map(item=><li key={item.id}>
+          {item.business_id} · {item.category} · {item.status}{item.resolutionNote ? ` (${item.resolutionNote})` : ''}
+          {item.status==='open' && <form className="finance-form mt-1" onSubmit={event=>form(event,f=>({action:'close-support',business:item.business_id,ticket:item.id,reason:f.get('reason')}))}>
+            <Input id={'close-sup-'+item.id} name="reason" label="Support resolution note" required minLength={3} />
+            <Button>Close support ticket</Button>
+          </form>}
+        </li>)}</ul>
       </section>
       <section className="panel">
         <h2>Platform audit</h2>

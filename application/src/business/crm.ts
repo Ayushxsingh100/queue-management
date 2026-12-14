@@ -117,13 +117,19 @@ async function customerSpending(store:Store,business:string,session:Session,cust
   const branches=await store.first<{ count:number }>(query(
     'SELECT count(*) AS count FROM operation_branches b WHERE b.business_id=? AND '+allowed.text,business,...allowed.values))
   if (!branches?.count) return undefined
-  const postings=await store.list<{ amount:number }>(query(`SELECT CASE l.kind WHEN 'receipt' THEN l.amount_minor
-    WHEN 'refund-reversal' THEN l.amount_minor ELSE -l.amount_minor END AS amount
+  const postings=await store.list<{ amount:number; isMergedAlias:number }>(query(`SELECT CASE l.kind WHEN 'receipt' THEN l.amount_minor
+    WHEN 'refund-reversal' THEN l.amount_minor ELSE -l.amount_minor END AS amount,
+    CASE WHEN p.customer_id=? THEN 0 ELSE 1 END AS isMergedAlias
     FROM finance_posting_attribution p JOIN finance_ledger l ON l.business_id=p.business_id AND l.id=p.posting_id
     JOIN finance_obligations o ON o.business_id=l.business_id AND o.id=l.obligation_id
-    WHERE p.business_id=? AND p.customer_id=? AND l.kind IN('receipt','receipt-reversal','refund','refund-reversal')
-    AND ${capability.text} LIMIT 4001`,business,customerId,...capability.values))
-  return { minor:postings.length>4000 ? null : postings.reduce((sum,entry)=>sum+entry.amount,0), currency:'INR' }
+    WHERE p.business_id=? AND (p.customer_id=? OR p.customer_id IN (
+      SELECT m.source_id FROM crm_active_merges m WHERE m.business_id=p.business_id AND m.target_id=?
+    )) AND l.kind IN('receipt','receipt-reversal','refund','refund-reversal')
+    AND ${capability.text} LIMIT 4001`,customerId,business,customerId,customerId,...capability.values))
+  if (postings.length>4000) return { minor: null, directMinor: null, mergedAliasMinor: null, currency: 'INR' }
+  const directMinor = postings.filter(p => !p.isMergedAlias).reduce((sum, entry) => sum + entry.amount, 0)
+  const mergedAliasMinor = postings.filter(p => p.isMergedAlias).reduce((sum, entry) => sum + entry.amount, 0)
+  return { minor: directMinor + mergedAliasMinor, directMinor, mergedAliasMinor, currency: 'INR' }
 }
 
 export async function visitCandidates(store:Store,business:string,session:Session,customerId:string,params:URLSearchParams) {

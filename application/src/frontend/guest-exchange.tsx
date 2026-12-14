@@ -136,10 +136,29 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
           <label className="phase-field">New appointment time (UTC)<input className="ui-input" type="datetime-local" name="time" required /></label>
           <Button disabled={busy}>Confirm reschedule</Button>
         </form>
+        {visit.status === 'confirmed' && !visit.queuePassId && <Button disabled={busy} onClick={() => void perform(async () => {
+          await write(path, { operation: 'check-in' }, 'POST', { 'Idempotency-Key': crypto.randomUUID() })
+          setVisit(await call<GuestVisit>(path))
+          setNotice('Checked in to queue.')
+        })}>Check in to queue</Button>}
         <Button disabled={busy} onClick={() => {
           if (window.confirm('Cancel this appointment?')) void perform(async () => { setVisit(await write(path, { operation: 'cancel' })); setNotice('Appointment cancelled.') })
         }}>Cancel appointment</Button>
       </details>}
+      <details>
+        <summary>Switch to another device</summary>
+        <form className="booking-form" onSubmit={event => {
+          event.preventDefault()
+          const issueProof = String(new FormData(event.currentTarget).get('switchProof') ?? '').trim()
+          void perform(async () => {
+            const res = await write<{ exchange: string }>(path + '/issue', {}, 'POST', { 'X-Admission-Proof': issueProof })
+            setNotice(`Transfer code (5-minute validity): ${res.exchange}`)
+          })
+        }}>
+          <label className="phase-field">Issue admission proof<input className="ui-input" name="switchProof" type="password" required maxLength={2048} /></label>
+          <Button disabled={busy}>Create transfer code</Button>
+        </form>
+      </details>
       <Button disabled={busy} onClick={() => void perform(async () => {
         setVisit(await call<GuestVisit>(path))
         if (queueLiveEnabled) liveQueue.refresh()

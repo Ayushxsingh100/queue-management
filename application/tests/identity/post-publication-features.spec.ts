@@ -57,7 +57,46 @@ async function runAccessibilityChecks(page: import('@playwright/test').Page, are
     }).length
     const hasLandmark = Boolean(document.querySelector('main, [role="main"], nav, [role="navigation"]'))
     const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth + 4
-    return { htmlLang, h1Count, emptyButtons, unlabeledControls, smallButtons, hasLandmark, overflow }
+
+    // Compute WCAG 2.x relative luminance contrast on primary text/buttons with opaque ancestors
+    function parseRgba(css: string): [number, number, number, number] {
+      const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/.exec(css)
+      if (!m) return [255, 255, 255, 0]
+      return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])]
+    }
+    function luminance(r: number, g: number, b: number) {
+      const ch = [r, g, b].map(v => {
+        const s = v / 255
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+      })
+      return 0.2126 * ch[0]! + 0.7152 * ch[1]! + 0.0722 * ch[2]!
+    }
+    function effectiveBg(el: Element): [number, number, number] {
+      let cur: Element | null = el
+      while (cur) {
+        const bg = parseRgba(window.getComputedStyle(cur).backgroundColor)
+        if (bg[3] >= 0.9) return [bg[0], bg[1], bg[2]]
+        cur = cur.parentElement
+      }
+      return [255, 255, 255]
+    }
+    const lowContrast: string[] = []
+    for (const el of [...document.querySelectorAll('h1,h2,p,button,a')].slice(0, 60)) {
+      const rect = el.getBoundingClientRect()
+      if (rect.width === 0 || rect.height === 0) continue
+      const style = window.getComputedStyle(el)
+      if (style.display === 'none' || style.visibility === 'hidden') continue
+      const fg = parseRgba(style.color)
+      if (fg[3] < 0.9) continue
+      const bg = effectiveBg(el)
+      const l1 = luminance(fg[0], fg[1], fg[2])
+      const l2 = luminance(bg[0], bg[1], bg[2])
+      const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+      const size = Number.parseFloat(style.fontSize) || 14
+      const threshold = size >= 18 ? 3.0 : 4.5
+      if (ratio < threshold) lowContrast.push(`${el.tagName}:${ratio.toFixed(2)}`)
+    }
+    return { htmlLang, h1Count, emptyButtons, unlabeledControls, smallButtons, hasLandmark, overflow, lowContrast }
   })
   expect(report.htmlLang, `${area}: document must specify lang`).toBeTruthy()
   expect(report.h1Count, `${area}: heading landmark check`).toBeGreaterThanOrEqual(1)
@@ -66,6 +105,17 @@ async function runAccessibilityChecks(page: import('@playwright/test').Page, are
   expect(report.smallButtons, `${area}: interactive button hit targets >= 24px`).toBe(0)
   expect(report.hasLandmark, `${area}: semantic landmark present`).toBe(true)
   expect(report.overflow, `${area}: no horizontal overflow`).toBe(false)
+  expect(report.lowContrast, `${area}: contrast meets WCAG AA ratios`).toEqual([])
+
+  // Verify keyboard Tab progression moves focus cleanly onto an interactive DOM element
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur?.())
+  await page.keyboard.press('Tab')
+  let focused = await page.evaluate(() => document.activeElement?.tagName ?? 'BODY')
+  if (focused === 'BODY') {
+    await page.keyboard.press('Tab')
+    focused = await page.evaluate(() => document.activeElement?.tagName ?? 'BODY')
+  }
+  expect(focused, `${area}: keyboard Tab moves focus`).not.toBe('BODY')
 }
 
 test('A/B/E/F: photos, staff limits, queue consolidation, notifications, assistant, CRM/reports, recovery & accessibility', async ({ browser }) => {
@@ -202,7 +252,7 @@ test('A/B/E/F: photos, staff limits, queue consolidation, notifications, assista
     await page.getByLabel('Visit ID').fill(firstAppt.id)
     await page.getByLabel('Verification note').fill('Verified photo ID at branch reception desk')
     await page.getByRole('button', { name: 'Issue recovery exchange' }).click()
-    await expect(page.getByText(/Recovery exchange \(5-minute validity\):/)).toBeVisible()
+    await expect(page.getByText(/Recovery exchange \(5-minute validity/)).toBeVisible()
     await runAccessibilityChecks(page, 'Appointments workspace')
 
     // 7. Public customer view + booking assistant recommendation & medical block (M11.008, M11.005) + mobile layout check
@@ -312,29 +362,63 @@ test('A/E/F: platform subscription invoices, payment monitoring, messaging usage
   }
 })
 
-test('F: role-based accessibility workflow sweep across admin, receptionist, staff, finance, appointment & walk-in views', async ({ browser }) => {
-  test.setTimeout(100_000)
+test('F: role-based accessibility workflow sweep across owner, administrator, receptionist, staff, financial operator & walk-in views', async ({ browser }) => {
+  test.setTimeout(120_000)
   const owner = await device(browser, 'synthetic-a11y-owner')
+  const administrator = await device(browser, 'synthetic-a11y-admin')
   const receptionist = await device(browser, 'synthetic-a11y-recp')
   const staffUser = await device(browser, 'synthetic-a11y-staff')
   try {
-    await signup(owner)
-    await signup(receptionist)
-    await signup(staffUser)
+    await Promise.all([signup(owner), signup(administrator), signup(receptionist), signup(staffUser)])
     const slug = uniqueSlug()
     const { businessId } = await onboard(owner, 'Synthetic A11y Clinic', slug)
     const base = '/workspaces/' + businessId
     expect((await put(owner.request, base + '/profile', { ...profile('Synthetic A11y Clinic', slug), published: true })).status()).toBe(204)
 
+    const invA = await body<{ code: string }>(await post(owner.request, base + '/invitations', { role: 'administrator', recipient: administrator.handle }), 201)
+    expect((await post(administrator.request, '/invitations/accept', { code: invA.code, confirmed: true })).status()).toBe(200)
     const invR = await body<{ code: string }>(await post(owner.request, base + '/invitations', { role: 'receptionist', branchId: 'main' }), 201)
     expect((await post(receptionist.request, '/invitations/accept', { code: invR.code, confirmed: true })).status()).toBe(200)
     const invS = await body<{ code: string }>(await post(owner.request, base + '/invitations', { role: 'staff', branchId: 'main' }), 201)
     expect((await post(staffUser.request, '/invitations/accept', { code: invS.code, confirmed: true })).status()).toBe(200)
 
-    await signin(receptionist)
-    await signin(staffUser)
+    await Promise.all([signin(administrator), signin(receptionist), signin(staffUser)])
 
-    // Receptionist workspace views (desktop & mobile)
+    // Grant delegated financial capability ('payment.reconcile') explicitly to administrator (NOT owner!)
+    const roster = await body<{ members: { userId: string; loginName: string }[] }>(await get(owner.request, base + '/roster'))
+    const adminUser = roster.members.find(m => m.loginName === administrator.handle)!
+    expect((await post(owner.request, base + '/finance', {
+      action: 'grant', target: adminUser.userId, branch: 'main', capability: 'payment.reconcile', reason: 'Delegate financial operator access',
+    }, { 'Idempotency-Key': crypto.randomUUID() })).status()).toBe(200)
+
+    // Home Appearance modal focus-trap + Escape focus-return test (PP-R04)
+    await owner.page.goto('/')
+    const trigger = owner.page.getByRole('button', { name: 'Appearance' })
+    await trigger.focus()
+    await owner.page.keyboard.press('Enter')
+    const dialog = owner.page.getByRole('dialog')
+    await expect(dialog).toBeVisible()
+    await owner.page.keyboard.press('Tab')
+    expect(await owner.page.evaluate(() => Boolean(document.activeElement?.closest('[role="dialog"]')))).toBe(true)
+    await owner.page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden()
+    expect(await owner.page.evaluate(() => document.activeElement?.textContent?.includes('Appearance'))).toBe(true)
+
+    // Owner workspace view
+    await owner.page.goto('/workspace')
+    await expect(owner.page.getByRole('heading', { level: 1 }).first()).toBeVisible()
+    await runAccessibilityChecks(owner.page, 'Owner workspace')
+
+    // Administrator role view + Delegated Financial Operator desk (distinct admin user, NOT owner!)
+    await administrator.page.goto('/workspace')
+    await expect(administrator.page.getByRole('heading', { level: 1 }).first()).toBeVisible()
+    await runAccessibilityChecks(administrator.page, 'Administrator workspace')
+    await administrator.page.getByRole('button', { name: 'Operations', exact: true }).click()
+    await runAccessibilityChecks(administrator.page, 'Administrator operations')
+    await administrator.page.getByRole('button', { name: 'Finance', exact: true }).click()
+    await runAccessibilityChecks(administrator.page, 'Administrator financial operator desk')
+
+    // Receptionist workspace views (appointments, queue & cash finance access)
     await receptionist.page.goto('/workspace')
     await expect(receptionist.page.getByRole('heading', { level: 1 }).first()).toBeVisible()
     await runAccessibilityChecks(receptionist.page, 'Receptionist workspace')
@@ -348,19 +432,177 @@ test('F: role-based accessibility workflow sweep across admin, receptionist, sta
     await expect(staffUser.page.getByRole('heading', { level: 1 }).first()).toBeVisible()
     await runAccessibilityChecks(staffUser.page, 'Staff member workspace')
 
-    // Finance view (Owner/Financial operator)
-    await owner.page.goto('/workspace')
-    await expect(owner.page.getByRole('heading', { level: 1 }).first()).toBeVisible()
-    await owner.page.getByRole('button', { name: 'Finance', exact: true }).click()
-    await runAccessibilityChecks(owner.page, 'Financial operator workspace')
-
-    // Public profile & mobile booking view (Walk-in & Appointment entry)
+    // Public profile & mobile booking view
     await owner.page.setViewportSize({ width: 390, height: 844 })
     await owner.page.goto('/profile/' + slug)
     await expect(owner.page.getByRole('heading', { level: 1 }).first()).toBeVisible()
     await runAccessibilityChecks(owner.page, 'Public customer mobile profile & booking')
   } finally {
-    await Promise.allSettled([owner.context.close(), receptionist.context.close(), staffUser.context.close()])
+    await Promise.allSettled([
+      owner.context.close(), administrator.context.close(), receptionist.context.close(), staffUser.context.close(),
+    ])
+  }
+})
+
+test('C: Priority C local completion — departments, leave, service calendar, breaks, reorder, reassign, delay, branch/embed, PDF & platform search', async ({ browser }) => {
+  test.setTimeout(120_000)
+  const operator = await device(browser, 'synthetic-platform-c')
+  const owner = await device(browser, 'synthetic-c-owner')
+  const guest = await device(browser, 'synthetic-c-guest')
+  try {
+    await Promise.all([signup(operator), signup(owner), signup(guest)])
+    await state(operator.request, 'bootstrapSyntheticPlatform', operator.handle)
+    await signin(operator)
+    const slug = uniqueSlug()
+    const { businessId } = await onboard(owner, 'Synthetic Feature Salon', slug)
+    const base = '/workspaces/' + businessId
+    const ops = base + '/operations'
+    const queue = base + '/queue'
+    expect((await put(owner.request, base + '/profile', {
+      ...profile('Synthetic Feature Salon', slug),
+      address: '42 Synthetic Residency Road',
+      website: 'https://clinic.example.org',
+      social: 'https://social.example.org/salon',
+      map: 'https://maps.example.org/?q=42',
+      published: true,
+    })).status()).toBe(204)
+
+    // Department + two compatible staff + hybrid service + schedules
+    const dept = await body<{ id: string }>(await post(owner.request, ops, { kind: 'department', branchId: 'main', name: 'Diagnostics Wing', active: true }))
+    const s1 = await body<{ id: string }>(await post(owner.request, ops, {
+      kind: 'staff', name: 'Staff Alpha', userId: null, active: true,
+      designation: '', bio: '', skills: [], specialisations: [], branchIds: ['main'], dailyTokenLimit: 5, workloadTarget: 4,
+    }))
+    const s2 = await body<{ id: string }>(await post(owner.request, ops, {
+      kind: 'staff', name: 'Staff Beta', userId: null, active: true,
+      designation: '', bio: '', skills: [], specialisations: [], branchIds: ['main'], dailyTokenLimit: 5, workloadTarget: 4,
+    }))
+    const svc = await body<{ id: string }>(await post(owner.request, ops, {
+      kind: 'service', name: 'Consult Plus', description: 'Priority C check', categoryId: null,
+      mode: 'hybrid', durationMinutes: 30, beforeMinutes: 0, afterMinutes: 0, dailyLimit: null,
+      noticeMinutes: 0, advanceMinutes: 43200, currency: 'INR', priceMinor: 35000, instructions: '',
+      questions: [], branchIds: ['main'], staffIds: [s1.id, s2.id], active: true,
+    }))
+    for (const [scope, scopeId] of [['business', ''], ['branch', 'main'], ['staff', s1.id], ['staff', s2.id]]) {
+      expect((await post(owner.request, ops, { kind: 'schedule', scope, scopeId, week, overrides: [], blocked: [] })).status()).toBe(200)
+    }
+
+    // Service calendar narrows availability to UTC Monday 10:00-12:00 only
+    expect((await post(owner.request, `${base}/services/${svc.id}/calendar`, {
+      timeZone: 'UTC', week: [{ weekday: 1, startMinute: 600, endMinute: 720 }], overrides: [],
+    })).status()).toBe(200)
+
+    // Next Monday UTC
+    const d = new Date()
+    const daysToMon = (8 - d.getUTCDay()) % 7 || 7
+    const monStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + daysToMon, 0, 0, 0)
+    const monSlotsBefore = await body<{ slots: { start: number; staffId: string }[] }>(await get(guest.request,
+      `/public/${slug}/booking/slots?branchId=main&serviceId=${svc.id}&staffId=${s1.id}&from=${monStart}&to=${monStart + 86400000}`))
+    expect(monSlotsBefore.slots.every(x => {
+      const h = new Date(x.start).getUTCHours()
+      return h >= 10 && h < 12
+    })).toBe(true)
+
+    // Staff leave request -> approved -> blocks s1 slots during approved interval
+    const leave = await body<{ id: string }>(await post(owner.request, `${base}/staff/${s1.id}/leave`, {
+      startsAt: monStart + 10 * 3600000, endsAt: monStart + 12 * 3600000, reason: 'Scheduled conference',
+    }), 201)
+    expect((await post(owner.request, `${base}/staff/leave/${leave.id}/decide`, { status: 'approved' })).status()).toBe(200)
+    const monSlotsAfterLeave = await body<{ slots: { start: number }[] }>(await get(guest.request,
+      `/public/${slug}/booking/slots?branchId=main&serviceId=${svc.id}&staffId=${s1.id}&from=${monStart}&to=${monStart + 86400000}`))
+    expect(monSlotsAfterLeave.slots).toEqual([])
+
+    // Book s2 -> delay appointment -> verify guest endpoint surfaces delayMinutes
+    const s2Slots = await body<{ slots: { start: number }[] }>(await get(guest.request,
+      `/public/${slug}/booking/slots?branchId=main&serviceId=${svc.id}&staffId=${s2.id}&from=${monStart}&to=${monStart + 86400000}`))
+    const apptKey = secret()
+    const appt = await body<{ id: string }>(await post(guest.request, `/public/${slug}/booking/appointments`, {
+      branchId: 'main', serviceId: svc.id, staffId: s2.id, start: s2Slots.slots[0]!.start,
+      customerName: 'Priority Guest', guestKey: apptKey,
+    }, key()), 201)
+    expect((await post(owner.request, `${base}/appointments/${appt.id}/delay`, { delayMinutes: 20, note: 'Running slightly behind' })).status()).toBe(200)
+    const guestAppt = await body<{ delayMinutes: number; checkedIn: boolean }>(await guest.request.get(`/api/v2/guest/appointments/${appt.id}`, {
+      headers: { 'X-Booking-Key': apptKey },
+    }))
+    expect(guestAppt.delayMinutes).toBe(20)
+    expect(guestAppt.checkedIn).toBe(false)
+
+    // Queue lane in department -> break blocks walk-in -> end-break -> reorder & reassign
+    const lane = await body<{ id: string }>(await post(owner.request, queue, {
+      operation: 'lane', branchId: 'main', departmentId: dept.id, name: 'Dept Lane', mode: 'balanced',
+    }, key()))
+    const brk = await body<{ id: string }>(await post(owner.request, queue, {
+      operation: 'break', laneId: lane.id, version: 1, startsAt: Date.now() - 60000, endsAt: Date.now() + 600000, reason: 'Tea break',
+    }, key()))
+    expect((await post(guest.request, `/public/${slug}/walk-in`, {
+      laneId: lane.id, serviceId: svc.id, customerName: 'Blocked Walkin', guestKey: secret(),
+    }, key())).status()).toBe(409)
+    expect((await post(owner.request, queue, {
+      operation: 'end-break', laneId: lane.id, breakId: brk.id, version: 2,
+    }, key())).status()).toBe(200)
+    const e1 = await body<{ id: string }>(await post(guest.request, `/public/${slug}/walk-in`, {
+      laneId: lane.id, serviceId: svc.id, customerName: 'First Joined', guestKey: secret(),
+    }, key()), 201)
+    const e2 = await body<{ id: string }>(await post(guest.request, `/public/${slug}/walk-in`, {
+      laneId: lane.id, serviceId: svc.id, customerName: 'Second Joined', guestKey: secret(),
+    }, key()), 201)
+    expect((await post(owner.request, queue, {
+      operation: 'reorder', laneId: lane.id, entryId: e2.id, version: 1, manualOrder: 1, reason: 'Priority reception desk reorder',
+    }, key())).status()).toBe(200)
+    expect((await post(owner.request, queue, {
+      operation: 'reassign', laneId: lane.id, entryId: e1.id, version: 1, staffId: s2.id,
+    }, key())).status()).toBe(200)
+
+    // Verify rendered public profile displays address, website, social, map & branch opening hours
+    await guest.page.goto(`/profile/${slug}`)
+    await expect(guest.page.getByText('42 Synthetic Residency Road', { exact: true })).toBeVisible()
+    await expect(guest.page.getByRole('link', { name: 'Website' })).toHaveAttribute('href', 'https://clinic.example.org/')
+    await expect(guest.page.getByRole('link', { name: 'Social profile' })).toHaveAttribute('href', 'https://social.example.org/salon')
+    await expect(guest.page.getByRole('link', { name: 'Map directions' })).toHaveAttribute('href', 'https://maps.example.org/?q=42')
+    await guest.page.getByText('Branch opening hours and closures').click()
+    await expect(guest.page.getByText('Monday 00:00–24:00')).toBeVisible()
+
+    // Branch-scoped booking URL & isolated embed route render cleanly
+    await guest.page.goto(`/book/${slug}/b/main`)
+    await expect(guest.page.getByRole('heading', { level: 1 })).toBeVisible()
+    await guest.page.goto(`/embed/${slug}`)
+    await expect(guest.page.locator('main')).toBeVisible()
+
+    // Downloadable PDF operational report returns %PDF-1.4 payload
+    const todayIso = new Date().toISOString().slice(0, 10)
+    const pdfRes = await get(owner.request, `${base}/reports/export?format=pdf&from=${todayIso}&to=${todayIso}`)
+    expect(pdfRes.status()).toBe(200)
+    const pdfText = (await pdfRes.body()).toString('latin1')
+    expect(pdfText.startsWith('%PDF-1.4\n')).toBe(true)
+    expect(pdfText.trimEnd().endsWith('%%EOF')).toBe(true)
+
+    // Platform search, support resolution, announcement expiry & commercial cancellation
+    const plat = await body<{
+      businesses: { slug: string; onboardingProgress: { stepsDone: number; totalSteps: number } }[]
+      pagination: { total: number }
+    }>(await get(operator.request, `/platform?q=${encodeURIComponent(slug)}&limit=10&offset=0`))
+    expect(plat.businesses.some(b => b.slug === slug && b.onboardingProgress.stepsDone >= 4)).toBe(true)
+    expect(plat.pagination.total).toBeGreaterThanOrEqual(1)
+
+    expect((await post(operator.request, '/platform', { action: 'draft-plan', plan: 'c-plan', name: 'Draft C Local Plan', description: 'Priority C test plan', interval: 'monthly', price: 9900, trialDays: 0, staff: 5, branch: 2, service: 5, booking: 20, queue: 1, analytics: 1, integration: 0, reason: 'Draft plan for commercial test' })).status()).toBe(200)
+    expect((await post(operator.request, '/platform', { action: 'publish-plan', plan: 'c-plan', version: 1, reason: 'Publish plan for commercial test' })).status()).toBe(200)
+    const cReq = await body<{ id: string }>(await post(owner.request, base + '/commercial-plans', {
+      plan: 'c-plan', version: 1, actionKind: 'upgrade', reason: 'Upgrade check',
+    }, key()))
+    await post(operator.request, '/platform', { action: 'approve-request', business: businessId, request: cReq.id, mode: 'complimentary', reason: 'Approve C plan' })
+    expect((await post(owner.request, base + '/commercial-plans', {
+      plan: 'c-plan', version: 1, actionKind: 'cancel', reason: 'Seasonal closure test',
+    }, key())).status()).toBe(200)
+
+    await post(operator.request, '/platform', { action: 'open-support', business: businessId, category: 'operations', reason: 'Check booking setup' })
+    await post(operator.request, '/platform', { action: 'announce', message: 'Scheduled local check', reason: 'Publish announcement' })
+    const platAfter = await body<{ support: { id: string; status: string }[]; notices: { id: string; message: string }[] }>(await get(operator.request, '/platform'))
+    const ticketId = platAfter.support[0]!.id
+    const noticeId = platAfter.notices[0]!.id
+    expect((await post(operator.request, '/platform', { action: 'close-support', business: businessId, ticket: ticketId, reason: 'Resolved local check' })).status()).toBe(200)
+    expect((await post(operator.request, '/platform', { action: 'expire-announcement', announcementId: noticeId, reason: 'Expire test notice' })).status()).toBe(200)
+  } finally {
+    await Promise.allSettled([operator.context.close(), owner.context.close(), guest.context.close()])
   }
 })
 

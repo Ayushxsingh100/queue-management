@@ -21,6 +21,7 @@ interface Appointment {
   id: string; branchId: string; branchName?: string; staffId: string; staffName?: string; serviceId: string
   serviceName?: string; timeZone?: string; start: number; end: number; customerName?: string; contact?: string
   notes?: string; status: string; version?: number; answers?: string[]; checkedInAt?: number | null
+  checkedIn?: boolean; delayMinutes?: number; delayNote?: string
   queuePassId?: string
   checkInWindow?: number|null
 }
@@ -418,6 +419,8 @@ function AppointmentDetail({ appointment }: { appointment: Appointment }) {
     {appointment.serviceName && <div><dt>Service</dt><dd>{appointment.serviceName}</dd></div>}
     {appointment.branchName && <div><dt>Branch</dt><dd>{appointment.branchName}</dd></div>}
     {appointment.staffName && <div><dt>Staff member</dt><dd>{appointment.staffName}</dd></div>}
+    {(appointment.checkedIn || appointment.checkedInAt != null) && <div><dt>Check-in</dt><dd>Checked in{appointment.checkedInAt ? ` (${formattedDate(appointment.checkedInAt, zone)})` : ''}</dd></div>}
+    {Boolean(appointment.delayMinutes) && <div><dt>Reported delay</dt><dd>{appointment.delayMinutes} minutes{appointment.delayNote ? ` · ${appointment.delayNote}` : ''}</dd></div>}
     {appointment.customerName && <div><dt>Customer</dt><dd>{appointment.customerName}</dd></div>}
     {appointment.contact && <div><dt>Contact</dt><dd>{appointment.contact}</dd></div>}
     {appointment.notes && <div><dt>Notes</dt><dd>{appointment.notes}</dd></div>}
@@ -682,6 +685,21 @@ export function Appointments({ id, canCreate = false,policyBranches }: {
           <Button type="button" disabled={busy} onClick={() => setConfirm(undefined)}>Go back</Button>
         </div>
       </div>}
+      {canCreate && ['pending', 'confirmed', 'checked-in', 'waiting'].includes(active.status) && <form className="booking-form mt-3" onSubmit={event => {
+        event.preventDefault()
+        const form = new FormData(event.currentTarget)
+        void write(path + '/' + encodeURIComponent(active.id) + '/delay', {
+          delayMinutes: Number(form.get('delayMinutes')),
+          note: String(form.get('note') ?? '').trim(),
+        }).then(() => { setFeedback('Appointment delay notice recorded.'); setRevision(v => v + 1) })
+          .catch((error: unknown) => setFeedback(bookingError(error)))
+      }}>
+        <div className="booking-grid">
+          <Field label="Delay (minutes)"><input className="ui-input" name="delayMinutes" type="number" min="0" max="240" defaultValue={active.delayMinutes ?? 15} required /></Field>
+          <Field label="Delay note (optional)"><input className="ui-input" name="note" maxLength={200} defaultValue={active.delayNote ?? ''} /></Field>
+        </div>
+        <Button type="submit" disabled={busy}>Record delay</Button>
+      </form>}
       {active.status==='cancelled' && active.start>Date.now() && <WaitlistDesk key={active.id} endpoint={base} appointment={active} />}
     </section>}
   </div>
@@ -830,35 +848,41 @@ function BookingPolicyEditor({endpoint,branches}:{endpoint:string;branches:{id:s
   </form>}{branch && <AppointmentJobs key={branch} path={endpoint+'/appointment-jobs/'+encodeURIComponent(branch)} />}</details>
 }
 
-interface RecoveryEvent { id: string; kind: string; visitId: string; verificationMethod: string; verificationNote: string; status: string; expiresAt: number; createdAt: number }
+interface RecoveryEvent { id: string; kind: string; visitId: string; verificationMethod: string; recoveryMode?: string; verificationNote: string; status: string; expiresAt: number; createdAt: number }
+interface RecoveryState { kind: string; visitId: string; generation: number; legacyProofRevoked: boolean; fullyRevoked: boolean; recoveryMode: string }
 function GuestRecoveryPanel({ endpoint }: { endpoint: string }) {
   const [events, setEvents] = useState<RecoveryEvent[]>()
-  const [issued, setIssued] = useState<{ recoveryId: string; exchange: string; verificationMethod: string }>()
+  const [states, setStates] = useState<RecoveryState[]>()
+  const [issued, setIssued] = useState<{ recoveryId: string; exchange: string; verificationMethod: string; recoveryMode?: string; legacyProofRevoked?: boolean }>()
   const [feedback, setFeedback] = useState('')
   const [busy, setBusy] = useState(false)
 
   async function loadHistory() {
     setBusy(true); setFeedback('')
     try {
-      const res = await call<{ events: RecoveryEvent[] }>(endpoint + '/guest-recovery')
+      const res = await call<{ events: RecoveryEvent[]; states?: RecoveryState[] }>(endpoint + '/guest-recovery')
       setEvents(res.events)
+      setStates(res.states ?? [])
     } catch (error) { setFeedback(bookingError(error)) }
     finally { setBusy(false) }
   }
 
-  async function issue(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const data = new FormData(event.currentTarget)
+  async function submitAction(form: HTMLFormElement, pathSuffix: '' | '/restore') {
+    const data = new FormData(form)
     setBusy(true); setFeedback(''); setIssued(undefined)
     try {
-      const res = await write<{ recoveryId: string; exchange: string; verificationMethod: string }>(endpoint + '/guest-recovery', {
-        kind: String(data.get('kind')),
-        visitId: String(data.get('visitId')).trim(),
-        verificationMethod: String(data.get('verificationMethod')),
-        verificationNote: String(data.get('verificationNote')).trim(),
-      })
+      const res = await write<{ recoveryId: string; exchange: string; verificationMethod: string; recoveryMode?: string; legacyProofRevoked?: boolean }>(
+        endpoint + '/guest-recovery' + pathSuffix,
+        {
+          kind: String(data.get('kind')),
+          visitId: String(data.get('visitId')).trim(),
+          verificationMethod: String(data.get('verificationMethod')),
+          recoveryMode: String(data.get('recoveryMode') ?? 'lost-device'),
+          verificationNote: String(data.get('verificationNote')).trim(),
+        },
+      )
       setIssued(res)
-      setFeedback('Staff-verified recovery exchange issued.')
+      setFeedback(pathSuffix === '/restore' ? 'Guest access restored with fresh exchange.' : 'Staff-verified recovery exchange issued.')
       await loadHistory()
     } catch (error) { setFeedback(bookingError(error)) }
     finally { setBusy(false) }
@@ -869,7 +893,7 @@ function GuestRecoveryPanel({ endpoint }: { endpoint: string }) {
     try {
       await write(endpoint + '/guest-recovery/revoke', { kind, visitId })
       setIssued(undefined)
-      setFeedback('Guest recovery access revoked.')
+      setFeedback('Full guest credential access revoked.')
       await loadHistory()
     } catch (error) { setFeedback(bookingError(error)) }
     finally { setBusy(false) }
@@ -877,12 +901,16 @@ function GuestRecoveryPanel({ endpoint }: { endpoint: string }) {
 
   return <details className="panel" onToggle={event => { if (event.currentTarget.open && !events) void loadHistory() }}>
     <summary>Staff-assisted guest credential recovery</summary>
-    <form className="booking-form mt-2" onSubmit={event => void issue(event)}>
+    <form className="booking-form mt-2" onSubmit={event => { event.preventDefault(); void submitAction(event.currentTarget, '') }}>
       <div className="booking-grid">
         <Field label="Visit type"><select name="kind" className="ui-input" defaultValue="appointment">
           <option value="appointment">Appointment</option><option value="queue">Queue visit</option>
         </select></Field>
         <Field label="Visit ID"><input name="visitId" className="ui-input" required maxLength={80} /></Field>
+        <Field label="Recovery policy mode"><select name="recoveryMode" className="ui-input" defaultValue="lost-device">
+          <option value="lost-device">Lost device (revoke old session)</option>
+          <option value="compromised-link">Compromised link (revoke original URL + sessions)</option>
+        </select></Field>
         <Field label="Identity verification method"><select name="verificationMethod" className="ui-input" defaultValue="in-person-id">
           <option value="in-person-id">In-person ID check</option>
           <option value="branch-reference-check">Branch reference check</option>
@@ -894,15 +922,29 @@ function GuestRecoveryPanel({ endpoint }: { endpoint: string }) {
       </div>
       <div className="booking-actions">
         <Button disabled={busy}>Issue recovery exchange</Button>
+        <Button type="button" disabled={busy} onClick={event => {
+          const form = event.currentTarget.form
+          if (form?.reportValidity()) void submitAction(form, '/restore')
+        }}>Restore revoked access</Button>
+        <Button type="button" disabled={busy} onClick={event => {
+          const form = event.currentTarget.form
+          if (!form) return
+          const d = new FormData(form)
+          const visitId = String(d.get('visitId') ?? '').trim()
+          if (visitId) void revoke(String(d.get('kind')), visitId)
+        }}>Revoke all visit access</Button>
         <Button type="button" disabled={busy} onClick={() => void loadHistory()}>Refresh recovery log</Button>
       </div>
     </form>
     {feedback && <p role="status" className="mt-2">{feedback}</p>}
     {issued && <div className="booking-notice mt-2" role="status">
-      <p>Recovery exchange (5-minute validity): <code>{issued.exchange}</code></p>
+      <p>Recovery exchange (5-minute validity · {issued.recoveryMode ?? 'lost-device'}{issued.legacyProofRevoked ? ' · original link permanently revoked' : ''}): <code>{issued.exchange}</code></p>
     </div>}
+    {states && states.length > 0 && <ul className="phase-rows mt-2">{states.map(st => <li key={`${st.kind}:${st.visitId}`}>
+      <span>{st.kind} · {st.visitId} · gen {st.generation} · {st.recoveryMode}{st.legacyProofRevoked ? ' · original revoked' : ''}{st.fullyRevoked ? ' · fully revoked' : ''}</span>
+    </li>)}</ul>}
     {events && events.length > 0 && <ul className="phase-rows mt-3">{events.map(item => <li key={item.id}>
-      <span>{item.kind} · {item.visitId} · {item.verificationMethod} · {item.status}</span>
+      <span>{item.kind} · {item.visitId} · {item.recoveryMode ?? 'lost-device'} · {item.verificationMethod} · {item.status}</span>
       {item.status === 'issued' && <Button type="button" disabled={busy} onClick={() => void revoke(item.kind, item.visitId)}>Revoke</Button>}
     </li>)}</ul>}
   </details>

@@ -6,10 +6,25 @@ export interface ProfileSettings {
   name: string; category: string; description: string; address: string; email: string; phone: string
   highlights?: string[]
   website: string; social: string; map: string; region: string; timezone: string
-  colour: string; layout: 'standard' | 'feature'; publishContact: boolean
+  colour: string; layout: 'standard' | 'feature'; theme?: 'classic' | 'warm' | 'minimal' | 'contrast'
+  operatingStatus?: 'open' | 'temporarily-closed'; publishContact: boolean
 }
-export type PublicProfile = Pick<ProfileSettings, 'name' | 'category' | 'description' | 'highlights' | 'address' | 'website' | 'social' | 'map' | 'colour' | 'layout'> &
-  { slug: string; email?: string; phone?: string; logo?: boolean; cover?: boolean }
+export type PublicBranchHours = {
+  id: string; name: string; timeZone: string
+  hours: { weekday: number; startMinute: number; endMinute: number }[]
+  closures: string[]
+}
+export type PublicProfile = Pick<ProfileSettings, 'name' | 'category' | 'description' | 'highlights' | 'address' | 'website' | 'social' | 'map' | 'colour' | 'layout' | 'theme' | 'operatingStatus'> &
+  { slug: string; email?: string; phone?: string; logo?: boolean; cover?: boolean; branches?: PublicBranchHours[] }
+
+const dayLabels = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+const clock = (minutes: number) => String(Math.floor(minutes / 60)).padStart(2, '0') + ':' + String(minutes % 60).padStart(2, '0')
+const themeStyles: Record<string, { backgroundColor?: string; color?: string }> = {
+  classic: {},
+  warm: { backgroundColor: '#fdf8f3' },
+  minimal: { backgroundColor: '#fafafa' },
+  contrast: { backgroundColor: '#ffffff', color: '#111827' },
+}
 
 export function profileValues(form: HTMLFormElement) {
   const formData = new FormData(form)
@@ -46,6 +61,18 @@ export function ProfileFields({ initial, create = false }: { initial?: ProfileSe
           <option value="standard">Standard</option><option value="feature">Feature cover</option>
         </select>
       </label>
+      <label className="phase-field" htmlFor="theme">Visual theme
+        <select name="theme" id="theme" className="ui-input" defaultValue={initial?.theme ?? 'classic'}>
+          <option value="classic">Classic</option><option value="warm">Warm sand</option>
+          <option value="minimal">Minimal slate</option><option value="contrast">High contrast</option>
+        </select>
+      </label>
+      <label className="phase-field" htmlFor="operatingStatus">Operating status
+        <select name="operatingStatus" id="operatingStatus" className="ui-input" defaultValue={initial?.operatingStatus ?? 'open'}>
+          <option value="open">Open for bookings</option>
+          <option value="temporarily-closed">Temporarily closed</option>
+        </select>
+      </label>
       <label className="check wide"><input type="checkbox" name="publishContact" defaultChecked={initial?.publishContact} /> Show the business email and phone on the public profile</label>
     </div>
   )
@@ -60,14 +87,21 @@ export function ProfileCard({ profile, mediaBase, preview = false }: { profile: 
       onError={() => setFailed(current => [...current, mediaBase + slot])} />
   }
   const links = [['Website',profile.website], ['Social profile',profile.social], ['Map directions',profile.map]] as const
+  const themeStyle = themeStyles[profile.theme ?? 'classic'] ?? {}
   return (
     <article className={'brand-card ' + (profile.layout === 'feature' ? 'brand-feature' : '')}
-      style={{ borderTopColor: colour }}>
+      style={{ borderTopColor: colour, ...themeStyle }}>
       {media('cover')}
       <div className="brand-card-main">
         <div className="flex flex-wrap items-center gap-4">
           {media('logo')}
-          <div><p className="eyebrow">{profile.category}</p><h1 className="phase-title">{profile.name}</h1></div>
+          <div>
+            <p className="eyebrow">{profile.category}</p>
+            <h1 className="phase-title">{profile.name}</h1>
+            {profile.operatingStatus === 'temporarily-closed' && (
+              <p role="status" className="queue-state mt-1">Temporarily closed</p>
+            )}
+          </div>
         </div>
         {profile.description && <p className="mt-5 whitespace-pre-wrap">{profile.description}</p>}
         {Boolean(profile.highlights?.length) && <ul aria-label="Business highlights" className="mt-4 list-disc pl-5">
@@ -76,6 +110,22 @@ export function ProfileCard({ profile, mediaBase, preview = false }: { profile: 
         {profile.address && <p className="muted mt-3">{profile.address}</p>}
         {profile.email && <p className="mt-3">{profile.email}</p>}
         {profile.phone && <p>{profile.phone}</p>}
+        {Boolean(profile.branches?.length) && (
+          <details className="mt-4">
+            <summary>Branch opening hours and closures</summary>
+            <ul className="mt-2 list-disc pl-5">
+              {profile.branches!.map(branch => (
+                <li key={branch.id}>
+                  <strong>{branch.name}</strong> ({branch.timeZone})
+                  {branch.hours.length > 0 && <ul className="mt-1">
+                    {branch.hours.map((h, i) => <li key={i}>{dayLabels[h.weekday]} {clock(h.startMinute)}–{clock(h.endMinute)}</li>)}
+                  </ul>}
+                  {branch.closures.length > 0 && <p className="muted">Upcoming closures: {branch.closures.join(', ')}</p>}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
         {links.some(([, address]) => address.startsWith('https://')) && (
           <ul className="phase-links mt-4">
             {links.filter(([, address]) => address.startsWith('https://')).map(([label,address]) => (
@@ -94,10 +144,31 @@ export function ProfileEditor({ id, settings, published, preview, refresh }: {
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const [mediaVersion, setMediaVersion] = useState(0)
+  const [livePreview, setLivePreview] = useState<PublicProfile>(preview)
   const base = '/workspaces/' + id
   async function perform(fn: () => Promise<void>, success: string) {
     setBusy(true); setStatus('')
     try { await fn(); setStatus(success) } catch (error) { setStatus(describeError(error)) } finally { setBusy(false) }
+  }
+  function handleFormChange(form: HTMLFormElement) {
+    const v = profileValues(form) as Record<string, unknown>
+    setLivePreview(curr => ({
+      ...curr,
+      name: String(v.name || curr.name),
+      category: String(v.category || curr.category),
+      description: String(v.description ?? ''),
+      highlights: Array.isArray(v.highlights) ? v.highlights as string[] : curr.highlights,
+      address: String(v.address ?? ''),
+      website: String(v.website ?? ''),
+      social: String(v.social ?? ''),
+      map: String(v.map ?? ''),
+      colour: String(v.colour ?? curr.colour),
+      layout: (v.layout === 'feature' ? 'feature' : 'standard'),
+      theme: (typeof v.theme === 'string' ? v.theme as ProfileSettings['theme'] : curr.theme),
+      operatingStatus: (v.operatingStatus === 'temporarily-closed' ? 'temporarily-closed' : 'open'),
+      email: v.publishContact ? String(v.email ?? '') : undefined,
+      phone: v.publishContact ? String(v.phone ?? '') : undefined,
+    }))
   }
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -120,7 +191,7 @@ export function ProfileEditor({ id, settings, published, preview, refresh }: {
     <>
       <section className="panel">
         <h2 className="phase-section-heading">Business profile</h2>
-        <form className="phase-form" onSubmit={save}>
+        <form className="phase-form" onSubmit={save} onChange={e => handleFormChange(e.currentTarget)}>
           <ProfileFields initial={settings} />
           <label className="check"><input name="published" type="checkbox" defaultChecked={published} /> Publish this profile</label>
           <Button disabled={busy}>Save profile</Button>
@@ -144,7 +215,7 @@ export function ProfileEditor({ id, settings, published, preview, refresh }: {
       <p role="status" className="phase-feedback">{status}</p>
       <section className="panel">
         <h2 className="phase-section-heading mb-4">Public profile preview</h2>
-        <ProfileCard profile={preview} key={mediaVersion} mediaBase={previewBase} preview />
+        <ProfileCard profile={livePreview} key={mediaVersion} mediaBase={previewBase} preview />
       </section>
     </>
   )

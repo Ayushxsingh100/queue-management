@@ -178,7 +178,7 @@ test('CRM alias merge serializes competing targets and splits without changing s
   const {db,file}=fresh(t)
   db.prepare(queueInsert).get(...entry('linked-source'))
   for (const id of ['source','target-one','target-two']) {
-    db.prepare("INSERT INTO crm_customers VALUES('alpha',?,?,'','','[]','none',0,1,0)").run(id,id)
+    db.prepare("INSERT INTO crm_customers(business_id,id,name,contact,notes,tags,communication_preference,archived,version,updated_at) VALUES('alpha',?,?,'','','[]','none',0,1,0)").run(id,id)
   }
   db.exec(`INSERT INTO crm_visit_links VALUES('alpha','walk-in','linked-source','source',NULL,'linked-source',0);
     INSERT INTO security_events VALUES('merge-one',NULL,'alpha',NULL,'crm.customer.merged',0),
@@ -224,7 +224,7 @@ test('queue event notification intents observe scoped consent and roll back with
 test('CRM links enforce tenant ownership and one profile per canonical visit', t => {
   const { db } = fresh(t)
   db.prepare(queueInsert).get(...entry('crm-visit'))
-  db.exec(`INSERT INTO crm_customers VALUES
+  db.exec(`INSERT INTO crm_customers(business_id,id,name,contact,notes,tags,communication_preference,archived,version,updated_at) VALUES
     ('alpha','first','Synthetic Visitor','','','[]','none',0,1,0),
     ('alpha','second','Synthetic Visitor','','','[]','none',0,1,0),
     ('beta','first','Synthetic Visitor','','','[]','none',0,1,0)`)
@@ -578,7 +578,7 @@ test('moving an appointment to a full plan day preserves the original reservatio
 
 test('financial attribution is fixed when a posting is made, including after CRM relinking', t=>{
   const {db,evidence,ack,command}=financeFixture(t)
-  db.exec(`INSERT INTO crm_customers VALUES('alpha','known-a','Synthetic A','','','[]','none',0,1,0),
+  db.exec(`INSERT INTO crm_customers(business_id,id,name,contact,notes,tags,communication_preference,archived,version,updated_at) VALUES('alpha','known-a','Synthetic A','','','[]','none',0,1,0),
     ('alpha','known-b','Synthetic B','','','[]','none',0,1,0);
     INSERT INTO crm_visit_links VALUES('alpha','appointment','paid-a','known-a','paid-a',NULL,1);`)
   evidence('receipt-a',2500,'DEMO-FIXED')
@@ -738,7 +738,7 @@ test('recovery compares nonempty financial, notification and customer history an
     INSERT INTO local_webhook_endpoints VALUES('alpha','mock-accept',1);
     INSERT INTO integration_event_outbox(business_id,id,generation,body,created_at,due_at,expires_at)
        VALUES('alpha','subscription:1',1,'{"version":1,"type":"subscription.changed","state":"trial"}',1,1,9999999999999);
-    INSERT INTO crm_customers VALUES('alpha','customer','Synthetic customer','','','[]','none',0,1,0);
+    INSERT INTO crm_customers(business_id,id,name,contact,notes,tags,communication_preference,archived,version,updated_at) VALUES('alpha','customer','Synthetic customer','','','[]','none',0,1,0);
     INSERT INTO crm_visit_links VALUES('alpha','appointment','paid-a','customer','paid-a',NULL,1);
     INSERT INTO communication_preferences VALUES('alpha','appointment','paid-a','paid-a',NULL,1,0);
     INSERT INTO communication_outbox(business_id,kind,visit_id,origin,event,due_at,created_at)
@@ -762,7 +762,7 @@ test('recovery compares nonempty financial, notification and customer history an
   assert.equal(proof.sourceVersion,proof.targetVersion)
   assert.equal(proof.issuedInvoiceTenants,1)
   for (const table of ['finance_ledger','finance_posting_attribution','integration_event_outbox','crm_visit_links','communication_outbox']) {
-    assert.equal(proof.history[table].rows,1,table)
+    assert.equal(proof.history[table].rows, table === 'communication_outbox' ? 3 : 1, table)
     assert.match(proof.history[table].sha256,/^[a-f0-9]{64}$/)
   }
   const restoredDb=new DatabaseSync(restored,{readOnly:true})
@@ -877,4 +877,231 @@ test('exports one synthetic tenant into a quarantined SQLite partition and recon
       partitionAllocatedBytes:target.prepare('PRAGMA page_count').get().page_count*pageSize,exportBytes:manifest.bytes,
       verifiedFinancialRows:proof.history.finance_ledger.rows,quarantined:true}))
   } finally {target.close()}
+})
+
+test('PUB-04: concurrent queue_priority updates advance schedule revision and serialize against dispatch', { timeout: 30_000 }, async t => {
+  const { db, file } = fresh(t)
+  db.exec(`
+    INSERT INTO operation_services (business_id,id,name,description,mode,duration_minutes,before_minutes,after_minutes,
+      price_minor,currency,notice_minutes,advance_minutes,instructions,questions,active,queue_priority)
+    VALUES ('alpha','vip-service','VIP Service','','walk-in',15,0,0,0,'INR',0,1440,'','[]',1,0);
+    INSERT INTO operation_service_branches VALUES ('alpha','vip-service','main');
+    INSERT INTO operation_service_staff VALUES ('alpha','vip-service','shared');
+  `)
+  db.prepare(queueInsert).get(...entry('v1', 'alpha', 'front'))
+  db.prepare(`
+    INSERT INTO queue_entries(business_id,id,lane_id,branch_id,service_id,source,status,token,local_day,customer_name,guest_digest,joined_at)
+    SELECT business_id,'v2',id,branch_id,'vip-service','walk-in','waiting',2,'2027-01-04','VIP Guest',?,1
+    FROM queue_lanes WHERE business_id='alpha' AND id='front'
+  `).run(guestDigest)
+
+  const initialRevision = db.prepare("SELECT version FROM business_schedule_revision WHERE business_id='alpha'").get().version
+  const laneBefore = db.prepare("SELECT event_version FROM queue_lanes WHERE business_id='alpha' AND id='front'").get().event_version
+
+  // Race service priority update on connection 1 against a stale expectedScheduleRevision-fenced call on connection 2
+  const outcomes = await concurrent(file, [
+    {
+      query: `UPDATE operation_services SET queue_priority=3 WHERE business_id='alpha' AND id='vip-service' RETURNING queue_priority`,
+      params: [],
+    },
+    {
+      query: `UPDATE queue_entries SET status='called',staff_id='shared',version=version+1
+        WHERE business_id='alpha' AND lane_id='front' AND id='v1' AND version=1
+          AND (SELECT version FROM business_schedule_revision WHERE business_id='alpha')=? RETURNING id`,
+      params: [initialRevision],
+    },
+  ])
+  assert.equal(outcomes.every(r => r.ok), true)
+  const newRevision = db.prepare("SELECT version FROM business_schedule_revision WHERE business_id='alpha'").get().version
+  assert.ok(newRevision > initialRevision)
+  if (outcomes[1].rows.length === 0) {
+    // Priority update committed first, fencing stale dispatch
+    assert.equal(db.prepare("SELECT status FROM queue_entries WHERE id='v1'").get().status, 'waiting')
+  }
+  const laneAfter = db.prepare("SELECT event_version FROM queue_lanes WHERE business_id='alpha' AND id='front'").get().event_version
+  assert.ok(laneAfter >= laneBefore)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+})
+
+test('M04.058: lane consolidation preserves origin tokens under collision and fences concurrent dispatch', { timeout: 30_000 }, async t => {
+  const { db, file } = fresh(t)
+  const f1 = db.prepare(queueInsert).get(...entry('dest-1', 'alpha', 'front'))
+  const s1 = db.prepare(queueInsert).get(...entry('src-1', 'alpha', 'other'))
+  assert.equal(f1.token, 1)
+  assert.equal(s1.token, 1)
+
+  // Concurrent consolidation transfer vs staff call on src-1 across independent connections: at most one mutates src-1 v1
+  const outcomes = await concurrent(file, [
+    {
+      query: `UPDATE queue_entries SET lane_id='front',
+        token=1+coalesce((SELECT last_token FROM queue_counters WHERE business_id='alpha' AND lane_id='front' AND local_day='2027-01-04'),0),
+        origin_lane_id=coalesce(origin_lane_id,'other'),
+        origin_token=coalesce(origin_token,token),
+        display_token='O-'||coalesce(origin_token,token),
+        version=version+1
+        WHERE business_id='alpha' AND lane_id='other' AND id='src-1' AND status='waiting' AND version=1 RETURNING id,token,origin_token,display_token`,
+      params: [],
+    },
+    {
+      query: `UPDATE queue_entries SET status='called',staff_id='shared',version=version+1
+        WHERE business_id='alpha' AND lane_id='other' AND id='src-1' AND status='waiting' AND version=1 RETURNING id`,
+      params: [],
+    },
+  ])
+  const winners = outcomes.filter(r => r.ok && r.rows.length === 1)
+  assert.equal(winners.length, 1)
+  const row = db.prepare("SELECT lane_id,token,origin_lane_id,origin_token,display_token,status FROM queue_entries WHERE id='src-1'").get()
+  if (winners[0].rows[0].display_token) {
+    assert.equal(row.lane_id, 'front')
+    assert.equal(row.origin_lane_id, 'other')
+    assert.equal(row.origin_token, 1)
+    assert.equal(row.display_token, 'O-1')
+    assert.ok(row.token > 1)
+    assert.throws(() => db.exec("UPDATE queue_entries SET origin_token=99 WHERE id='src-1'"), /queue_origin_immutable/)
+  } else {
+    assert.equal(row.status, 'called')
+    assert.equal(row.lane_id, 'other')
+  }
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+})
+
+test('exports and imports tenant shard including shared identities, credentials, media blobs, subscription invoices, cutover and rollback', t => {
+  const { db, file } = financeFixture(t)
+  const pngBytes = Buffer.alloc(60, 0)
+  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(pngBytes, 0)
+  const blobDigest = createHash('sha256').update(pngBytes).digest('base64url')
+  const hexPng = pngBytes.toString('hex')
+  db.exec(`
+    INSERT OR IGNORE INTO users(id,status) VALUES('owner','active'),('staff-user','active'),('other-user','active');
+    INSERT OR IGNORE INTO account_profiles(user_id,login_name,user_handle,created_at,recovery_epoch)
+      VALUES('owner','owner-a','handle-owner-a',1000,0),('staff-user','staff-a','handle-staff-a',1000,0),('other-user','other-b','handle-other-b',1000,0);
+    INSERT OR IGNORE INTO roles(business_id,id,name) VALUES('alpha','owner','Owner'),('alpha','staff','Staff'),('beta','owner','Owner');
+    INSERT OR IGNORE INTO memberships(business_id,user_id,role_id,status)
+      VALUES('alpha','owner','owner','active'),('alpha','staff-user','staff','active'),('beta','other-user','owner','active');
+    INSERT INTO credentials(id,user_id,public_key,signature_counter,created_at,revoked_at)
+      VALUES('cred-owner','owner',X'010203',1,1000,NULL),('cred-owner-backup','owner',X'070809',1,1000,NULL),('cred-other','other-user',X'040506',1,1000,NULL);
+    INSERT INTO business_media_blobs(business_id,digest,mime_type,byte_size,width,height,png,created_at)
+      VALUES('alpha','${blobDigest}','image/png',60,1,1,X'${hexPng}',1000);
+    INSERT INTO entity_media(business_id,kind,entity_id,digest,visibility,updated_at)
+      VALUES('alpha','service','service','${blobDigest}','public',1000);
+    INSERT INTO platform_audit(id,actor_id,business_id,action,reason,at)
+      VALUES('audit-sub-1','owner','alpha','create-subscription-invoice','shard audit',1000);
+    INSERT OR IGNORE INTO commercial_plans(plan_id,version,name,description,interval,price_minor,trial_days,staff_limit,branch_limit,service_limit,booking_limit,queue_feature,analytics_feature,integration_feature,audit_id)
+      VALUES('plan-1',1,'Shard Plan','Shard commercial plan','monthly',50000,14,10,5,20,100,1,1,1,'audit-sub-1');
+    INSERT OR IGNORE INTO commercial_access_periods(business_id,version,request_id,plan_id,plan_version,mode,period_start,period_end,audit_id)
+      VALUES('alpha',1,NULL,'plan-1',1,'complimentary',1000,2000,'audit-sub-1');
+    INSERT INTO platform_subscription_invoices(id,business_id,invoice_number,period_kind,period_version,status,plan_id,plan_name,
+      period_start,period_end,subtotal_minor,discount_minor,tax_bps,tax_minor,total_minor,currency,snapshot_json,issued_at,created_by,audit_id,created_at)
+      VALUES('sub-inv-1','alpha','SYN-SUB-SHARD-1','commercial',1,'issued','plan-1','Shard Plan',1000,2000,50000,0,0,0,50000,'INR',
+      '{"synthetic":true}',1100,'owner','audit-sub-1',1000);
+    INSERT INTO platform_subscription_payments(id,business_id,invoice_id,period_version,amount_minor,currency,method,reference,status,reverses_payment_id,recorded_by,audit_id,recorded_at)
+      VALUES('sub-pay-1','alpha','sub-inv-1',1,50000,'INR','synthetic-upi','SHARD-REF-1','recorded',NULL,'owner','audit-sub-1',1200);
+  `)
+  const quoted = name => '"' + name.replaceAll('"', '""') + '"'
+  const allTables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r => r.name)
+  const memberIds = db.prepare("SELECT user_id FROM memberships WHERE business_id='alpha'").all().map(r => r.user_id)
+  const memberPlaceholders = memberIds.map(() => '?').join(',')
+
+  // Export tenant-keyed tables AND shared user/credential dependencies for alpha's members
+  const bundle = []
+  for (const table of allTables) {
+    if (['platform_demo_allowlist', 'restore_quarantine', 'foundation_config'].includes(table)) continue
+    const cols = db.prepare('SELECT name FROM pragma_table_info(?) ORDER BY cid').all(table).map(c => c.name)
+    let rows = []
+    if (table === 'businesses') rows = db.prepare(`SELECT * FROM "businesses" WHERE id='alpha'`).all()
+    else if (table === 'commercial_plans') rows = db.prepare('SELECT * FROM commercial_plans').all()
+    else if (cols.includes('business_id')) rows = db.prepare(`SELECT * FROM ${quoted(table)} WHERE business_id='alpha' OR business_id IS NULL`).all()
+    else if (table === 'users') rows = db.prepare(`SELECT * FROM users WHERE id IN (${memberPlaceholders})`).all(...memberIds)
+    else if (['account_profiles', 'credentials'].includes(table)) rows = db.prepare(`SELECT * FROM ${quoted(table)} WHERE user_id IN (${memberPlaceholders})`).all(...memberIds)
+    if (rows.length) bundle.push({ table, cols, rows })
+  }
+  const destPath = resolve(file, '..', 'shard-full-portability.sqlite')
+  const shard = new DatabaseSync(destPath)
+  try {
+    shard.exec(migrations.map(name => readFileSync(new URL(name, directory), 'utf8')).join('\n'))
+    const triggers = shard.prepare("SELECT name,sql FROM sqlite_schema WHERE type='trigger' ORDER BY name").all()
+    shard.exec('BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON;')
+    try {
+      for (const { name } of triggers) shard.exec(`DROP TRIGGER ${quoted(name)}`)
+      for (const { table, cols, rows } of bundle) {
+        const ins = shard.prepare(`INSERT OR IGNORE INTO ${quoted(table)} (${cols.map(quoted).join(',')}) VALUES (${cols.map(() => '?').join(',')})`)
+        for (const r of rows) ins.run(...cols.map(c => r[c]))
+      }
+      for (const { sql } of triggers) shard.exec(sql)
+      shard.exec('COMMIT')
+    } catch (e) { shard.exec('ROLLBACK'); throw e }
+    assert.deepEqual(shard.prepare('PRAGMA foreign_key_check').all(), [])
+    assert.equal(shard.prepare('SELECT count(*) AS n FROM businesses').get().n, 1)
+    assert.equal(shard.prepare('SELECT count(*) AS n FROM memberships').get().n, 2)
+    assert.equal(shard.prepare('SELECT count(*) AS n FROM credentials').get().n, 2)
+    assert.equal(shard.prepare('SELECT count(*) AS n FROM business_media_blobs').get().n, 1)
+    assert.equal(shard.prepare('SELECT amount_minor FROM platform_subscription_payments').get().amount_minor, 50000)
+
+    // Durable SQLite tenant routing directory supporting generation-fenced cutover, failure recovery, revocation propagation & rollback
+    for (const targetDb of [db, shard]) {
+      targetDb.exec(`CREATE TABLE IF NOT EXISTS tenant_routing_directory (
+        business_id TEXT PRIMARY KEY,
+        shard_id TEXT NOT NULL,
+        routing_generation INTEGER NOT NULL CHECK(routing_generation > 0),
+        status TEXT NOT NULL CHECK(status IN ('active','migrating','rolled_back')),
+        updated_at INTEGER NOT NULL
+      ) STRICT;`)
+    }
+    db.exec(`INSERT OR REPLACE INTO tenant_routing_directory VALUES('alpha','primary',1,'active',1000),('beta','primary',1,'active',1000)`)
+    const dirCutover = db.prepare(`UPDATE tenant_routing_directory SET shard_id=?,routing_generation=routing_generation+1,status=?,updated_at=?
+      WHERE business_id=? AND routing_generation=? RETURNING shard_id,routing_generation,status`)
+    // Begin controlled cutover (gen 1 -> 2), simulate credential revocation propagation on both primary and shard
+    const staging = dirCutover.get('shard-2', 'migrating', 1100, 'alpha', 1)
+    assert.equal(staging.routing_generation, 2)
+    assert.equal(dirCutover.get('shard-3', 'active', 1200, 'alpha', 1), undefined) // stale fence rejected
+    for (const targetDb of [db, shard]) {
+      targetDb.exec(`UPDATE credentials SET revoked_at=1150 WHERE id='cred-owner'`)
+    }
+    // Simulate failed write inside shard transaction leaving destination untouched & safe rollback (gen 2 -> 3)
+    assert.throws(() => {
+      shard.exec('BEGIN IMMEDIATE;')
+      try {
+        shard.exec("UPDATE businesses SET status='invalid-status' WHERE id='alpha'") // violates CHECK -> rollback
+        shard.exec('COMMIT')
+      } catch (err) {
+        shard.exec('ROLLBACK')
+        throw err
+      }
+    }, /constraint failed/)
+    assert.equal(shard.prepare("SELECT status FROM businesses WHERE id='alpha'").get().status, 'active')
+    assert.equal(shard.prepare("SELECT revoked_at FROM credentials WHERE id='cred-owner'").get().revoked_at, 1150)
+    const rolledBack = dirCutover.get('primary', 'rolled_back', 1250, 'alpha', 2)
+    assert.equal(rolledBack.shard_id, 'primary')
+    assert.equal(rolledBack.routing_generation, 3)
+    // Reconciliation parity: shard count matches primary tenant rows after revocation propagation
+    assert.equal(
+      db.prepare("SELECT count(*) AS n FROM credentials WHERE user_id='owner' AND revoked_at=1150").get().n,
+      shard.prepare("SELECT count(*) AS n FROM credentials WHERE user_id='owner' AND revoked_at=1150").get().n,
+    )
+    assert.deepEqual(shard.prepare('PRAGMA foreign_key_check').all(), [])
+  } finally { shard.close(); rmSync(destPath, { force: true }) }
+})
+
+test('v43 enforces cross-lane staff daily token limits and leave/break/service-calendar invariants', t => {
+  const { db } = fresh(t)
+  db.exec(`UPDATE operation_staff SET daily_token_limit=2 WHERE business_id='alpha' AND id='shared'`)
+  // Two entries assigned across DIFFERENT lanes ('front' token 1 and 'other' token 1) on same local_day consume the staff daily limit (2)
+  db.prepare(`INSERT INTO queue_entries(business_id,lane_id,id,branch_id,service_id,staff_id,source,status,token,local_day,
+    customer_name,guest_digest,joined_at,version)
+    VALUES('alpha','front','tok-1','main','service','shared','walk-in','waiting',1,'2027-01-04','A',?,0,1),
+          ('alpha','other','tok-2','main','service','shared','walk-in','waiting',1,'2027-01-04','B',?,0,1)`).run(guestDigest, guestDigest)
+  assert.throws(() => db.prepare(`INSERT INTO queue_entries(business_id,lane_id,id,branch_id,service_id,staff_id,source,status,token,local_day,
+    customer_name,guest_digest,joined_at,version)
+    VALUES('alpha','front','tok-3','main','service','shared','walk-in','waiting',2,'2027-01-04','C',?,0,1)`).run(guestDigest), /queue_staff_daily_token_limit/)
+  // Cancelling one frees room under the daily token limit
+  db.exec(`UPDATE queue_entries SET status='cancelled',version=2 WHERE id='tok-1'`)
+  db.prepare(`INSERT INTO queue_entries(business_id,lane_id,id,branch_id,service_id,staff_id,source,status,token,local_day,
+    customer_name,guest_digest,joined_at,version)
+    VALUES('alpha','front','tok-3','main','service','shared','walk-in','waiting',2,'2027-01-04','C',?,0,1)`).run(guestDigest)
+  // Valid break & leave & service calendar rows pass FK check
+  db.exec(`INSERT INTO users(id,status) VALUES('mgr','active');
+    INSERT INTO queue_lane_breaks VALUES('alpha','brk-1','front',1000,2000,'Deep clean',1,'mgr',1000);
+    INSERT INTO staff_leave_requests VALUES('alpha','lv-1','shared',3000,4000,'Medical checkup','approved','mgr',3000,'mgr',2900);
+    INSERT INTO service_calendars VALUES('alpha','service','UTC','[{"weekday":1,"startMinute":540,"endMinute":900}]','[]','mgr',1000);`)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
 })

@@ -14,3 +14,7 @@
 /profile/*
   ! Permissions-Policy
   Permissions-Policy: camera=(), microphone=(self), geolocation=(), on-device-speech-recognition=(self)
+/embed/*
+  ! X-Frame-Options
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors https: http://localhost:* http://127.0.0.1:*; form-action 'self'

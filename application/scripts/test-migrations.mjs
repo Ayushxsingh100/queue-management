@@ -192,6 +192,42 @@ try {
   console.log(run(['migrations','apply','DB']).trim())
   assert.equal(select('SELECT version FROM foundation_config')[0].version,36)
   assert.deepEqual(select('PRAGMA foreign_key_check'),[])
+  for (const migration of [
+    '0037_queue_consolidation.sql',
+    '0038_staff_service_media_and_limits.sql',
+    '0039_communications_and_templates.sql',
+    '0040_platform_invoices_and_integrations.sql',
+    '0041_guest_recovery_and_jobs.sql',
+  ]) {
+    copyFileSync(join('migrations', migration), join(migrations, migration))
+  }
+  console.log(run(['migrations', 'apply', 'DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 41)
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  assert.equal(select('SELECT count(*) AS count FROM platform_subscription_invoices')[0].count, 0)
+  assert.equal(select('SELECT count(*) AS count FROM guest_recovery_events')[0].count, 0)
+  console.log('Local D1 v36 to v41 upgrade preserved records and passed foreign_key_check.')
+  for (const migration of [
+    '0042_financial_and_guest_hardening.sql',
+    '0043_local_completion_features.sql',
+  ]) {
+    copyFileSync(join('migrations', migration), join(migrations, migration))
+  }
+  console.log(run(['migrations', 'apply', 'DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 43)
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  assert.equal(select('SELECT count(*) AS count FROM guest_credential_states')[0].count, 0)
+  assert.equal(select('SELECT count(*) AS count FROM operation_departments')[0].count, 0)
+  assert.equal(select('SELECT count(*) AS count FROM staff_leave_requests')[0].count, 0)
+  assert.equal(select('SELECT count(*) AS count FROM service_calendars')[0].count, 0)
+  assert.equal(select('SELECT count(*) AS count FROM queue_lane_breaks')[0].count, 0)
+  console.log('Local D1 v41 to v43 upgrade preserved records and passed foreign_key_check.')
+  copyFileSync(join('migrations', '0044_credential_family_hardening.sql'), join(migrations, '0044_credential_family_hardening.sql'))
+  console.log(run(['migrations', 'apply', 'DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 44)
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  assert.equal(select('SELECT count(*) AS count FROM guest_credential_families')[0].count, 0)
+  console.log('Local D1 v43 to v44 upgrade preserved records and passed foreign_key_check.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

@@ -51,7 +51,9 @@ export function privateCheckInQrUrl(origin: string, value: string): string | und
   }
 }
 
-function Code({ title, value, privateCode = false }: { title: string; value: string; privateCode?: boolean }) {
+function Code({ title, value, privateCode = false, fgColor = '#111827', caption = '' }: {
+  title: string; value: string; privateCode?: boolean; fgColor?: string; caption?: string
+}) {
   const svg = useRef<SVGSVGElement>(null)
   const poster = useRef<HTMLDivElement>(null)
   const [feedback, setFeedback] = useState('')
@@ -82,7 +84,8 @@ function Code({ title, value, privateCode = false }: { title: string; value: str
   return <>
     <div ref={poster} className="qr-poster">
       <h3>{title}</h3>
-      <QRCodeSVG ref={svg} value={value} size={224} level="M" marginSize={4} title={title + ' QR code'} />
+      {caption && <p className="muted">{caption}</p>}
+      <QRCodeSVG ref={svg} value={value} size={224} fgColor={fgColor} bgColor="#ffffff" level="M" marginSize={4} title={title + ' QR code'} />
       {privateCode ? <p>Private appointment check-in. Share only with the appointment holder.</p> :
         <p>Scan the code or open <a className="text-link" href={value}>{value}</a>.</p>}
     </div>
@@ -105,6 +108,8 @@ export function QueueQr({ slug, businessName, lanes, services = [], branches = [
   const [mode, setMode] = useState<QrDestination['mode']>('booking')
   const [branch, setBranch] = useState('')
   const [service, setService] = useState('')
+  const [fgColor, setFgColor] = useState('#111827')
+  const [caption, setCaption] = useState('')
 
   const activeBranches = branches.filter(item => item.active !== false)
   const selectedBranch = activeBranches.some(item => item.id === branch) ? branch : ''
@@ -143,8 +148,10 @@ export function QueueQr({ slug, businessName, lanes, services = [], branches = [
           {activeServices.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </label>}
+      <label className="phase-field">QR colour<input className="ui-input" type="color" value={fgColor} onChange={event => setFgColor(event.target.value)} /></label>
+      <label className="phase-field">QR poster note<input className="ui-input" maxLength={80} value={caption} placeholder="Scan at reception" onChange={event => setCaption(event.target.value)} /></label>
     </div>
-    <Code key={value} title={businessName + ' · ' + label} value={value} />
+    <Code key={value + fgColor} title={businessName + ' · ' + label} value={value} fgColor={fgColor} caption={caption} />
     <div><a className="text-link" target="_blank" rel="noopener noreferrer"
       href={'https://wa.me/?text='+encodeURIComponent(businessName+' · '+label+' '+value)}>Share public link on WhatsApp</a></div>
   </section>

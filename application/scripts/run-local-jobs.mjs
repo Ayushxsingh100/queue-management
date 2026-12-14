@@ -5,7 +5,10 @@ import { createServer } from 'vite'
 import { getPlatformProxy } from 'wrangler'
 
 const [persistTo, acknowledgement, mode, ...extra] = process.argv.slice(2)
-if (!persistTo || acknowledgement !== '--synthetic-local' || (mode && mode !== '--watch') || extra.length || !statSync(resolve(persistTo)).isDirectory()) {
+const crashHook = extra.includes('--crash-after-claim')
+const filteredExtra = extra.filter(arg => arg !== '--crash-after-claim')
+const capabilityArg = filteredExtra[0] && !filteredExtra[0].startsWith('--') ? filteredExtra[0] : undefined
+if (!persistTo || acknowledgement !== '--synthetic-local' || (mode && mode !== '--watch' && mode !== '--once') || filteredExtra.length > 1 || !statSync(resolve(persistTo)).isDirectory()) {
   throw new Error('Supply an existing disposable Wrangler persistence directory and --synthetic-local')
 }
 
@@ -18,12 +21,17 @@ const stop = () => shutdown.abort()
 process.once('SIGINT',stop)
 process.once('SIGTERM',stop)
 try {
-  const { runLocalScheduler } = await vite.ssrLoadModule('/src/business/local-system-jobs.ts')
+  const { claimLocalJob, runLocalScheduler } = await vite.ssrLoadModule('/src/business/local-system-jobs.ts')
   const { Store } = await vite.ssrLoadModule('/src/persistence/d1/store.ts')
+  if (crashHook) {
+    const claim = await claimLocalJob(new Store(proxy.env.DB), capabilityArg, true)
+    console.log(JSON.stringify({ event: 'claimed_before_crash', claim }))
+    if (claim) process.kill(process.pid, 'SIGKILL')
+  }
   let idleSeconds=1
   do {
     try {
-      const result=await runLocalScheduler(new Store(proxy.env.DB))
+      const result=await runLocalScheduler(new Store(proxy.env.DB), capabilityArg)
       if(mode !== '--watch' || result.claimed) console.log(JSON.stringify(result))
       idleSeconds=result.claimed ? 1 : Math.min(30,idleSeconds*2)
     } catch(error) {

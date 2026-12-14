@@ -7,11 +7,14 @@ import './customer-ops.css'
 interface Customer {
   id:string; name:string; contact:string; notes:string; tags:string[]; archived:boolean; version:number
   preference:'none'|'in-app'
+  preferredStaffId?: string | null; preferredServiceId?: string | null
   segment?:string
 }
 interface Visit { id:string; kind:'walk-in'|'appointment'; name?:string; service?:string; happenedAt:number; status:string;linkedCustomerId?:string }
-interface Detail { customer:Customer; history:Visit[]; completed:number; lastVisit:number|null;
-  merges:{id:string;name:string}[]; mergedInto?:string; spending?:{minor:number|null;currency:string} }
+interface TimelineItem { kind: string; at: number; title: string; id: string }
+interface Detail { customer:Customer; history:Visit[]; timeline?:TimelineItem[]; completed:number; lastVisit:number|null;
+  merges:{id:string;name:string}[]; mergedInto?:string;
+  spending?:{minor:number|null;directMinor?:number|null;mergedAliasMinor?:number|null;currency:string} }
 interface CustomerList { customers:Customer[]; next?:string }
 
 function Field({name,children}:{name:string;children:ReactNode}) {
@@ -37,7 +40,8 @@ function CustomerForm({customer,onSave,busy}:{customer?:Customer;onSave:(payload
     const value=(key:string)=>String(form.get(key) ?? '').trim()
     void onSave({id:customer?.id,version:customer?.version,name:value('name'),contact:value('contact'),
       notes:value('notes'),tags:value('tags').split(',').map(tag=>tag.trim()).filter(Boolean),
-      archived:form.has('archived'),preference:value('preference')})
+      archived:form.has('archived'),preference:value('preference'),
+      preferredStaffId:value('preferredStaffId') || null,preferredServiceId:value('preferredServiceId') || null})
   }
   return <form className="phase-form" onSubmit={save}>
     <div className="customer-fields">
@@ -47,6 +51,8 @@ function CustomerForm({customer,onSave,busy}:{customer?:Customer;onSave:(payload
       <Field name="Communication preference"><select name="preference" className="ui-input" defaultValue={customer?.preference ?? 'none'}>
         <option value="none">None recorded</option><option value="in-app">Prefers in-app updates</option>
       </select></Field>
+      <Field name="Preferred staff ID (optional)"><input name="preferredStaffId" maxLength={64} defaultValue={customer?.preferredStaffId ?? ''} className="ui-input" /></Field>
+      <Field name="Preferred service ID (optional)"><input name="preferredServiceId" maxLength={64} defaultValue={customer?.preferredServiceId ?? ''} className="ui-input" /></Field>
     </div>
     <Field name="Operational notes"><textarea name="notes" maxLength={800} defaultValue={customer?.notes} className="ui-input" rows={3} /></Field>
     {customer && <label className="check"><input type="checkbox" name="archived" defaultChecked={customer.archived} /> Archive profile</label>}
@@ -249,8 +255,15 @@ export function CustomerScreen({business}:{business:string}) {
       {active?.spending && <p className="mt-3">
         Recorded net receipts for this profile in authorised branches · {active.spending.minor===null?'Unavailable':
           new Intl.NumberFormat(undefined,{style:'currency',currency:active.spending.currency}).format(active.spending.minor/100)}
+        {(active.spending.mergedAliasMinor ?? 0) > 0 && ` (includes ${new Intl.NumberFormat(undefined,{style:'currency',currency:active.spending.currency}).format((active.spending.mergedAliasMinor ?? 0)/100)} from merged aliases)`}
       </p>}
       {active && <CustomerVisits key={active.customer.id} path={path} detail={active} changed={setDetail} />}
+      {active?.timeline && active.timeline.length > 0 && <section className="phase-form mt-4" aria-label="Customer timeline">
+        <h3 className="phase-section-heading">Customer activity timeline</h3>
+        <ul className="customer-list">{active.timeline.map((item, idx) => <li key={item.id + ':' + idx}>
+          <span>{shortDate(item.at)} · {item.kind} · {item.title}</span>
+        </li>)}</ul>
+      </section>}
       {active && <CustomerMerge key={active.customer.id+':'+active.merges.length} path={path} detail={active}
         onChange={id=>{setSelected(id);setReload(value=>value+1)}} />}
     </section>}
@@ -260,14 +273,20 @@ export function CustomerScreen({business}:{business:string}) {
 
 interface Named {id:string;name:string}
 interface Breakdown extends Named {total:number;completed:number;serviceMs:number|null}
+interface StaffUtilisationRow extends Named { bookedMinutes: number; servedMinutes: number; totalEntries: number; completed: number }
 interface Report {
   appointments:{day:string;status:string;total:number}[]
+  weeklyTrends?: { week: string; total: number; completed: number }[]
+  monthlyTrends?: { month: string; total: number; completed: number }[]
   queue:{total:number;walkIns:number;abandoned:number;waitMinutes:number|null;serviceMinutes:number|null;meanWaitingCount:number|null}
-  staff:Breakdown[];services:Breakdown[];branches:Breakdown[];hours:{hour:string;total:number}[]
+  abandonment?: { cancelled: number; noShow: number; total: number; ratePct: number | null }
+  staff:Breakdown[]; staffUtilisation?: StaffUtilisationRow[]; services:Breakdown[]; branches:Breakdown[]
+  hours:{hour:string;total:number}[]; peakWaitingHours?: { hour: string; count: number; avgWaitMinutes: number | null }[]
   visitTrends:{day:string;customers:number;visits:number}[]
   feedback:{total:number;average:number|null;comments:{rating:number;comment:string;recordedAt:number}[]}
   hourlyUnavailable?:boolean
-  customers:{linked:number;repeat:number}
+  customers:{linked:number;repeat:number;repeatRatePct?:number|null;newCustomers?:number;frequencyBuckets?:{oneVisit:number;twoToThree:number;fourPlus:number};retention?:{priorWindow:string;priorCustomers:number;retainedCustomers:number;retentionRatePct:number|null}}
+  revenue?: { totalNetMinor: number; daily: { day: string; netMinor: number }[]; monthly: { month: string; netMinor: number }[]; currency: string } | null
   filters:{branches:Named[];services:Named[];staff:Named[]}
 }
 
@@ -310,8 +329,8 @@ export function OperationsReport({business}:{business:string}) {
     event.preventDefault()
     const data=new FormData(event.currentTarget)
     const from=String(data.get('from') ?? ''),to=String(data.get('to') ?? '')
-    if(Date.parse(to)-Date.parse(from)>30*86_400_000 || from>to) {
-      setFeedback('Choose a period of up to 31 calendar days.')
+    if(Date.parse(to)-Date.parse(from)>89*86_400_000 || from>to) {
+      setFeedback('Choose a period of up to 90 calendar days.')
       return
     }
     setFeedback('')
@@ -329,12 +348,32 @@ export function OperationsReport({business}:{business:string}) {
     ['Confirmed appointments',totals.get('confirmed') ?? 0],['Completed appointments',totals.get('completed') ?? 0],
     ['Cancelled appointments',totals.get('cancelled') ?? 0],['Appointment no-shows',totals.get('no-show') ?? 0],
     ['Queue visits',report.queue.total],['Walk-ins',report.queue.walkIns],
-    ['Appointment queue visits',report.queue.total-report.queue.walkIns],['Queue cancellations and no-shows',report.queue.abandoned],
+    ['Appointment queue visits',report.queue.total-report.queue.walkIns],
+    ['Queue cancellations and no-shows',report.queue.abandoned],
+    ['Abandonment rate (%)',report.abandonment?.ratePct ?? 'Unavailable'],
     ['Mean wait',minutes(report.queue.waitMinutes)],['Mean service time',minutes(report.queue.serviceMinutes)],
     ['Mean customers waiting (selected arrivals)',report.queue.meanWaitingCount?.toFixed(2) ?? 'Unavailable'],
     ['Repeat linked customers',report.customers.repeat],['Linked customers served',report.customers.linked],
+    ['Repeat customer rate (%)',report.customers.repeatRatePct ?? 'Unavailable'],
+    ['New single-visit customers',report.customers.newCustomers ?? 0],
+    ['Cross-period retention (%)',report.customers.retention?.retentionRatePct ?? 'Unavailable'],
     ['Feedback responses',report.feedback.total],['Mean visit rating',report.feedback.average?.toFixed(2) ?? 'Unavailable'],
+    ...(report.revenue ? [['Recorded net receipts ('+report.revenue.currency+')', (report.revenue.totalNetMinor/100).toFixed(2)] as [string,string]] : []),
   ] : []
+
+  async function downloadBinary(format: 'xlsx' | 'pdf', filename: string) {
+    try {
+      const response = await fetch('/api/v2' + path + '/export?' + new URLSearchParams({ ...criteria, format }), { credentials: 'include' })
+      if (!response.ok) throw new Error('Export failed')
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = filename
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (error) { setFeedback(describeError(error)) }
+  }
 
   function exportReport() {
     if(!report)return
@@ -372,7 +411,23 @@ export function OperationsReport({business}:{business:string}) {
       </section>}
       <BreakdownTable title="Most used services" items={report.services} />
       <BreakdownTable title="Staff activity" items={report.staff} />
+      {report.staffUtilisation && report.staffUtilisation.length > 0 && <section className="mt-4">
+        <h3 className="phase-section-heading">Staff utilisation (booked vs served)</h3>
+        <div className="report-scroll"><table className="report-rows">
+          <thead><tr><th scope="col">Staff</th><th scope="col">Booked minutes</th><th scope="col">Served minutes</th><th scope="col">Queue visits</th><th scope="col">Completed</th></tr></thead>
+          <tbody>{report.staffUtilisation.map(row => <tr key={row.id}><th scope="row">{row.name}</th><td>{row.bookedMinutes}</td><td>{row.servedMinutes}</td><td>{row.totalEntries}</td><td>{row.completed}</td></tr>)}</tbody>
+        </table></div>
+      </section>}
       <BreakdownTable title="Branch activity" items={report.branches} />
+      {report.weeklyTrends && report.weeklyTrends.length > 0 && <section className="mt-4">
+        <h3 className="phase-section-heading">Weekly appointment trends</h3>
+        <ul>{report.weeklyTrends.map(row => <li key={row.week}>{row.week} · {row.total} appointments · {row.completed} completed</li>)}</ul>
+      </section>}
+      {report.monthlyTrends && report.monthlyTrends.length > 0 && <section className="mt-4">
+        <h3 className="phase-section-heading">Monthly appointment trends</h3>
+        <ul>{report.monthlyTrends.map(row => <li key={row.month}>{row.month} · {row.total} appointments · {row.completed} completed</li>)}</ul>
+      </section>}
+      {report.customers.frequencyBuckets && <p className="mt-3">Customer visit frequency: 1 visit ({report.customers.frequencyBuckets.oneVisit}), 2–3 visits ({report.customers.frequencyBuckets.twoToThree}), 4+ visits ({report.customers.frequencyBuckets.fourPlus})</p>}
       {report.visitTrends.length>0 && <section className="mt-4">
         <h3 className="phase-section-heading">Linked customer visits by day</h3>
         <ul>{report.visitTrends.map(row=><li key={row.day}>
@@ -385,11 +440,16 @@ export function OperationsReport({business}:{business:string}) {
           <li key={recordedAt+':'+index}>{rating} / 5 · {comment}</li>)}</ul>
       </section>}
       {report.hours[0] && <p className="mt-3">Busiest queue hour (branch local time) <strong>{report.hours[0].hour}:00</strong> · {report.hours[0].total} arrivals</p>}
+      {report.peakWaitingHours && report.peakWaitingHours[0] && <p className="mt-2">Longest wait hour (branch local time) <strong>{report.peakWaitingHours[0].hour}:00</strong> · {minutes(report.peakWaitingHours[0].avgWaitMinutes)} avg wait</p>}
       {report.hourlyUnavailable && <p className="muted mt-3">Narrow the date or branch filter to see the hourly breakdown.</p>}
       <p className="muted mt-3">Wait is measured from registration to service start. Service duration uses completed visits.</p>
       <p className="muted mt-3">Mean customers waiting uses weighted time in waiting or called for selected arrivals, over the elapsed UTC report window. It includes empty time and excludes arrivals outside the selected local dates.</p>
-      <Button type="button" className="mt-3" onClick={exportReport}>Export report CSV</Button>
-      <Button type="button" className="mt-3" onClick={()=>window.print()}>Print report or save as PDF</Button>
+      <div className="customer-actions mt-3">
+        <Button type="button" onClick={exportReport}>Export report CSV</Button>
+        <Button type="button" onClick={() => void downloadBinary('xlsx', 'operational-report.xlsx')}>Export spreadsheet (.xlsx)</Button>
+        <Button type="button" onClick={() => void downloadBinary('pdf', 'operational-report.pdf')}>Download PDF report</Button>
+        <Button type="button" onClick={()=>window.print()}>Print view</Button>
+      </div>
     </>}
   </section>
 }

@@ -10,34 +10,40 @@ import { VisitFeedback } from './visit-feedback'
 
 interface Named { id: string; name: string; active?: boolean }
 interface Branch extends Named { timeZone?: string }
-interface Staff extends Named { branchIds?: string[]; availability?: string }
+interface Staff extends Named { branchIds?: string[]; availability?: string; availabilityStatus?: string }
 interface Service extends Named { branchIds?: string[]; staffIds?: string[]; mode?: string }
-interface DisplaySettings { enabled: boolean; announcement?: string; instructions?: string; delayMinutes?: number | null }
+interface DisplaySettings { enabled: boolean; announcement?: string; instructions?: string; delayMinutes?: number | null; branding?: { accentColor?: string; headerLabel?: string; showProgress?: boolean } }
 type QueueAccess='manager'|'branch-administrator'|'receptionist'|'employee'
 interface Lane extends Named {
   arrivalMinutes?:number;earlyMinutes?:number;lateMinutes?:number;fairnessMinutes?:number;burstLimit?:number
-  weeklyHours?:string|null
+  latePolicy?:'allow-grace'|'demote-walkin'|'manual-triage'|'auto-noshow'
+  weeklyHours?:string|null; departmentId?:string|null
   branchId: string; status: string; version: number; mode?: string; serviceId?: string; staffId?: string; dailyLimit?: number
   display?: DisplaySettings
 }
 interface Entry {
   id: string; laneId: string; customerName?: string; source: string; status: string; token: number; day: string
+  displayToken?: string | null; originToken?: number | null; position?: number | null; manualOrder?: number | null
   serviceId: string; staffId?: string; version: number; priority?: number; estimate?: { min: number; max: number } | null
 }
+interface QueueBreak { id: string; laneId: string; startsAt: number; endsAt: number; reason: string }
 interface QueueEvent { laneId: string; entryId?: string; version: number; status: string; at: number; reason?: string }
-interface Catalog { lanes: Lane[]; branches: Branch[]; services: Service[] }
-interface Dashboard extends Catalog { entries: Entry[]; staff: Staff[]; events: QueueEvent[]; appointments?: Appointment[]; access?:QueueAccess }
-interface Pass { id: string; token: number; day: string; status: string }
+interface ConsolidationBatch { id: string; sourceLaneId: string; destinationLaneId: string; movedCount: number; createdAt: number }
+interface Catalog { lanes: Lane[]; branches: Branch[]; services: Service[]; departments?: Named[] }
+interface Dashboard extends Catalog { entries: Entry[]; staff: Staff[]; events: QueueEvent[]; appointments?: Appointment[]; access?:QueueAccess; consolidations?: ConsolidationBatch[]; breaks?: QueueBreak[] }
+interface Pass { id: string; token: number; day: string; status: string; displayToken?: string | null }
 interface GuestPass extends Pass {
-  branchName?: string; businessName?: string; serviceName?: string; ahead?: number; estimate?: { min: number; max: number } | null
+  branchName?: string; businessName?: string; serviceName?: string; ahead?: number; position?: number | null; totalWaiting?: number
+  estimate?: { min: number; max: number } | null; checkedIn?: boolean; checkedInAt?: number; lateArrival?: boolean
   appointmentId?: string | null
   appointmentAt?: number | null
-  epoch: string; version: number; laneStatus: string; serving: number[]; canCancel?: boolean; assignedStaffName?: string
+  epoch: string; version: number; laneId?: string; laneStatus: string; serving: number[]; canCancel?: boolean; assignedStaffName?: string
   plannedServiceMinutes?: number; estimatedStart?: { earliest:number; latest:number } | null
 }
 interface WaitingSnapshot {
   businessName: string; branchName: string; laneStatus: string; serving: number[]; upcoming: number[]
   announcement?: string; instructions?: string; delayMinutes?: number | null; epoch: string; version: number
+  branding?: { accentColor?: string; headerLabel?: string; showProgress?: boolean }
   estimate?: {min:number;max:number}|null
 }
 interface Appointment {
@@ -173,13 +179,14 @@ const actionLabels: Readonly<Record<string, string>> = {
   'no-show': 'Mark no-show', return: 'Return to queue',
 }
 
-function LaneForm({ branches, services, staff, busy, submit }: {
-  branches: Branch[]; services: Service[]; staff: Staff[]; busy: boolean; submit: (command: Command) => Promise<boolean>
+function LaneForm({ branches, services, staff, departments = [], busy, submit }: {
+  branches: Branch[]; services: Service[]; staff: Staff[]; departments?: (Named & { branchId?: string })[]; busy: boolean; submit: (command: Command) => Promise<boolean>
 }) {
   const [branchId, setBranchId] = useState('')
   const [serviceId, setServiceId] = useState('')
   const branch = branches.find(item => item.id === branchId) ?? (branches.length === 1 ? branches[0] : undefined)
   const service = services.find(item => item.id === serviceId)
+  const branchDepts = departments.filter(d => !d.branchId || d.branchId === branch?.id)
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -190,6 +197,7 @@ function LaneForm({ branches, services, staff, busy, submit }: {
     if (!name) return
     const limit = data.get('dailyLimit')
     if (await submit({ operation: 'lane', branchId: branch.id, name, mode: data.get('mode'),
+      departmentId: data.get('departmentId') || undefined,
       serviceId: serviceId || undefined, staffId: data.get('staffId') || undefined,
       dailyLimit: limit ? Number(limit) : undefined })) { form.reset(); setServiceId('') }
   }
@@ -203,6 +211,12 @@ function LaneForm({ branches, services, staff, busy, submit }: {
           {branches.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </Field>
+      {branchDepts.length > 0 && <Field label="Department (optional)">
+        <select className="ui-input" name="departmentId" disabled={!branch}>
+          <option value="">All departments</option>
+          {branchDepts.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+      </Field>}
       <Field label="Queue ordering">
         <select className="ui-input" name="mode" defaultValue="balanced">
           <option value="balanced">Balanced</option><option value="fcfs">First come, first served</option>
@@ -272,10 +286,11 @@ function QueueEntry({ entry, lane, data, staffId, busy, submit, access }: {
 
   return <li className="queue-entry">
     <div className="queue-entry-info">
-      <span className="queue-token" aria-label={'Token ' + entry.token}>{entry.token}</span>
+      <span className="queue-token" aria-label={'Token ' + (entry.displayToken ?? entry.token)}>{entry.displayToken ?? entry.token}</span>
       <div><strong>{entry.customerName || 'Visitor'}</strong>
         <p className="muted">{data.services.find(item => item.id === entry.serviceId)?.name}
-          {' · '}{words(entry.source)}{staff && ' · ' + staff.name}</p>
+          {' · '}{words(entry.source)}{staff && ' · ' + staff.name}
+          {entry.position != null && entry.status === 'waiting' && ` · Position #${entry.position}`}</p>
         {entry.status === 'waiting' && entry.estimate !== undefined && <p className="muted">
           {entry.estimate ? 'Estimated wait ' + entry.estimate.min + '–' + entry.estimate.max + ' minutes' : 'Wait estimate unavailable'}
         </p>}
@@ -313,13 +328,23 @@ function QueueEntry({ entry, lane, data, staffId, busy, submit, access }: {
         <Field label="Reason"><input name="reason" maxLength={160} className="ui-input" required /></Field>
         <Button disabled={busy}>Save priority</Button>
       </form>
-      {entry.source==='walk-in' && !lane.staffId && <form className="queue-actions mt-2" onSubmit={event=>{
+      <form className="queue-actions mt-2" onSubmit={event => {
+        event.preventDefault()
+        const form = new FormData(event.currentTarget)
+        void submit({ operation: 'reorder', laneId: lane.id, entryId: entry.id, version: entry.version,
+          manualOrder: Number(form.get('manualOrder')), reason: form.get('reason') })
+      }}>
+        <Field label="Manual ordinal position"><input name="manualOrder" type="number" min="1" max="1000" required className="ui-input" defaultValue={entry.manualOrder ?? entry.position ?? 1} /></Field>
+        <Field label="Position note"><input name="reason" maxLength={160} className="ui-input" required /></Field>
+        <Button disabled={busy}>Save ordinal position</Button>
+      </form>
+      {!lane.staffId && <form className="queue-actions mt-2" onSubmit={event=>{
         event.preventDefault()
         const selected=new FormData(event.currentTarget).get('assigned')
         void submit({operation:'reassign',laneId:lane.id,entryId:entry.id,version:entry.version,staffId:selected || null})
       }}>
         <Field label="Assign staff"><select name="assigned" className="ui-input" defaultValue={entry.staffId ?? ''}>
-          <option value="">Automatic assignment</option>
+          {entry.source==='walk-in' && <option value="">Automatic assignment</option>}
           {data.staff.filter(item=>(!item.branchIds || item.branchIds.includes(lane.branchId)) &&
             data.services.find(service=>service.id===entry.serviceId)?.staffIds?.includes(item.id)).map(item=>
             <option key={item.id} value={item.id}>{item.name}</option>)}
@@ -341,7 +366,12 @@ function DisplayForm({ lane, slug, busy, submit }: {
     setSaved(false)
     setSaved(await submit({ operation: 'display', laneId: lane.id, version: lane.version,
       enabled: values.has('enabled'), announcement: String(values.get('announcement') ?? '').trim(),
-      instructions: String(values.get('instructions') ?? '').trim(), delayMinutes: delay ? Number(delay) : null }))
+      instructions: String(values.get('instructions') ?? '').trim(), delayMinutes: delay ? Number(delay) : null,
+      branding: {
+        accentColor: String(values.get('accentColor') ?? '').trim() || undefined,
+        headerLabel: String(values.get('headerLabel') ?? '').trim() || undefined,
+        showProgress: values.has('showProgress'),
+      } }))
   }
   const href = slug && display?.enabled ? '/waiting/' + encodeURIComponent(slug) + '/' + encodeURIComponent(lane.id) : undefined
 
@@ -349,6 +379,9 @@ function DisplayForm({ lane, slug, busy, submit }: {
     <summary>Waiting room display</summary>
     <form className="queue-form mt-3" key={JSON.stringify(display)} onSubmit={event => void save(event)} onChange={() => setSaved(false)}>
       <label className="queue-toggle"><input type="checkbox" name="enabled" defaultChecked={display?.enabled} /> Enable public display</label>
+      <Field label="Display header label (optional)"><input className="ui-input" name="headerLabel" maxLength={80} defaultValue={display?.branding?.headerLabel ?? ''} /></Field>
+      <Field label="Display accent colour"><input className="ui-input" type="color" name="accentColor" defaultValue={display?.branding?.accentColor ?? '#0f766e'} /></Field>
+      <label className="queue-toggle"><input type="checkbox" name="showProgress" defaultChecked={display?.branding?.showProgress ?? true} /> Show live progress meter</label>
       <Field label="Announcement"><textarea className="ui-input" name="announcement" rows={2} maxLength={200} defaultValue={display?.announcement} /></Field>
       <Field label="Visitor instructions"><textarea className="ui-input" name="instructions" rows={2} maxLength={280} defaultValue={display?.instructions} /></Field>
       <Field label="Expected delay in minutes (optional)">
@@ -385,7 +418,7 @@ function QueuePolicyForm({lane,busy,submit}:{lane:Lane;busy:boolean;submit:(comm
       const weekly=raw ? raw.split(/\r?\n/).map(item=>/^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (\d\d):([0-5]\d)-(\d\d):([0-5]\d)$/.exec(item.trim())) : []
       if(weekly.some(item=>!item)) {setError('Use one interval per line, for example Mon 09:00-17:00.');return}
       setError('')
-      void submit({operation:'policy',laneId:lane.id,version:lane.version,mode:form.get('mode'),
+      void submit({operation:'policy',laneId:lane.id,version:lane.version,mode:form.get('mode'),latePolicy:form.get('latePolicy'),
         weeklyHours:raw ? weekly.map(item=>({weekday:days.indexOf(item![1]!),startMinute:Number(item![2])*60+Number(item![3]),
           endMinute:Number(item![4])*60+Number(item![5])})) : null,
         dailyLimit:daily?Number(daily):null,...Object.fromEntries(fields.map(([key])=>[key,Number(form.get(key))]))})
@@ -394,6 +427,12 @@ function QueuePolicyForm({lane,busy,submit}:{lane:Lane;busy:boolean;submit:(comm
         <Field label="Queue ordering"><select className="ui-input" name="mode" defaultValue={lane.mode ?? 'balanced'}>
           <option value="balanced">Balanced</option><option value="fcfs">First come, first served</option>
           <option value="appointment-priority">Appointment priority</option></select></Field>
+        <Field label="Late arrival rule"><select className="ui-input" name="latePolicy" defaultValue={lane.latePolicy ?? 'allow-grace'}>
+          <option value="allow-grace">Allow within grace period</option>
+          <option value="demote-walkin">Demote to walk-in priority</option>
+          <option value="manual-triage">Staff manual triage</option>
+          <option value="auto-noshow">Eligible for no-show cutoff</option>
+        </select></Field>
         {fields.map(([key,label,initial,min,max])=><Field key={key} label={label}>
           <input className="ui-input" type="number" name={key} defaultValue={initial} min={min} max={max} required /></Field>)}
         <Field label="Daily token limit"><input className="ui-input" type="number" name="dailyLimit" min="1" max="1000" defaultValue={lane.dailyLimit ?? ''} /></Field>
@@ -404,6 +443,52 @@ function QueuePolicyForm({lane,busy,submit}:{lane:Lane;busy:boolean;submit:(comm
       {error && <p role="alert">{error}</p>}
       <div><Button disabled={busy}>Save queue policy</Button></div>
     </form>
+  </details>
+}
+
+function LaneBreakPanel({ lane, breaks, busy, submit }: {
+  lane: Lane; breaks: QueueBreak[]; busy: boolean; submit: (command: Command) => Promise<boolean>
+}) {
+  const [from, setFrom] = useState('')
+  const [to, setTo] = useState('')
+  const [reason, setReason] = useState('')
+  const [error, setError] = useState('')
+  const now = Date.now()
+  const active = breaks.filter(item => item.endsAt > now)
+
+  async function addBreak(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const startsAt = Date.parse(from + 'Z')
+    const endsAt = Date.parse(to + 'Z')
+    if (!Number.isFinite(startsAt) || !Number.isFinite(endsAt) || endsAt <= startsAt) {
+      setError('Enter valid break start and end times (UTC).')
+      return
+    }
+    setError('')
+    if (await submit({ operation: 'break', laneId: lane.id, version: lane.version, startsAt, endsAt, reason: reason.trim() })) {
+      setFrom(''); setTo(''); setReason('')
+    }
+  }
+
+  return <details className="queue-display-settings">
+    <summary>One-off lane breaks ({active.length})</summary>
+    <div className="queue-form mt-3">
+      {active.length > 0 && <ul className="queue-events">
+        {active.map(item => <li key={item.id}>
+          <span>{new Date(item.startsAt).toISOString().slice(0, 16)}–{new Date(item.endsAt).toISOString().slice(0, 16)} · {item.reason}</span>
+          <Button type="button" disabled={busy} onClick={() => void submit({ operation: 'end-break', laneId: lane.id, breakId: item.id, version: lane.version })}>End break</Button>
+        </li>)}
+      </ul>}
+      <form className="queue-form" onSubmit={event => void addBreak(event)}>
+        <div className="queue-fields">
+          <Field label="Break start (UTC)"><input className="ui-input" type="datetime-local" required value={from} onChange={e => setFrom(e.target.value)} /></Field>
+          <Field label="Break end (UTC)"><input className="ui-input" type="datetime-local" required value={to} onChange={e => setTo(e.target.value)} /></Field>
+          <Field label="Break reason"><input className="ui-input" maxLength={160} required value={reason} onChange={e => setReason(e.target.value)} /></Field>
+        </div>
+        {error && <p role="alert">{error}</p>}
+        <div><Button type="submit" disabled={busy}>Schedule lane break</Button></div>
+      </form>
+    </div>
   </details>
 }
 
@@ -470,8 +555,98 @@ function LanePanel({ data, lane, path, slug, busy, reload, submit, access }: {
       </ul>
     </details>}
     {(access==='manager' || access==='branch-administrator') && <QueuePolicyForm lane={lane} busy={busy} submit={submit} />}
+    {(access==='manager' || access==='branch-administrator') && <LaneBreakPanel lane={lane} breaks={data.breaks?.filter(b => b.laneId === lane.id) ?? []} busy={busy} submit={submit} />}
     {access==='manager' && <DisplayForm lane={lane} slug={slug} busy={busy} submit={submit} />}
   </div>
+}
+
+function ConsolidationPanel({ path, data, busy, onConsolidated }: {
+  path: string; data: Dashboard; busy: boolean; onConsolidated: () => void
+}) {
+  const [sourceId, setSourceId] = useState('')
+  const [destId, setDestId] = useState('')
+  const [preview, setPreview] = useState<{
+    compatible: boolean; reasons: string[]; movedCount: number; activeClaims: number; skippedCount: number
+    sourceLane: { id: string; name: string; version: number }
+    destinationLane: { id: string; name: string; version: number }
+    entries: { entryId: string; sourceToken: number; destinationToken: number; displayToken: string; customerName: string }[]
+  }>()
+  const [status, setStatus] = useState('')
+  const [working, setWorking] = useState(false)
+  const activeLanes = data.lanes.filter(l => l.status !== 'closed')
+  const sameBranchDest = activeLanes.filter(l => l.id !== sourceId && (!sourceId || l.branchId === activeLanes.find(s => s.id === sourceId)?.branchId))
+
+  async function runPreview() {
+    if (!sourceId || !destId || working || busy) return
+    setWorking(true); setStatus(''); setPreview(undefined)
+    try {
+      const res = await call<NonNullable<typeof preview>>(
+        `${path}/consolidate/preview?source=${encodeURIComponent(sourceId)}&destination=${encodeURIComponent(destId)}`,
+      )
+      setPreview(res)
+    } catch (error) { setStatus(queueError(error)) }
+    finally { setWorking(false) }
+  }
+
+  async function confirmConsolidation() {
+    if (!preview?.compatible || working || busy) return
+    setWorking(true); setStatus('')
+    try {
+      const res = await write<{ movedCount: number }>(path + '/consolidate', {
+        sourceLaneId: preview.sourceLane.id,
+        destinationLaneId: preview.destinationLane.id,
+        sourceVersion: preview.sourceLane.version,
+        destinationVersion: preview.destinationLane.version,
+      }, 'POST', { 'Idempotency-Key': crypto.randomUUID() })
+      setPreview(undefined)
+      setSourceId(''); setDestId('')
+      setStatus(`Consolidated ${res.movedCount} waiting entries and closed source lane.`)
+      onConsolidated()
+    } catch (error) { setStatus(queueError(error)) }
+    finally { setWorking(false) }
+  }
+
+  if (activeLanes.length < 2 && !status && !(data.consolidations?.length)) return null
+  return <details className="queue-display-settings mt-3" open={Boolean(status) || undefined}>
+    <summary>Consolidate compatible lanes</summary>
+    <div className="queue-form mt-3">
+      {activeLanes.length >= 2 && <>
+        <div className="queue-fields">
+          <Field label="Source lane (will close)">
+            <select className="ui-input" value={sourceId} onChange={e => { setSourceId(e.target.value); setPreview(undefined) }}>
+              <option value="">Select source lane</option>
+              {activeLanes.map(l => <option key={l.id} value={l.id}>{l.name} ({l.mode})</option>)}
+            </select>
+          </Field>
+          <Field label="Destination lane">
+            <select className="ui-input" value={destId} onChange={e => { setDestId(e.target.value); setPreview(undefined) }}>
+              <option value="">Select destination lane</option>
+              {sameBranchDest.map(l => <option key={l.id} value={l.id}>{l.name} ({l.mode})</option>)}
+            </select>
+          </Field>
+        </div>
+        <div><Button type="button" disabled={!sourceId || !destId || working || busy} onClick={() => void runPreview()}>
+          Preview consolidation
+        </Button></div>
+      </>}
+      {status && <p role="status">{status}</p>}
+      {preview && <div className="queue-message">
+        <p><strong>{preview.compatible ? 'Compatible for consolidation' : 'Incompatible lanes'}</strong> · {preview.movedCount} waiting to move · {preview.activeClaims} active claims · {preview.skippedCount} skipped</p>
+        {!preview.compatible && <ul className="mt-2">{preview.reasons.map(r => <li key={r}>{words(r)}</li>)}</ul>}
+        {preview.compatible && preview.entries.length > 0 && <ul className="mt-2">
+          {preview.entries.map(e => <li key={e.entryId}>
+            {e.customerName}: original #{e.sourceToken} → {e.displayToken} (dest #{e.destinationToken})
+          </li>)}
+        </ul>}
+        {preview.compatible && <div className="mt-2">
+          <Button type="button" disabled={working || busy} onClick={() => void confirmConsolidation()}>Confirm lane consolidation</Button>
+        </div>}
+      </div>}
+      {Boolean(data.consolidations?.length) && <ul className="queue-events mt-2">
+        {data.consolidations!.map(c => <li key={c.id}>Consolidated {c.movedCount} entries ({c.sourceLaneId} → {c.destinationLaneId})</li>)}
+      </ul>}
+    </div>
+  </details>
 }
 
 export function QueueDashboard({ id, slug, businessName, access='manager' }: { id: string; slug?: string; businessName?: string;access?:QueueAccess }) {
@@ -528,13 +703,14 @@ export function QueueDashboard({ id, slug, businessName, access='manager' }: { i
     </div>
     {feedback && <p className="queue-message mt-3" role="alert">{feedback}</p>}
     {!data && !feedback && <p className="muted mt-3" role="status">Loading your queue…</p>}
-    {data && creating && <LaneForm branches={data.branches.filter(item => item.active !== false)} services={data.services} staff={data.staff} busy={busy} submit={submit} />}
+    {data && creating && <LaneForm branches={data.branches.filter(item => item.active !== false)} services={data.services} staff={data.staff} departments={data.departments} busy={busy} submit={submit} />}
     {data && !lane && <p className="muted mt-3">There are no queue lanes yet.</p>}
     {data && lane && <div className="mt-3">
       <Field label="Queue lane"><select className="ui-input" value={lane.id} onChange={event => setLaneId(event.target.value)}>
         {data.lanes.map(item => <option key={item.id} value={item.id}>{data.branches.find(branch => branch.id === item.branchId)?.name} · {item.name}</option>)}
       </select></Field>
       <LanePanel key={lane.id} data={data} lane={lane} path={path} slug={slug} busy={busy} reload={reload} submit={submit} access={data.access??access} />
+      {access === 'manager' && <ConsolidationPanel path={path} data={data} busy={busy} onConsolidated={reload} />}
     </div>}
   </section>
     {slug && businessName && data && <QueueQr slug={slug} businessName={businessName}
@@ -601,11 +777,17 @@ export function QueuePass({ id }: { id: string }) {
     {(feedback || Boolean(error)) && <p role="alert" className="queue-message mt-3">{feedback || queueError(error)}</p>}
     {detail && key && <div className="queue-form mt-3">
       <p>{[detail.businessName, detail.branchName, detail.serviceName].filter(Boolean).join(' · ')}</p>
-      <div className="queue-lane-title" aria-live="polite"><p>Token <strong>{detail.token}</strong> · {detail.day}</p>
+      <div className="queue-lane-title" aria-live="polite"><p>Token <strong>{detail.displayToken ?? detail.token}</strong> · {detail.day}</p>
         <span className="queue-state">{words(detail.status)}</span>
       </div>
       {detail.laneStatus && detail.laneStatus !== 'open' && <p className="queue-message">This queue is {words(detail.laneStatus)}.</p>}
       {detail.status === 'called' && <p className="queue-message" role="status">Your token has been called.</p>}
+      {detail.position != null && detail.status === 'waiting' && <p>Queue position <strong>#{detail.position}</strong>{detail.totalWaiting ? ` of ${detail.totalWaiting}` : ''}</p>}
+      {detail.totalWaiting != null && detail.position != null && detail.status === 'waiting' && (
+        <progress value={Math.max(1, detail.totalWaiting - detail.position + 1)} max={Math.max(1, detail.totalWaiting)} aria-label="Queue progress" />
+      )}
+      {detail.checkedIn && <p>Check-in status: <strong>Checked in</strong>{detail.checkedInAt ? ` · ${new Date(detail.checkedInAt).toLocaleTimeString()}` : ''}</p>}
+      {detail.lateArrival && <p role="status" className="queue-message">Checked in after appointment grace window; lane late-arrival rules apply.</p>}
       {detail.ahead !== undefined && detail.ahead !== null && detail.status === 'waiting' && <p>People ahead <strong>{detail.ahead}</strong></p>}
       {detail.status === 'waiting' && (detail.estimate ? <p>Estimated wait <strong>{detail.estimate.min}–{detail.estimate.max} minutes</strong></p> :
         <p className="muted">Wait estimate unavailable.</p>)}
@@ -631,7 +813,7 @@ export function QueuePass({ id }: { id: string }) {
         </div>
       </div>}
     </div>}
-    {key && <div className="mt-3"><Button type="button" disabled={loading || busy} onClick={() => { setFeedback(''); refresh() }}>Refresh queue pass</Button></div>}
+    {key && <div className="mt-3"><Button type="button" disabled={loading || busy} onClick={() => { setFeedback(''); refresh() }}>Refresh queue pass</Button>{typeof Notification !== 'undefined' && <Button type="button" onClick={() => { void Notification.requestPermission().then(res => setFeedback(`Open-page browser notifications: ${res} (fires only while page stays open).`)) }}>Enable open-page alerts</Button>}</div>}
     {key && detail && !detail.appointmentId && <VisitNotifications path={path+'/communications'} secret={key} header="X-Queue-Key" />}
     {key && detail?.status==='completed' && !detail.appointmentId &&
       <GuestPayment key={id+':'+key} path={path+'/payment'} secret={key} header="X-Queue-Key" />}
@@ -652,10 +834,10 @@ function DisplayTokens({ title, tokens, empty }: { title: string; tokens: number
 export function WaitingDisplay({ slug, laneId }: { slug: string; laneId: string }) {
   const path = '/public/' + encodeURIComponent(slug) + '/waiting/' + encodeURIComponent(laneId)
   const { data, error, loading, connection, refresh } = useQueueLive<WaitingSnapshot>(path,undefined,true,true)
-  return <section className="panel queue-ui waiting-display" aria-labelledby="waiting-heading">
+  return <section className="panel queue-ui waiting-display" aria-labelledby="waiting-heading" style={data?.branding?.accentColor ? { borderTop: `4px solid ${data.branding.accentColor}` } : undefined}>
     <header className="waiting-heading">
       <div>
-        <h1 id="waiting-heading" className="queue-heading">{data?.businessName || 'Waiting room'}</h1>
+        <h1 id="waiting-heading" className="queue-heading">{data?.branding?.headerLabel || data?.businessName || 'Waiting room'}</h1>
         {data?.branchName && <p className="muted">{data.branchName}</p>}
       </div>
       {data?.laneStatus && <p className="queue-state waiting-state">{words(data.laneStatus)}</p>}

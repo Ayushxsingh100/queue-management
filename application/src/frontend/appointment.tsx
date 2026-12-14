@@ -9,15 +9,19 @@ import { BookingAssistant, type AssistantBranch, type AssistantService, type Ass
 import { timePreferenceDistance } from '../domain/booking-assistant'
 import './appointments.css'
 
-interface Branch extends AssistantBranch { businessZone?:string }
-interface Service extends AssistantService { questions: string[] }
-type Staff = AssistantStaff
-interface Catalog { branches: Branch[]; services: Service[]; staff: Staff[] }
+interface Branch extends AssistantBranch { businessZone?:string; closures?:string[] }
+interface Service extends AssistantService { instructions?:string; hasPhoto?:boolean; questions: string[] }
+type Staff = AssistantStaff & {
+  designation?: string; specialisations?: string[]; experienceYears?: number
+  availabilityStatus?: string; hasPublicPhoto?: boolean
+}
+interface Catalog { operatingStatus?: string; branches: Branch[]; services: Service[]; staff: Staff[] }
 interface Slot { staffId: string; start: number; end: number }
 interface Appointment {
   id: string; branchId: string; branchName?: string; staffId: string; staffName?: string; serviceId: string
   serviceName?: string; timeZone?: string; start: number; end: number; customerName?: string; contact?: string
-  notes?: string; status: string; version?: number; answers?: string[]
+  notes?: string; status: string; version?: number; answers?: string[]; checkedInAt?: number | null
+  checkedIn?: boolean; delayMinutes?: number; delayNote?: string
   queuePassId?: string
   checkInWindow?: number|null
 }
@@ -96,11 +100,15 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
   const [confirmation, setConfirmation] = useState<{ id: string; key?: string; status?: string }>()
   const [seriesId,setSeriesId]=useState('')
   const [waitlistLink,setWaitlistLink]=useState('')
+  const [repeatMode,setRepeatMode]=useState('')
+  const [assistantDetails,setAssistantDetails]=useState<{customerName?:string;contact?:string;notes?:string}>({})
   const pending = useRef<{ fingerprint: string; key: string; guestKey?: string }>(undefined)
   const branch = catalog?.branches.find(item => item.id === branchId)
   const services = catalog?.services.filter(item => item.branchIds.includes(branchId)) ?? []
   const service = services.find(item => item.id === serviceId)
   const staff = catalog?.staff.filter(item => item.branchIds.includes(branchId) && item.serviceIds.includes(serviceId)) ?? []
+  const selectedStaff = staff.find(item => item.id === staffId)
+  const mediaBase = '/api/v2' + (guest ? endpoint.replace(/\/booking$/, '/media') : endpoint + '/media')
   const selectedSlot = slots?.find(slot => slotKey(slot) === selected)
 
   useEffect(() => {
@@ -141,6 +149,11 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
     const parsed = Date.parse(selection.date + 'T00:00:00Z')
     if (!Number.isFinite(parsed)) return
     setBranch(selection.branchId);setService(selection.serviceId);setStaff(selection.staffId);setDate(selection.date)
+    setAssistantDetails({
+      customerName: selection.customerName,
+      contact: selection.contact,
+      notes: selection.notes,
+    })
     setBusy(true); resetSlots(); setConfirmation(undefined)
     const query = new URLSearchParams({
       branchId:selection.branchId, serviceId:selection.serviceId, from: String(localDayBoundary(selection.date, branch.timeZone)),
@@ -162,6 +175,8 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
     event.preventDefault()
     if (!selectedSlot || !service || busy) return
     const data = new FormData(event.currentTarget)
+    const repeat=String(data.get('repeat') ?? '')
+    const customDatesRaw=String(data.get('custom-dates') ?? '').trim()
     const payload = {
       branchId, serviceId, staffId: selectedSlot.staffId, start: selectedSlot.start,
       customerName: String(data.get('customerName') ?? '').trim(),
@@ -169,23 +184,37 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
       notes: String(data.get('notes') ?? '').trim(),
       answers: service.questions.map((_, index) => String(data.get('answer-' + index) ?? '').trim()),
     }
-    const fingerprint = JSON.stringify([payload,data.get('repeat'),data.get('count')])
+    const fingerprint = JSON.stringify([payload,repeat,data.get('count'),customDatesRaw])
     if (pending.current?.fingerprint !== fingerprint) {
       pending.current = { fingerprint, key: crypto.randomUUID(), guestKey: randomKey() }
     }
     const submission = pending.current
     setBusy(true); setStatus(''); setConfirmation(undefined)
     try {
-      const repeat=String(data.get('repeat') ?? '')
-      if(!guest && repeat) {
-        const seriesPayload={...payload,rule:repeat,count:Number(data.get('count')),guestKey:submission.guestKey}
-        const preview=await write<{occurrences:{available:boolean}[]}>(endpoint+'/booking-series',{...seriesPayload,preview:true})
+      if(repeat) {
+        const seriesPath = guest ? endpoint + '/series' : endpoint + '/booking-series'
+        let customStarts: number[] | undefined
+        if (repeat === 'custom' && branch) {
+          const clock = new Intl.DateTimeFormat('sv-SE', { timeZone: branch.timeZone, hourCycle: 'h23', hour: '2-digit', minute: '2-digit' }).format(selectedSlot.start)
+          const parsedDates = customDatesRaw.split(',').map(s => s.trim()).filter(Boolean)
+          customStarts = parsedDates.map(d => branchTimeCandidates(`${d}T${clock}`, branch.timeZone)[0]).filter((t): t is number => typeof t === 'number')
+          if (customStarts.length < 2 || customStarts.length > (guest ? 4 : 8)) {
+            setStatus(`Provide between 2 and ${guest ? 4 : 8} comma-separated YYYY-MM-DD dates in ${branch.timeZone}.`)
+            return
+          }
+        }
+        const seriesPayload={
+          ...payload, rule: repeat,
+          ...(customStarts ? { dates: customStarts, count: customStarts.length } : { count: Number(data.get('count')) }),
+          guestKey: submission.guestKey,
+        }
+        const preview=await write<{occurrences:{available:boolean}[]}>(seriesPath,{...seriesPayload,preview:true})
         if(preview.occurrences.some(item=>!item.available)) {
           setStatus('Conflicting occurrence numbers: '+preview.occurrences.flatMap((item,index)=>item.available?[]:[index+1]).join(', ')+'. Choose another start or book sessions individually.')
           return
         }
         if(data.get('confirm-series')!=='on') {setStatus('All occurrences are available. Select the series confirmation and submit to reserve them.');return}
-        const created=await write<{series?:{id:string};created:boolean}>(endpoint+'/booking-series',seriesPayload,'POST',{'Idempotency-Key':submission.key})
+        const created=await write<{series?:{id:string};created:boolean}>(seriesPath,seriesPayload,'POST',{'Idempotency-Key':submission.key})
         if(!created.series) {setStatus('An occurrence changed. No appointments in the series were created.');return}
         setSeriesId(created.series.id)
         setSlots(undefined)
@@ -254,6 +283,9 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
         <p className="muted">Save this private link to view or change your appointment later.</p>
       </div>}
     </div>}
+    {catalog && catalog.operatingStatus === 'temporarily-closed' && <p role="status" className="booking-notice mt-2">
+      This business is temporarily paused for new online bookings.
+    </p>}
     {catalog && (!catalog.branches.length || !catalog.services.length) && <p className="muted mt-2">No active booking services are configured.</p>}
     {catalog && assistantQueueLink && <BookingAssistant branches={catalog.branches} services={catalog.services} staff={catalog.staff}
       zone={catalog.branches[0]?.businessZone??catalog.branches[0]?.timeZone??'UTC'} busy={busy} queueLink={assistantQueueLink}
@@ -274,7 +306,20 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
             onChange={event => { setDate(event.target.value); resetSlots() }} />
         </Field>
       </fieldset>
-      <Button type="submit" className="booking-primary" disabled={busy || !service}>Show available times</Button>
+      <Button type="submit" className="booking-primary" disabled={busy || !service || catalog.operatingStatus === 'temporarily-closed'}>Show available times</Button>
+      {branch && branch.closures && branch.closures.length > 0 && <p className="muted mt-2">Upcoming branch closures: {branch.closures.join(', ')}</p>}
+      {service && <div className="booking-notice mt-2">
+        {service.hasPhoto && <img src={mediaBase + '/service/' + encodeURIComponent(service.id)} alt={service.name} width={160} height={120} />}
+        {service.description && <p>{service.description}</p>}
+        {service.instructions && <p className="muted">Preparation: {service.instructions}</p>}
+      </div>}
+      {selectedStaff && <div className="booking-notice mt-2">
+        {selectedStaff.hasPublicPhoto && <img src={mediaBase + '/staff/' + encodeURIComponent(selectedStaff.id)} alt={selectedStaff.name} width={96} height={96} />}
+        <p><strong>{selectedStaff.name}</strong>{selectedStaff.designation ? ' · ' + selectedStaff.designation : ''}
+          {typeof selectedStaff.experienceYears === 'number' && selectedStaff.experienceYears > 0 ? ` · ${selectedStaff.experienceYears} yrs experience` : ''}
+          {selectedStaff.availabilityStatus && selectedStaff.availabilityStatus !== 'active' ? ` · ${selectedStaff.availabilityStatus}` : ''}</p>
+        {selectedStaff.specialisations && selectedStaff.specialisations.length > 0 && <p className="muted">Specialisations: {selectedStaff.specialisations.join(', ')}</p>}
+      </div>}
     </form>}
     {slots && slots.length === 0 && <p role="status" className="muted mt-3">No appointments are available for this date and selection.</p>}
     {guest && branch && service && !waitlistLink && <details className="mt-3"><summary>Join the waitlist for this service</summary>
@@ -292,23 +337,28 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
           <span>{formattedDate(slot.start, branch.timeZone)} · {staff.find(item => item.id === slot.staffId)?.name ?? 'Available staff member'}</span>
         </label>)}
       </fieldset>
-      {selectedSlot && <div className="booking-grid">
+      {selectedSlot && <div className="booking-grid" key={JSON.stringify(assistantDetails)}>
         <p className="booking-wide">Selected appointment: {service.name} · {branch.name} · {formattedDate(selectedSlot.start,branch.timeZone)}</p>
-        <Input id="booking-customer" label="Customer name" name="customerName" required maxLength={100} />
-        <Input id="booking-contact" label="Contact (optional)" name="contact" maxLength={120} />
+        <Input id="booking-customer" label="Customer name" name="customerName" required maxLength={100} defaultValue={assistantDetails.customerName ?? ''} />
+        <Input id="booking-contact" label="Contact (optional)" name="contact" maxLength={120} defaultValue={assistantDetails.contact ?? ''} />
         {service.questions.map((question, index) => <Field key={index} label={question} className="booking-wide">
           <input className="ui-input" name={'answer-' + index} maxLength={400} />
         </Field>)}
         <Field label="Booking notes (optional)" className="booking-wide">
-          <textarea className="ui-input" name="notes" rows={3} maxLength={500} />
+          <textarea className="ui-input" name="notes" rows={3} maxLength={500} defaultValue={assistantDetails.notes ?? ''} />
         </Field>
       </div>}
-      {!guest && selectedSlot && <details><summary>Recurring appointments</summary>
+      {selectedSlot && <details><summary>Recurring or multi-session booking</summary>
         <div className="booking-grid mt-2">
-          <Field label="Repeat"><select name="repeat" className="ui-input">
+          <Field label="Repeat"><select name="repeat" className="ui-input" value={repeatMode} onChange={event => setRepeatMode(event.target.value)}>
             <option value="">Once</option><option value="weekly">Weekly</option><option value="fortnightly">Fortnightly</option><option value="monthly">Monthly</option>
+            <option value="custom">Custom dates</option>
           </select></Field>
-          <Field label="Number of occurrences"><input name="count" type="number" min="2" max="4" defaultValue="2" className="ui-input" /></Field>
+          {repeatMode !== 'custom' ? <Field label="Number of occurrences">
+            <input name="count" type="number" min="2" max={guest ? 4 : 8} defaultValue="2" className="ui-input" />
+          </Field> : <Field label={`Custom dates (${branch.timeZone}, comma-separated YYYY-MM-DD)`} className="booking-wide">
+            <input name="custom-dates" className="ui-input" placeholder={`${date}, ${localDate(selectedSlot.start + 7 * dayRange, branch.timeZone)}`} />
+          </Field>}
         </div>
         <label className="check"><input name="confirm-series" type="checkbox" /> Confirm every available occurrence together</label>
       </details>}
@@ -369,9 +419,13 @@ function AppointmentDetail({ appointment }: { appointment: Appointment }) {
     {appointment.serviceName && <div><dt>Service</dt><dd>{appointment.serviceName}</dd></div>}
     {appointment.branchName && <div><dt>Branch</dt><dd>{appointment.branchName}</dd></div>}
     {appointment.staffName && <div><dt>Staff member</dt><dd>{appointment.staffName}</dd></div>}
+    {(appointment.checkedIn || appointment.checkedInAt != null) && <div><dt>Check-in</dt><dd>Checked in{appointment.checkedInAt ? ` (${formattedDate(appointment.checkedInAt, zone)})` : ''}</dd></div>}
+    {Boolean(appointment.delayMinutes) && <div><dt>Reported delay</dt><dd>{appointment.delayMinutes} minutes{appointment.delayNote ? ` · ${appointment.delayNote}` : ''}</dd></div>}
     {appointment.customerName && <div><dt>Customer</dt><dd>{appointment.customerName}</dd></div>}
     {appointment.contact && <div><dt>Contact</dt><dd>{appointment.contact}</dd></div>}
     {appointment.notes && <div><dt>Notes</dt><dd>{appointment.notes}</dd></div>}
+    {appointment.answers && appointment.answers.some(Boolean) && <div><dt>Service answers</dt><dd>{appointment.answers.filter(Boolean).join(' · ')}</dd></div>}
+    {typeof appointment.checkedInAt === 'number' && <div><dt>Checked in at</dt><dd>{formattedDate(appointment.checkedInAt, zone)}</dd></div>}
   </dl>
 }
 function canCancel(appointment: Appointment) {
@@ -519,6 +573,8 @@ export function Appointments({ id, canCreate = false,policyBranches }: {
   const base = '/workspaces/' + encodeURIComponent(id)
   const path = base + '/appointments'
   const [appointments, setAppointments] = useState<Appointment[]>()
+  const [beforeCursor, setBeforeCursor] = useState<number>()
+  const [nextBefore, setNextBefore] = useState<number>()
   const [activeId, setActiveId] = useState('')
   const [revision, setRevision] = useState(0)
   const [mode, setMode] = useState<'list' | 'day' | 'week'>('list')
@@ -531,11 +587,16 @@ export function Appointments({ id, canCreate = false,policyBranches }: {
 
   useEffect(() => {
     const controller = new AbortController()
-    void call<{ appointments: Appointment[] }>(path, { signal: controller.signal })
-      .then(result => { if (!controller.signal.aborted) setAppointments(result.appointments) })
+    const queryString = beforeCursor ? '?before=' + encodeURIComponent(String(beforeCursor)) : ''
+    void call<{ appointments: Appointment[]; nextBefore?: number }>(path + queryString, { signal: controller.signal })
+      .then(result => {
+        if (controller.signal.aborted) return
+        setAppointments(result.appointments)
+        setNextBefore(result.nextBefore)
+      })
       .catch((error: unknown) => { if (!controller.signal.aborted) setFeedback(bookingError(error)) })
     return () => controller.abort()
-  }, [path, revision])
+  }, [path, revision, beforeCursor])
 
   const active = appointments?.find(item => item.id === activeId)
   const allStates = [...new Set(appointments?.map(item => item.status))]
@@ -593,9 +654,15 @@ export function Appointments({ id, canCreate = false,policyBranches }: {
           <Button type="button" aria-pressed={activeId === item.id} onClick={() => { setActiveId(item.id); setConfirm(undefined) }}>View details</Button>
         </li>
       ))}</ul>}
+      <div className="booking-actions mt-3">
+        {beforeCursor !== undefined && <Button type="button" onClick={() => setBeforeCursor(undefined)}>Latest appointments</Button>}
+        {nextBefore !== undefined && <Button type="button" onClick={() => setBeforeCursor(nextBefore)}>Older appointments</Button>}
+      </div>
     </section>
     {creating && canCreate && <BookForm endpoint={base} guest={false} onBooked={() => setRevision(value => value + 1)} />}
     {!!policyBranches?.length && <BookingPolicyEditor endpoint={base} branches={policyBranches} />}
+    {canCreate && <GuestRecoveryPanel endpoint={base} />}
+    {canCreate && <SeriesManagerPanel endpoint={base} onChanged={() => setRevision(value => value + 1)} />}
     {active && <section className="panel" aria-labelledby="staff-appointment-heading">
       <h3 className="booking-heading" id="staff-appointment-heading">Appointment details</h3>
       <div className="mt-3"><AppointmentDetail appointment={active} /></div>
@@ -618,6 +685,21 @@ export function Appointments({ id, canCreate = false,policyBranches }: {
           <Button type="button" disabled={busy} onClick={() => setConfirm(undefined)}>Go back</Button>
         </div>
       </div>}
+      {canCreate && ['pending', 'confirmed', 'checked-in', 'waiting'].includes(active.status) && <form className="booking-form mt-3" onSubmit={event => {
+        event.preventDefault()
+        const form = new FormData(event.currentTarget)
+        void write(path + '/' + encodeURIComponent(active.id) + '/delay', {
+          delayMinutes: Number(form.get('delayMinutes')),
+          note: String(form.get('note') ?? '').trim(),
+        }).then(() => { setFeedback('Appointment delay notice recorded.'); setRevision(v => v + 1) })
+          .catch((error: unknown) => setFeedback(bookingError(error)))
+      }}>
+        <div className="booking-grid">
+          <Field label="Delay (minutes)"><input className="ui-input" name="delayMinutes" type="number" min="0" max="240" defaultValue={active.delayMinutes ?? 15} required /></Field>
+          <Field label="Delay note (optional)"><input className="ui-input" name="note" maxLength={200} defaultValue={active.delayNote ?? ''} /></Field>
+        </div>
+        <Button type="submit" disabled={busy}>Record delay</Button>
+      </form>}
       {active.status==='cancelled' && active.start>Date.now() && <WaitlistDesk key={active.id} endpoint={base} appointment={active} />}
     </section>}
   </div>
@@ -764,4 +846,156 @@ function BookingPolicyEditor({endpoint,branches}:{endpoint:string;branches:{id:s
         min="0" max="10080" defaultValue={settings.reschedulingNotice} required /></Field>
     </div><div><Button disabled={busy}>Save booking policy</Button></div>
   </form>}{branch && <AppointmentJobs key={branch} path={endpoint+'/appointment-jobs/'+encodeURIComponent(branch)} />}</details>
+}
+
+interface RecoveryEvent { id: string; kind: string; visitId: string; verificationMethod: string; recoveryMode?: string; verificationNote: string; status: string; expiresAt: number; createdAt: number }
+interface RecoveryState { kind: string; visitId: string; generation: number; legacyProofRevoked: boolean; fullyRevoked: boolean; recoveryMode: string }
+function GuestRecoveryPanel({ endpoint }: { endpoint: string }) {
+  const [events, setEvents] = useState<RecoveryEvent[]>()
+  const [states, setStates] = useState<RecoveryState[]>()
+  const [issued, setIssued] = useState<{ recoveryId: string; exchange: string; verificationMethod: string; recoveryMode?: string; legacyProofRevoked?: boolean }>()
+  const [feedback, setFeedback] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function loadHistory() {
+    setBusy(true); setFeedback('')
+    try {
+      const res = await call<{ events: RecoveryEvent[]; states?: RecoveryState[] }>(endpoint + '/guest-recovery')
+      setEvents(res.events)
+      setStates(res.states ?? [])
+    } catch (error) { setFeedback(bookingError(error)) }
+    finally { setBusy(false) }
+  }
+
+  async function submitAction(form: HTMLFormElement, pathSuffix: '' | '/restore') {
+    const data = new FormData(form)
+    setBusy(true); setFeedback(''); setIssued(undefined)
+    try {
+      const res = await write<{ recoveryId: string; exchange: string; verificationMethod: string; recoveryMode?: string; legacyProofRevoked?: boolean }>(
+        endpoint + '/guest-recovery' + pathSuffix,
+        {
+          kind: String(data.get('kind')),
+          visitId: String(data.get('visitId')).trim(),
+          verificationMethod: String(data.get('verificationMethod')),
+          recoveryMode: String(data.get('recoveryMode') ?? 'lost-device'),
+          verificationNote: String(data.get('verificationNote')).trim(),
+        },
+      )
+      setIssued(res)
+      setFeedback(pathSuffix === '/restore' ? 'Guest access restored with fresh exchange.' : 'Staff-verified recovery exchange issued.')
+      await loadHistory()
+    } catch (error) { setFeedback(bookingError(error)) }
+    finally { setBusy(false) }
+  }
+
+  async function revoke(kind: string, visitId: string) {
+    setBusy(true); setFeedback('')
+    try {
+      await write(endpoint + '/guest-recovery/revoke', { kind, visitId })
+      setIssued(undefined)
+      setFeedback('Full guest credential access revoked.')
+      await loadHistory()
+    } catch (error) { setFeedback(bookingError(error)) }
+    finally { setBusy(false) }
+  }
+
+  return <details className="panel" onToggle={event => { if (event.currentTarget.open && !events) void loadHistory() }}>
+    <summary>Staff-assisted guest credential recovery</summary>
+    <form className="booking-form mt-2" onSubmit={event => { event.preventDefault(); void submitAction(event.currentTarget, '') }}>
+      <div className="booking-grid">
+        <Field label="Visit type"><select name="kind" className="ui-input" defaultValue="appointment">
+          <option value="appointment">Appointment</option><option value="queue">Queue visit</option>
+        </select></Field>
+        <Field label="Visit ID"><input name="visitId" className="ui-input" required maxLength={80} /></Field>
+        <Field label="Recovery policy mode"><select name="recoveryMode" className="ui-input" defaultValue="lost-device">
+          <option value="lost-device">Lost device (revoke old session)</option>
+          <option value="compromised-link">Compromised link (revoke original URL + sessions)</option>
+        </select></Field>
+        <Field label="Identity verification method"><select name="verificationMethod" className="ui-input" defaultValue="in-person-id">
+          <option value="in-person-id">In-person ID check</option>
+          <option value="branch-reference-check">Branch reference check</option>
+          <option value="verified-callback-log">Verified callback log</option>
+        </select></Field>
+        <Field label="Verification note" className="booking-wide">
+          <input name="verificationNote" className="ui-input" required minLength={5} maxLength={240} placeholder="Recorded staff check evidence" />
+        </Field>
+      </div>
+      <div className="booking-actions">
+        <Button disabled={busy}>Issue recovery exchange</Button>
+        <Button type="button" disabled={busy} onClick={event => {
+          const form = event.currentTarget.form
+          if (form?.reportValidity()) void submitAction(form, '/restore')
+        }}>Restore revoked access</Button>
+        <Button type="button" disabled={busy} onClick={event => {
+          const form = event.currentTarget.form
+          if (!form) return
+          const d = new FormData(form)
+          const visitId = String(d.get('visitId') ?? '').trim()
+          if (visitId) void revoke(String(d.get('kind')), visitId)
+        }}>Revoke all visit access</Button>
+        <Button type="button" disabled={busy} onClick={() => void loadHistory()}>Refresh recovery log</Button>
+      </div>
+    </form>
+    {feedback && <p role="status" className="mt-2">{feedback}</p>}
+    {issued && <div className="booking-notice mt-2" role="status">
+      <p>Recovery exchange (5-minute validity · {issued.recoveryMode ?? 'lost-device'}{issued.legacyProofRevoked ? ' · original link permanently revoked' : ''}): <code>{issued.exchange}</code></p>
+    </div>}
+    {states && states.length > 0 && <ul className="phase-rows mt-2">{states.map(st => <li key={`${st.kind}:${st.visitId}`}>
+      <span>{st.kind} · {st.visitId} · gen {st.generation} · {st.recoveryMode}{st.legacyProofRevoked ? ' · original revoked' : ''}{st.fullyRevoked ? ' · fully revoked' : ''}</span>
+    </li>)}</ul>}
+    {events && events.length > 0 && <ul className="phase-rows mt-3">{events.map(item => <li key={item.id}>
+      <span>{item.kind} · {item.visitId} · {item.recoveryMode ?? 'lost-device'} · {item.verificationMethod} · {item.status}</span>
+      {item.status === 'issued' && <Button type="button" disabled={busy} onClick={() => void revoke(item.kind, item.visitId)}>Revoke</Button>}
+    </li>)}</ul>}
+  </details>
+}
+
+function SeriesManagerPanel({ endpoint, onChanged }: { endpoint: string; onChanged: () => void }) {
+  const [seriesId, setSeriesId] = useState('')
+  const [preview, setPreview] = useState<{ start: number; available: boolean }[]>()
+  const [feedback, setFeedback] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function shift(event: FormEvent<HTMLFormElement>, previewOnly: boolean) {
+    event.preventDefault()
+    if (!seriesId.trim() || busy) return
+    const shiftMinutes = Number(new FormData(event.currentTarget).get('shiftMinutes'))
+    setBusy(true); setFeedback('')
+    try {
+      const res = await write<{ updated?: boolean; occurrences?: { start: number; available: boolean }[] }>(
+        endpoint + '/booking-series/' + encodeURIComponent(seriesId.trim()),
+        { shiftMinutes, preview: previewOnly },
+        'PATCH',
+      )
+      setPreview(res.occurrences)
+      if (!previewOnly && res.updated) {
+        setFeedback('Remaining future occurrences in series shifted.')
+        onChanged()
+      } else if (previewOnly) {
+        setFeedback(res.occurrences?.every(o => o.available) ? 'All future occurrences are available to shift.' : 'One or more shifted occurrences conflict.')
+      }
+    } catch (error) { setFeedback(bookingError(error)) }
+    finally { setBusy(false) }
+  }
+
+  return <details className="panel">
+    <summary>Recurring series bulk management</summary>
+    <form className="booking-form mt-2" onSubmit={event => void shift(event, true)}>
+      <div className="booking-grid">
+        <Field label="Series ID"><input className="ui-input" value={seriesId} onChange={event => setSeriesId(event.target.value)} required maxLength={80} /></Field>
+        <Field label="Shift future sessions (minutes)"><input className="ui-input" type="number" name="shiftMinutes" defaultValue={60} min={-43200} max={43200} required /></Field>
+      </div>
+      <div className="booking-actions">
+        <Button type="submit" disabled={busy}>Preview bulk shift</Button>
+        <Button type="button" disabled={busy || !seriesId.trim()} onClick={event => {
+          const form = event.currentTarget.form
+          if (form) void shift({ preventDefault() {}, currentTarget: form } as FormEvent<HTMLFormElement>, false)
+        }}>Apply bulk shift</Button>
+      </div>
+    </form>
+    {feedback && <p role="status" className="mt-2">{feedback}</p>}
+    {preview && <ul className="phase-rows mt-2">{preview.map((occ, idx) => <li key={idx}>
+      <span>Occurrence {idx + 1} · {formattedDate(occ.start)} · {occ.available ? 'available' : 'conflict'}</span>
+    </li>)}</ul>}
+  </details>
 }

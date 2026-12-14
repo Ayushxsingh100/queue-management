@@ -22,6 +22,7 @@ export interface QueueCandidate {
   readonly appointmentAt?: number
   readonly manualPriority: number
   readonly servicePriority?: number
+  readonly manualOrder?: number
   readonly assignedStaffId?: string
   readonly durationMinutes: number
   readonly durationRange?: Readonly<{lower:number;upper:number}>
@@ -33,6 +34,8 @@ export interface QueueStaff {
   readonly compatibleLaneIds?: readonly string[]
   readonly working: readonly InstantRange[]
   readonly blocked?: readonly InstantRange[]
+  readonly workloadTarget?: number
+  readonly activeLoad?: number
 }
 
 export interface QueueInput {
@@ -78,6 +81,11 @@ function compareEntries(a: QueueCandidate, b: QueueCandidate, now: number, polic
     const servicePriority = (entry:QueueCandidate) => isOnTimeAppointment(entry,now,policy) ? 0 : entry.servicePriority ?? 0
     const serviceOrder = servicePriority(b) - servicePriority(a)
     if (serviceOrder) return serviceOrder
+  }
+  if (a.manualOrder !== undefined || b.manualOrder !== undefined) {
+    const ordA = a.manualOrder ?? Number.MAX_SAFE_INTEGER
+    const ordB = b.manualOrder ?? Number.MAX_SAFE_INTEGER
+    if (ordA !== ordB) return ordA - ordB
   }
   return a.joinedAt - b.joinedAt || compareIds(a.id, b.id)
 }
@@ -167,10 +175,13 @@ export function chooseQueueEntry(input: QueueInput & { readonly staffId: string 
 export function chooseQueueDispatch(input: QueueInput) {
   const choices = input.staff.flatMap(member => {
     const entry = chooseQueueEntry({ ...input, staffId: member.id })
-    return entry ? [{ entry, staffId: member.id }] : []
+    return entry ? [{ entry, member }] : []
   })
-  return choices.sort((a, b) => compareEntries(a.entry, b.entry, input.now, input.policy, input.appointmentStreak ?? 0) ||
-    compareIds(a.staffId, b.staffId))[0]
+  const picked = choices.sort((a, b) => compareEntries(a.entry, b.entry, input.now, input.policy, input.appointmentStreak ?? 0) ||
+    ((a.member.activeLoad ?? 0) / Math.max(1, a.member.workloadTarget ?? 1)) -
+      ((b.member.activeLoad ?? 0) / Math.max(1, b.member.workloadTarget ?? 1)) ||
+    compareIds(a.member.id, b.member.id))[0]
+  return picked ? { entry: picked.entry, staffId: picked.member.id } : undefined
 }
 
 function simulate(input: QueueInput, horizon: number, factor: number, limit: number) {
@@ -235,5 +246,20 @@ export function estimateQueue(input: QueueInput & { readonly horizonMinutes?: nu
       earliestStart: known.length ? Math.min(...known) : null,
       latestStart: c === undefined ? null : Math.max(...known),
     }
+  })
+}
+
+export function rankWaitingCandidates(
+  entries: readonly QueueCandidate[],
+  now: number,
+  policy: QueuePolicy,
+  appointmentStreak = 0,
+  estimates: readonly QueueEstimate[] = [],
+): QueueCandidate[] {
+  const likely = new Map(estimates.map(item => [item.entryId, item.likelyStart ?? Infinity]))
+  return [...entries].sort((a, b) => {
+    const startDiff = (likely.get(a.id) ?? Infinity) - (likely.get(b.id) ?? Infinity)
+    if (Number.isFinite(startDiff) && startDiff !== 0) return startDiff
+    return compareEntries(a, b, now, policy, appointmentStreak)
   })
 }

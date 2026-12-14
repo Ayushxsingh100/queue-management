@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { approvedChallenge } from '../../src/api/hosted-admission'
 import { LocalAdmission } from '../../src/api/public-admission'
@@ -20,6 +21,12 @@ describe('Phase 12 defensive boundaries', () => {
       { method: 'POST' }) as Parameters<typeof production.fetch>[0]
     const denied = await production.fetch(finance, { APP_MODE: 'production', DB: db })
     expect(denied.status).toBe(404)
+    const guestSocket = new Request('https://approved.example.invalid/api/v2/guest-access/queue/abc/live',
+      { headers: { Upgrade: 'websocket' } }) as Parameters<typeof production.fetch>[0]
+    expect((await production.fetch(guestSocket, { APP_MODE: 'production', DB: db })).status).toBe(404)
+    const scheduler = new Request('https://approved.example.invalid/api/v2/local-scheduler',
+      { method: 'POST' }) as Parameters<typeof production.fetch>[0]
+    expect((await production.fetch(scheduler, { APP_MODE: 'production', DB: db })).status).toBe(404)
   })
 
   it('enforces loopback and bounded per-action connections before socket creation', async () => {
@@ -56,5 +63,15 @@ describe('Phase 12 defensive boundaries', () => {
     expect(attachment({ expires, businessId: 'a', laneId: 'b', kind: 'guest' })).toBeUndefined()
     expect(attachment({ expires, businessId: 'a', laneId: 'b', kind: 'public', rawToken: 'strip-before-use' }))
       .toEqual({ expires, businessId: 'a', laneId: 'b', kind: 'public' })
+  })
+
+  it('keeps workspace and private routes unframeable while isolating embed CSP to /embed/*', () => {
+    const headers = readFileSync(new URL('../../public/_headers', import.meta.url), 'utf8')
+    const rootBlock = headers.split('\n/embed/*')[0]!
+    const embedBlock = headers.split('\n/embed/*')[1]!
+    expect(rootBlock).toContain('X-Frame-Options: DENY')
+    expect(rootBlock).toContain("frame-ancestors 'none'")
+    expect(embedBlock).toContain('! X-Frame-Options')
+    expect(embedBlock).toContain('frame-ancestors https: http://localhost:* http://127.0.0.1:*')
   })
 })

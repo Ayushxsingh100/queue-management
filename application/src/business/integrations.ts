@@ -7,7 +7,8 @@ import { workspaceGuard } from './profile'
 
 const denied=()=>new Rejected(404,'integration_unavailable')
 const entitled=(business:string)=>query(`EXISTS(SELECT 1 FROM platform_entitlements WHERE business_id=?
-  AND effective=1 AND integration_feature=1)`,business)
+  AND effective=1 AND integration_feature=1)
+  AND NOT EXISTS(SELECT 1 FROM platform_integration_policies p WHERE p.business_id=? AND p.integrations_enabled=0)`,business,business)
 
 export async function integrationView(store:Store,session:Session,business:string) {
   const scope=workspaceGuard(session,business,'member')
@@ -67,8 +68,10 @@ export async function integrationAppointments(store:Store,authorization:string|u
   const key=await digest(match[2]!)
   const where=query(`EXISTS(SELECT 1 FROM integration_credentials k JOIN businesses b ON b.id=k.business_id
     JOIN platform_entitlements e ON e.business_id=k.business_id
+    LEFT JOIN platform_integration_policies pol ON pol.business_id=k.business_id
     WHERE k.business_id=a.business_id AND k.id=? AND k.digest=? AND k.capability='appointments.read'
-      AND k.revoked_at IS NULL AND k.expires_at>${DB_NOW} AND b.status='active' AND e.effective=1 AND e.integration_feature=1)`,id,key)
+      AND k.revoked_at IS NULL AND k.expires_at>${DB_NOW} AND b.status='active' AND e.effective=1 AND e.integration_feature=1
+      AND coalesce(pol.integrations_enabled,1)=1)`,id,key)
   const credential=await store.first<{business_id:string}>(query(`SELECT a.business_id FROM integration_credentials a
     WHERE a.id=? AND ${where.text}`,id,...where.values))
   if (!credential) throw denied()

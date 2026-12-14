@@ -13,6 +13,8 @@ const unavailable = () => new Rejected(404,'appointment_unavailable')
 const stale = () => new Rejected(409,'slot_unavailable')
 const publicScope = (business: string) => query(`EXISTS(SELECT 1 FROM businesses b JOIN business_profiles p ON p.business_id=b.id
   WHERE b.id=? AND b.status='active' AND p.published=1)`,business)
+const publicOpenScope = (business: string) => query(`EXISTS(SELECT 1 FROM businesses b JOIN business_profiles p ON p.business_id=b.id
+  WHERE b.id=? AND b.status='active' AND p.published=1 AND coalesce(json_extract(p.profile_json,'$.operatingStatus'),'open')='open')`,business)
 
 export async function publishedBusiness(store: Store, slug: string) {
   const row = await store.first<{id:string}>(query(`SELECT b.id FROM businesses b JOIN business_profiles p ON p.business_id=b.id
@@ -21,39 +23,77 @@ export async function publishedBusiness(store: Store, slug: string) {
   return row.id
 }
 
-export async function catalog(store: Store, business: string) {
+export async function catalog(store: Store, business: string, branchFilter?: string) {
   const scope = publicScope(business)
   const load = (sql: string) => store.list<Record<string,unknown>>(query(sql + ` AND ${scope.text} ORDER BY 2 LIMIT 50`,business,...scope.values))
-  const [branches,services,staff] = await Promise.all([
+  const today = new Date().toISOString().slice(0, 10)
+  const horizon = new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10)
+  const [profileRow,branches,services,staff,revRow,departments] = await Promise.all([
+    store.first<{ operatingStatus: string; profileJson: string }>(query(
+      `SELECT coalesce(json_extract(profile_json,'$.operatingStatus'),'open') AS operatingStatus,profile_json AS profileJson
+       FROM business_profiles WHERE business_id=? AND ${scope.text}`, business, ...scope.values)),
     load(`SELECT b.id,b.display_name AS name,o.time_zone AS timeZone,CASE WHEN pub.show_address=1 THEN o.address END AS address,
-      json_extract(p.profile_json,'$.timezone') AS businessZone,coalesce(c.week,'[]') AS hours
+      json_extract(p.profile_json,'$.timezone') AS businessZone,coalesce(c.week,'[]') AS hours,coalesce(c.overrides,'[]') AS overrides
       FROM operation_branches o JOIN branches b USING(business_id,id)
       JOIN business_profiles p USING(business_id)
       LEFT JOIN operation_calendars c ON c.business_id=o.business_id AND c.scope='branch' AND c.branch_id=o.id
       LEFT JOIN assistant_branch_publication pub ON pub.business_id=o.business_id AND pub.branch_id=o.id
       WHERE o.business_id=? AND o.active=1`),
-    load(`SELECT s.id,s.name,s.duration_minutes AS durationMinutes,s.price_minor AS priceMinor,s.currency,s.questions,coalesce(x.aliases,'[]') AS aliases,
+    load(`SELECT s.id,s.name,s.description,s.instructions,s.mode,s.duration_minutes AS durationMinutes,s.price_minor AS priceMinor,
+      s.currency,s.questions,coalesce(x.aliases,'[]') AS aliases,c.name AS categoryName,
+      EXISTS(SELECT 1 FROM entity_media em WHERE em.business_id=s.business_id AND em.kind='service' AND em.entity_id=s.id) AS hasPhoto,
       (SELECT json_group_array(DISTINCT branch_id) FROM appointment_eligibility e WHERE e.business_id=s.business_id AND e.service_id=s.id) AS branchIds
-      FROM operation_services s LEFT JOIN assistant_service_aliases x ON x.business_id=s.business_id AND x.service_id=s.id
+      FROM operation_services s
+      LEFT JOIN operation_categories c ON c.business_id=s.business_id AND c.id=s.category_id
+      LEFT JOIN assistant_service_aliases x ON x.business_id=s.business_id AND x.service_id=s.id
       WHERE s.business_id=? AND EXISTS(
         SELECT 1 FROM appointment_eligibility e WHERE e.business_id=s.business_id AND e.service_id=s.id)`),
-    load(`SELECT s.id,s.name,
+    load(`SELECT s.id,s.name,s.designation,s.specialisations,s.experience_years AS experienceYears,s.availability_status AS availabilityStatus,
+      EXISTS(SELECT 1 FROM entity_media em WHERE em.business_id=s.business_id AND em.kind='staff' AND em.entity_id=s.id AND em.visibility='public') AS hasPublicPhoto,
       (SELECT json_group_array(DISTINCT branch_id) FROM appointment_eligibility e WHERE e.business_id=s.business_id AND e.staff_id=s.id) AS branchIds,
       (SELECT json_group_array(DISTINCT service_id) FROM appointment_eligibility e WHERE e.business_id=s.business_id AND e.staff_id=s.id) AS serviceIds
       FROM operation_staff s WHERE s.business_id=? AND EXISTS(
         SELECT 1 FROM appointment_eligibility e WHERE e.business_id=s.business_id AND e.staff_id=s.id)`),
+    store.first<{ version: number }>(query(`SELECT version FROM business_schedule_revision WHERE business_id=?`, business)),
+    store.list<{ id: string; branchId: string; name: string }>(query(
+      `SELECT id,branch_id AS branchId,name FROM operation_departments WHERE business_id=? AND active=1 AND ${scope.text} ORDER BY name LIMIT 40`,
+      business, ...scope.values)),
   ])
+  let profileData: Record<string, unknown>
+  try { profileData = JSON.parse(profileRow?.profileJson ?? '{}') as Record<string, unknown> } catch { profileData = {} }
+  const cleanBranch = branchFilter ? id(branchFilter) : undefined
+  const scopedBranches = branches.filter(b => !cleanBranch || b.id === cleanBranch)
+  if (cleanBranch && !scopedBranches.length) throw unavailable()
   return {
-    branches:branches.map(b=>({...b,hours:JSON.parse(String(b.hours))})),
-    services: services.map(s=>({...s,branchIds:JSON.parse(String(s.branchIds)),questions:JSON.parse(String(s.questions)),
-      aliases:JSON.parse(String(s.aliases))})),
-    staff: staff.map(s=>({...s,branchIds:JSON.parse(String(s.branchIds)),serviceIds:JSON.parse(String(s.serviceIds))})),
+    operatingStatus: profileRow?.operatingStatus ?? 'open',
+    scheduleRevision: revRow?.version ?? 0,
+    branding: {
+      name: typeof profileData.name === 'string' ? profileData.name : undefined,
+      accentColor: typeof profileData.accentColor === 'string' ? profileData.accentColor : undefined,
+      layout: typeof profileData.layout === 'string' ? profileData.layout : undefined,
+      contact: profileData.publicContact === true && typeof profileData.phone === 'string' ? profileData.phone : undefined,
+    },
+    departments: departments.filter(d => !cleanBranch || d.branchId === cleanBranch),
+    branches:scopedBranches.map(b=>{
+      const overrides=JSON.parse(String(b.overrides)) as {date:string;windows:unknown[]}[]
+      const closures=overrides.filter(o=>o.windows.length===0 && o.date>=today && o.date<=horizon).map(o=>o.date).sort()
+      const rest = { ...b }
+      delete rest.overrides
+      return {...rest,hours:JSON.parse(String(b.hours)),closures}
+    }),
+    services: services.map(s=>({...s,hasPhoto:Boolean(s.hasPhoto),branchIds:JSON.parse(String(s.branchIds)),
+      questions:JSON.parse(String(s.questions)),aliases:JSON.parse(String(s.aliases))}))
+      .filter(s => !cleanBranch || s.branchIds.includes(cleanBranch)),
+    staff: staff.map(s=>({...s,hasPublicPhoto:Boolean(s.hasPublicPhoto),specialisations:JSON.parse(String(s.specialisations)),
+      branchIds:JSON.parse(String(s.branchIds)),serviceIds:JSON.parse(String(s.serviceIds))}))
+      .filter(s => !cleanBranch || s.branchIds.includes(cleanBranch)),
   }
 }
 
 export async function publicSlots(store: Store, business: string, params: URLSearchParams) {
-  const result = await bookingSlots(store,business,params,publicScope(business))
-  return {slots:result.slots.map(({staffId,start,end})=>({staffId,start,end}))}
+  const result = await bookingSlots(store,business,params,publicOpenScope(business))
+  const revRow = await store.first<{ version: number }>(query(`SELECT version FROM business_schedule_revision WHERE business_id=?`, business))
+  return {scheduleRevision: revRow?.version ?? 0, slots:result.slots.map(({staffId,start,end})=>({staffId,start,end}))}
 }
 
 const projection = `SELECT a.id,a.business_id AS businessId,a.branch_id AS branchId,a.service_id AS serviceId,
@@ -95,7 +135,7 @@ export async function createBooking(store: Store, business: string, data: Record
   offer?:{ cancelledId:string; waitlistId:string }) {
   if (!/^[a-zA-Z0-9-]{16,64}$/.test(requestKey) || !validSecret(data.guestKey)) return invalid()
   const branchId=id(data.branchId), serviceId=id(data.serviceId), staffId=id(data.staffId)
-  const authority = session ? operationalGuard(session,business,'appointment.create',{branch:query('?',branchId)},true) : publicScope(business)
+  const authority = session ? operationalGuard(session,business,'appointment.create',{branch:query('?',branchId)},true) : publicOpenScope(business)
   const start=integer(data.start,0,8_640_000_000_000_000)
   const name=text(data.customerName,120,true), contact=text(data.contact,200), notes=text(data.notes,1000)
   const answers=items(data.answers ?? [],10,value=>text(value,350))
@@ -158,33 +198,101 @@ function event(business: string, id: string, version: number, status: string, ac
   return query(`INSERT INTO appointment_events SELECT ?,?,?,?,?,${DB_NOW} WHERE ${scope.text}`,business,id,version,status,actor,...scope.values)
 }
 
-export async function listBookings(store: Store, business: string, session: Session) {
+export async function listBookings(store: Store, business: string, session: Session, params?: URLSearchParams) {
   const authority=appointmentGuard(session,business,'appointment.read')
   const entry=operationalGuard(session,business,'appointment.read',{branch:query('a.id')})
   if (!await store.first(query(`SELECT 1 FROM operation_branches a WHERE a.business_id=? AND ${entry.text} LIMIT 1`,
     business,...entry.values))) throw unavailable()
-  return {appointments:await store.list(query(`${projection},a.customer_name AS customerName ${joins}
-    WHERE a.business_id=? AND ${authority.text} ORDER BY a.starts_at DESC,a.id LIMIT 100`,business,...authority.values))}
+  const rawBefore = params?.get('before')
+  const before = rawBefore !== null && rawBefore !== '' ? integer(Number(rawBefore), 0, 8_640_000_000_000_000) : null
+  const rawLimit = params?.get('limit')
+  const limit = rawLimit !== null && rawLimit !== '' ? integer(Number(rawLimit), 1, 50) : 50
+  const rows = await store.list<Record<string, unknown>>(query(`${projection},a.customer_name AS customerName,a.notes,a.answers_json AS answersJson,
+    (SELECT max(ev.at) FROM appointment_events ev WHERE ev.business_id=a.business_id AND ev.appointment_id=a.id AND ev.status='checked-in') AS checkedInAt ${joins}
+    WHERE a.business_id=? AND (? IS NULL OR a.starts_at<?) AND ${authority.text}
+    ORDER BY a.starts_at DESC,a.id LIMIT ?`, business, before, before, ...authority.values, limit + 1))
+  const hasMore = rows.length > limit
+  const appointments = rows.slice(0, limit).map(({ answersJson, ...rest }) => ({
+    ...rest,
+    answers: typeof answersJson === 'string' ? JSON.parse(answersJson) : [],
+  }))
+  return {
+    appointments,
+    nextBefore: hasMore ? (appointments.at(-1) as { start?: number } | undefined)?.start : undefined,
+  }
 }
 
 export async function guestScope(id: string, token: string | undefined) {
   if (!validSecret(token)) throw unavailable()
   return query(`a.id=? AND a.guest_digest=? AND EXISTS(
-    SELECT 1 FROM businesses t WHERE t.id=a.business_id AND t.status='active')`,id,await digest(token))
+    SELECT 1 FROM businesses t WHERE t.id=a.business_id AND t.status='active')
+    AND NOT EXISTS(SELECT 1 FROM guest_credential_states gs
+      WHERE gs.business_id=a.business_id AND (gs.legacy_proof_revoked=1 OR gs.fully_revoked=1)
+        AND ((gs.kind='appointment' AND gs.visit_id=a.id)
+          OR EXISTS(SELECT 1 FROM queue_entries qe WHERE qe.business_id=a.business_id AND qe.appointment_id=a.id
+            AND gs.kind='queue' AND gs.visit_id=qe.id)))
+    AND NOT EXISTS(SELECT 1 FROM guest_credential_families gf
+      WHERE gf.business_id=a.business_id AND gf.family_kind='appointment' AND gf.family_visit_id=a.id
+        AND (gf.legacy_proof_revoked=1 OR gf.fully_revoked=1))`, id, await digest(token))
 }
 
 export async function bookingDetails(store: Store, scope: Query) {
-  const row=await read(store,scope)
+  const row=await read(store,scope,',a.notes,a.answers_json AS answersJson')
   if (!row) throw unavailable()
-  const {businessId: _businessId,...safe} = row
-  const queue=await store.first<{passId:string|null;checkInWindow:number|null}>(query(`
+  const {businessId: _businessId,answersJson,...safe} = row
+  const queue=await store.first<{passId:string|null;checkInWindow:number|null;checkedInAt:number|null;delayMinutes:number|null;delayNote:string|null}>(query(`
     SELECT (SELECT e.id FROM queue_entries e WHERE e.business_id=a.business_id AND e.appointment_id=a.id) AS passId,
       (SELECT coalesce(p.arrival_minutes,30) FROM queue_lanes l LEFT JOIN queue_lane_policies p
         ON p.business_id=l.business_id AND p.lane_id=l.id WHERE l.business_id=a.business_id AND l.branch_id=a.branch_id
         AND (l.service_id IS NULL OR l.service_id=a.service_id) AND (l.staff_id IS NULL OR l.staff_id=a.staff_id) AND l.status<>'closed'
-        ORDER BY (l.service_id IS NOT NULL) DESC,(l.staff_id IS NOT NULL) DESC,l.id LIMIT 1) AS checkInWindow
-    FROM appointments a WHERE a.business_id=? AND a.id=? AND ${scope.text}`,String(_businessId),String(row.id),...scope.values))
-  return {...safe,queuePassId:queue?.passId ?? undefined,checkInWindow:queue?.checkInWindow ?? null}
+        ORDER BY (l.service_id IS NOT NULL) DESC,(l.staff_id IS NOT NULL) DESC,l.id LIMIT 1) AS checkInWindow,
+      (SELECT max(ev.at) FROM appointment_events ev WHERE ev.business_id=a.business_id AND ev.appointment_id=a.id AND ev.status='checked-in') AS checkedInAt,
+      d.delay_minutes AS delayMinutes,d.note AS delayNote
+    FROM appointments a LEFT JOIN appointment_delays d ON d.business_id=a.business_id AND d.appointment_id=a.id
+    WHERE a.business_id=? AND a.id=? AND ${scope.text}`,String(_businessId),String(row.id),...scope.values))
+  return {
+    ...safe,
+    answers: typeof answersJson === 'string' ? JSON.parse(answersJson) : [],
+    queuePassId:queue?.passId ?? undefined,
+    checkInWindow:queue?.checkInWindow ?? null,
+    checkedInAt:queue?.checkedInAt ?? null,
+    checkedIn: Boolean(queue?.checkedInAt || queue?.passId),
+    delayMinutes: queue?.delayMinutes ?? 0,
+    delayNote: queue?.delayNote ?? '',
+  }
+}
+
+export async function delayBooking(
+  store: Store,
+  business: string,
+  session: Session,
+  appointmentId: string,
+  input: Record<string, unknown>,
+) {
+  requireFresh(session)
+  const delayMinutes = integer(input.delayMinutes, 0, 240)
+  const note = text(input.note, 200)
+  const scope = and(
+    query(`a.business_id=? AND a.id=? AND a.status IN ('pending','confirmed','checked-in','waiting')`, business, appointmentId),
+    appointmentGuard(session, business, 'appointment.reschedule'),
+  )
+  const appt = await store.first<{ id: string; customerName: string }>(query(
+    `SELECT a.id,a.customer_name AS customerName FROM appointments a WHERE ${scope.text}`, ...scope.values))
+  if (!appt) throw unavailable()
+  const ok = await guardedWrite(
+    store,
+    { type: 'appointment.delayed', actor: session.userId, business },
+    query(`EXISTS(SELECT 1 FROM appointments a WHERE ${scope.text})`, ...scope.values),
+    approved => [
+      query(`INSERT INTO appointment_delays(business_id,appointment_id,delay_minutes,note,updated_by,updated_at)
+        SELECT ?,?,?,?,?,${DB_NOW} WHERE ${approved.text}
+        ON CONFLICT(business_id,appointment_id) DO UPDATE SET
+          delay_minutes=excluded.delay_minutes,note=excluded.note,updated_by=excluded.updated_by,updated_at=excluded.updated_at`,
+      business, appointmentId, delayMinutes, note, session.userId, ...approved.values),
+    ],
+  )
+  if (!ok) throw stale()
+  return { appointmentId, delayMinutes, note }
 }
 
 export const appointmentArrivalElapsed=`a.starts_at < ${DB_NOW}-60000*coalesce((SELECT max(coalesce(p.late_minutes,15))
@@ -264,94 +372,210 @@ export async function bookingPolicy(store:Store,business:string,session:Session,
   return row
 }
 
-export async function recurringBooking(store:Store,business:string,session:Session,data:Record<string,unknown>,key:string) {
-  const branch=id(data.branchId),service=id(data.serviceId),staff=id(data.staffId)
-  const first=integer(data.start,0,8_640_000_000_000_000), count=integer(data.count,2,4)
-  const rule=data.rule
-  if(rule!=='weekly' && rule!=='fortnightly' && rule!=='monthly') return invalid()
-  const preview=data.preview===true
-  if(!preview && (!/^[a-zA-Z0-9-]{16,64}$/.test(key) || !validSecret(data.guestKey))) return invalid()
-  const scope=operationalGuard(session,business,'appointment.create',{branch:query('?',branch)},true)
-  const setup=await store.first<{zone:string;questions:string;version:number}>(query(
-    "SELECT b.time_zone AS zone,s.questions,coalesce(r.version,0) AS version FROM operation_branches b"+
-    ' JOIN operation_services s ON s.business_id=b.business_id AND s.id=?'+
-    ' LEFT JOIN business_schedule_revision r ON r.business_id=b.business_id WHERE b.business_id=? AND b.id=? AND '+scope.text,
-    service,business,branch,...scope.values))
-  if(!setup)throw unavailable()
-  const name=preview?'':text(data.customerName,120,true),contact=text(data.contact,200),notes=text(data.notes,1000)
-  const answers=items(data.answers ?? [],10,value=>text(value,350))
-  if(!preview && (JSON.parse(setup.questions) as unknown[]).length!==answers.length)return invalid()
-  const secret=preview?'':await digest(String(data.guestKey))
-  const fingerprint=await digest(JSON.stringify([session.userId,branch,service,staff,first,count,rule,name,contact,notes,answers,secret]))
-  const existingSeries=()=>store.first<{id:string;fingerprint:string}>(query(
-    'SELECT id,fingerprint FROM booking_series WHERE business_id=? AND request_key=? AND '+scope.text,business,key,...scope.values))
-  const previous=preview ? undefined : await existingSeries()
-  if(previous) {
-    if(previous.fingerprint!==fingerprint)throw stale()
-    return seriesDetails(store,business,session,previous.id)
+async function seriesCore(
+  store: Store,
+  business: string,
+  data: Record<string, unknown>,
+  key: string,
+  session?: Session,
+) {
+  const branch = id(data.branchId), service = id(data.serviceId), staff = id(data.staffId)
+  const rule = data.rule
+  if (rule !== 'weekly' && rule !== 'fortnightly' && rule !== 'monthly' && rule !== 'custom') return invalid()
+  const maxCount = session ? 8 : 4
+  const preview = data.preview === true
+  if (!preview && (!/^[a-zA-Z0-9-]{16,64}$/.test(key) || !validSecret(data.guestKey))) return invalid()
+  const scope = session
+    ? operationalGuard(session, business, 'appointment.create', { branch: query('?', branch) }, true)
+    : publicOpenScope(business)
+  const setup = await store.first<{ zone: string; questions: string; version: number }>(query(
+    'SELECT b.time_zone AS zone,s.questions,coalesce(r.version,0) AS version FROM operation_branches b' +
+    ' JOIN operation_services s ON s.business_id=b.business_id AND s.id=?' +
+    ' LEFT JOIN business_schedule_revision r ON r.business_id=b.business_id WHERE b.business_id=? AND b.id=? AND ' + scope.text,
+    service, business, branch, ...scope.values))
+  if (!setup) throw unavailable()
+
+  let dates: (number | null)[]
+  if (rule === 'custom') {
+    const customDates = items(data.dates, maxCount, v => integer(v, 0, 8_640_000_000_000_000))
+    if (customDates.length < 2 || new Set(customDates).size !== customDates.length) return invalid()
+    dates = [...customDates].sort((a, b) => a - b)
+  } else {
+    const first = integer(data.start, 0, 8_640_000_000_000_000)
+    const count = integer(data.count, 2, maxCount)
+    dates = recurrenceStarts(first, setup.zone, rule, count)
   }
-  const dates=recurrenceStarts(first,setup.zone,rule,count)
-  const slots:(Awaited<ReturnType<typeof bookingSlots>>['slots'][number]|undefined)[]=[]
-  for(const start of dates) {
-    if(start===null || start<Date.now()) {slots.push(undefined);continue}
-    const found=await bookingSlots(store,business,new URLSearchParams({branchId:branch,serviceId:service,staffId:staff,
-      from:String(start),to:String(start+480*minute)}),scope)
-    slots.push(found.slots.find(slot=>slot.start===start))
+
+  const name = preview ? '' : text(data.customerName, 120, true)
+  const contact = text(data.contact, 200)
+  const notes = text(data.notes, 1000)
+  const answers = items(data.answers ?? [], 10, value => text(value, 350))
+  if (!preview && (JSON.parse(setup.questions) as unknown[]).length !== answers.length) return invalid()
+  const secret = preview ? '' : await digest(String(data.guestKey))
+  const fingerprint = await digest(JSON.stringify([session?.userId ?? null, branch, service, staff, dates, rule, name, contact, notes, answers, secret]))
+  const existingSeries = () => store.first<{ id: string; fingerprint: string }>(query(
+    'SELECT id,fingerprint FROM booking_series WHERE business_id=? AND request_key=? AND ' + scope.text, business, key, ...scope.values))
+  const previous = preview ? undefined : await existingSeries()
+  if (previous) {
+    if (previous.fingerprint !== fingerprint) throw stale()
+    return seriesDetailsFor(store, business, previous.id, scope)
   }
-  if(preview || slots.some(slot=>!slot)) {
-    return {occurrences:dates.map((start,index)=>({start,available:Boolean(slots[index])})),created:false}
+
+  const slots: (Awaited<ReturnType<typeof bookingSlots>>['slots'][number] | undefined)[] = []
+  for (const start of dates) {
+    if (start === null || start < Date.now()) { slots.push(undefined); continue }
+    const found = await bookingSlots(store, business, new URLSearchParams({
+      branchId: branch, serviceId: service, staffId: staff, from: String(start), to: String(start + 480 * minute),
+    }), scope)
+    const candidateSlot = found.slots.find(slot => slot.start === start)
+    const overlapsBatch = candidateSlot && slots.some(prev =>
+      prev && (candidateSlot.start - candidateSlot.before * minute) < (prev.end + prev.after * minute) &&
+      (prev.start - prev.before * minute) < (candidateSlot.end + candidateSlot.after * minute))
+    slots.push(overlapsBatch ? undefined : candidateSlot)
   }
-  const seriesId=crypto.randomUUID()
-  const payload=slots.flatMap((slot,index)=>slot?[{
-    id:crypto.randomUUID(),ordinal:index+1,start:slot.start,end:slot.end,
-    from:slot.start-slot.before*minute,to:slot.end+slot.after*minute,
-    day:bookingDay(setup.zone,slot.start),notice:slot.notice*minute,advance:slot.advance*minute,
-  }]:[])
-  const staged=JSON.stringify(payload)
-  const seriesExists=query('EXISTS(SELECT 1 FROM booking_series WHERE business_id=? AND id=?)',business,seriesId)
-  const fields=(name:string)=>"json_extract(j.value,'$."+name+"')"
-  const gate=and(scope,query('coalesce((SELECT version FROM business_schedule_revision WHERE business_id=?),0)=?'+
-    ' AND NOT EXISTS(SELECT 1 FROM json_each(?) j WHERE '+fields('start')+'<'+DB_NOW+'+'+fields('notice')+
-    ' OR '+fields('start')+'>'+DB_NOW+'+'+fields('advance')+')',business,setup.version,staged))
+  if (preview || slots.some(slot => !slot)) {
+    return { occurrences: dates.map((start, index) => ({ start, available: Boolean(slots[index]) })), created: false }
+  }
+  const seriesId = crypto.randomUUID()
+  const payload = slots.flatMap((slot, index) => slot ? [{
+    id: crypto.randomUUID(), ordinal: index + 1, start: slot.start, end: slot.end,
+    from: slot.start - slot.before * minute, to: slot.end + slot.after * minute,
+    day: bookingDay(setup.zone, slot.start), notice: slot.notice * minute, advance: slot.advance * minute,
+  }] : [])
+  const staged = JSON.stringify(payload)
+  const seriesExists = query('EXISTS(SELECT 1 FROM booking_series WHERE business_id=? AND id=?)', business, seriesId)
+  const fields = (field: string) => "json_extract(j.value,'$." + field + "')"
+  const gate = and(scope, query('coalesce((SELECT version FROM business_schedule_revision WHERE business_id=?),0)=?' +
+    ' AND NOT EXISTS(SELECT 1 FROM json_each(?) j WHERE ' + fields('start') + '<' + DB_NOW + '+' + fields('notice') +
+    ' OR ' + fields('start') + '>' + DB_NOW + '+' + fields('advance') + ')', business, setup.version, staged))
   try {
-    const results=await store.batch([
-      query('INSERT INTO booking_series SELECT ?,?,?,?,?,?,'+DB_NOW+' WHERE '+gate.text,
-        business,seriesId,branch,rule,key,fingerprint,...gate.values),
-      query('INSERT INTO appointments(business_id,id,branch_id,service_id,staff_id,starts_at,ends_at,occupied_from,occupied_to,'+
-        ' local_day,status,customer_name,contact,notes,answers_json,guest_digest,created_at)'+
-        ' SELECT ?,'+fields('id')+',?,?,?,'+['start','end','from','to','day'].map(fields).join(',')+
-        ",coalesce((SELECT CASE approval WHEN 'automatic' THEN 'confirmed' ELSE 'pending' END FROM booking_branch_policy"+
-        " WHERE business_id=? AND branch_id=?),'pending'),?,?,?,?,?,"+DB_NOW+' FROM json_each(?) j WHERE '+seriesExists.text,
-        business,branch,service,staff,business,branch,name,contact,notes,JSON.stringify(answers),secret,staged,...seriesExists.values),
-      query('INSERT INTO booking_series_occurrences SELECT ?,?,'+fields('id')+','+fields('ordinal')+
-        ' FROM json_each(?) j WHERE '+seriesExists.text,business,seriesId,staged,...seriesExists.values),
-      query('INSERT INTO appointment_events SELECT a.business_id,a.id,a.version,a.status,?,'+DB_NOW+
-        ' FROM appointments a JOIN booking_series_occurrences o ON o.business_id=a.business_id AND o.appointment_id=a.id'+
-        ' WHERE o.business_id=? AND o.series_id=?',session.userId,business,seriesId),
+    const results = await store.batch([
+      query('INSERT INTO booking_series SELECT ?,?,?,?,?,?,' + DB_NOW + ' WHERE ' + gate.text,
+        business, seriesId, branch, rule, key, fingerprint, ...gate.values),
+      query('INSERT INTO appointments(business_id,id,branch_id,service_id,staff_id,starts_at,ends_at,occupied_from,occupied_to,' +
+        ' local_day,status,customer_name,contact,notes,answers_json,guest_digest,created_at)' +
+        ' SELECT ?,' + fields('id') + ',?,?,?,' + ['start', 'end', 'from', 'to', 'day'].map(fields).join(',') +
+        ",coalesce((SELECT CASE approval WHEN 'automatic' THEN 'confirmed' ELSE 'pending' END FROM booking_branch_policy" +
+        " WHERE business_id=? AND branch_id=?),'pending'),?,?,?,?,?," + DB_NOW + ' FROM json_each(?) j WHERE ' + seriesExists.text,
+        business, branch, service, staff, business, branch, name, contact, notes, JSON.stringify(answers), secret, staged, ...seriesExists.values),
+      query('INSERT INTO booking_series_occurrences SELECT ?,?,' + fields('id') + ',' + fields('ordinal') +
+        ' FROM json_each(?) j WHERE ' + seriesExists.text, business, seriesId, staged, ...seriesExists.values),
+      query('INSERT INTO appointment_events SELECT a.business_id,a.id,a.version,a.status,?,' + DB_NOW +
+        ' FROM appointments a JOIN booking_series_occurrences o ON o.business_id=a.business_id AND o.appointment_id=a.id' +
+        ' WHERE o.business_id=? AND o.series_id=?', session?.userId ?? null, business, seriesId),
     ])
-    if(!results[0]?.meta.changes)throw stale()
-  } catch(error) {
-    if(isConstraint(error,'UNIQUE constraint failed')) {
-      const existing=await existingSeries()
-      if(existing?.fingerprint===fingerprint)return seriesDetails(store,business,session,existing.id)
+    if (!results[0]?.meta.changes) throw stale()
+  } catch (error) {
+    if (isConstraint(error, 'UNIQUE constraint failed')) {
+      const existing = await existingSeries()
+      if (existing?.fingerprint === fingerprint) return seriesDetailsFor(store, business, existing.id, scope)
     }
-    if(isConstraint(error,'appointment_') || isConstraint(error,'UNIQUE constraint failed'))throw stale()
+    if (isConstraint(error, 'appointment_') || isConstraint(error, 'UNIQUE constraint failed')) throw stale()
     throw error
   }
-  return seriesDetails(store,business,session,seriesId)
+  return seriesDetailsFor(store, business, seriesId, scope)
 }
 
-export async function seriesDetails(store:Store,business:string,session:Session,seriesId:string) {
-  const view=operationalGuard(session,business,'appointment.read',{branch:query('s.branch_id')})
-  const series=await store.first<{id:string;rule:string}>(query(
-    'SELECT s.id,s.rule FROM booking_series s WHERE s.business_id=? AND s.id=? AND '+view.text,business,seriesId,...view.values))
-  if(!series)throw unavailable()
-  const occurrences=await store.list(query(
-    'SELECT o.ordinal,a.id,a.starts_at AS start,a.status FROM booking_series_occurrences o'+
-    ' JOIN booking_series s ON s.business_id=o.business_id AND s.id=o.series_id'+
-    ' JOIN appointments a ON a.business_id=o.business_id AND a.id=o.appointment_id'+
-    ' WHERE o.business_id=? AND o.series_id=? AND '+view.text+' ORDER BY o.ordinal',business,seriesId,...view.values))
-  return {series,occurrences,created:true}
+export async function recurringBooking(store: Store, business: string, session: Session, data: Record<string, unknown>, key: string) {
+  return seriesCore(store, business, data, key, session)
+}
+
+export async function publicRecurringBooking(store: Store, business: string, data: Record<string, unknown>, key: string) {
+  return seriesCore(store, business, data, key)
+}
+
+async function seriesDetailsFor(store: Store, business: string, seriesId: string, view: Query) {
+  const series = await store.first<{ id: string; rule: string }>(query(
+    'SELECT s.id,s.rule FROM booking_series s WHERE s.business_id=? AND s.id=? AND ' + view.text, business, seriesId, ...view.values))
+  if (!series) throw unavailable()
+  const occurrences = await store.list(query(
+    'SELECT o.ordinal,a.id,a.starts_at AS start,a.ends_at AS "end",a.status,a.version FROM booking_series_occurrences o' +
+    ' JOIN booking_series s ON s.business_id=o.business_id AND s.id=o.series_id' +
+    ' JOIN appointments a ON a.business_id=o.business_id AND a.id=o.appointment_id' +
+    ' WHERE o.business_id=? AND o.series_id=? AND ' + view.text + ' ORDER BY o.ordinal', business, seriesId, ...view.values))
+  return { series, occurrences, created: true }
+}
+
+export async function seriesDetails(store: Store, business: string, session: Session, seriesId: string) {
+  const view = operationalGuard(session, business, 'appointment.read', { branch: query('s.branch_id') })
+  return seriesDetailsFor(store, business, seriesId, view)
+}
+
+export async function rescheduleBookingSeries(
+  store: Store,
+  business: string,
+  session: Session,
+  seriesId: string,
+  data: Record<string, unknown>,
+) {
+  requireFresh(session)
+  const shiftMinutes = integer(data.shiftMinutes, -43200, 43200)
+  if (shiftMinutes === 0) return invalid()
+  const preview = data.preview === true
+  const scope = operationalGuard(session, business, 'appointment.reschedule', { branch: query('s.branch_id') }, true)
+  const revision = await store.first<{ version: number }>(query('SELECT version FROM business_schedule_revision WHERE business_id=?', business))
+  const rows = await store.list<{
+    id: string; branchId: string; serviceId: string; staffId: string; start: number; status: string; version: number; zone: string
+  }>(query(
+    `SELECT a.id,a.branch_id AS branchId,a.service_id AS serviceId,a.staff_id AS staffId,a.starts_at AS start,
+       a.status,a.version,ob.time_zone AS zone
+     FROM booking_series_occurrences o
+     JOIN booking_series s ON s.business_id=o.business_id AND s.id=o.series_id
+     JOIN appointments a ON a.business_id=o.business_id AND a.id=o.appointment_id
+     JOIN operation_branches ob ON ob.business_id=a.business_id AND ob.id=a.branch_id
+     WHERE o.business_id=? AND o.series_id=? AND a.status IN ('pending','confirmed') AND a.starts_at>${DB_NOW}
+       AND ${scope.text} ORDER BY o.ordinal`, business, seriesId, ...scope.values))
+  if (!rows.length) throw unavailable()
+
+  const checks: {
+    row: typeof rows[number]; newStart: number; slot?: Awaited<ReturnType<typeof bookingSlots>>['slots'][number]
+  }[] = []
+  for (const row of rows) {
+    const newStart = row.start + shiftMinutes * minute
+    if (newStart <= Date.now()) { checks.push({ row, newStart }); continue }
+    const found = await bookingSlots(store, business, new URLSearchParams({
+      branchId: row.branchId, serviceId: row.serviceId, staffId: row.staffId,
+      from: String(newStart), to: String(newStart + 480 * minute),
+    }), scope, row.id)
+    const slot = found.slots.find(item => item.start === newStart)
+    checks.push({ row, newStart, slot })
+  }
+  if (preview || checks.some(c => !c.slot)) {
+    return {
+      updated: false,
+      occurrences: checks.map(c => ({ appointmentId: c.row.id, oldStart: c.row.start, newStart: c.newStart, available: Boolean(c.slot) })),
+    }
+  }
+  const authority = and(
+    scope,
+    query(`EXISTS(SELECT 1 FROM booking_series s WHERE s.business_id=? AND s.id=? AND ${scope.text})`, business, seriesId, ...scope.values),
+    query(`coalesce((SELECT version FROM business_schedule_revision WHERE business_id=?),0)=?`, business, revision?.version ?? 0),
+    ...checks.map(c => query(
+      `EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=? AND a.id=? AND a.version=? AND a.status=?)`,
+      business, c.row.id, c.row.version, c.row.status)),
+  )
+  try {
+    const committed = await guardedWrite(store, { type: 'appointment.series.rescheduled', actor: session.userId, business }, authority, gate =>
+      checks.flatMap(c => {
+        const s = c.slot!
+        const localDay = bookingDay(c.row.zone, c.newStart)
+        return [
+          query(`UPDATE appointments AS a SET starts_at=?,ends_at=?,occupied_from=?,occupied_to=?,local_day=?,version=version+1
+            WHERE a.business_id=? AND a.id=? AND a.version=? AND ${gate.text}`,
+          c.newStart, s.end, c.newStart - s.before * minute, s.end + s.after * minute, localDay,
+          business, c.row.id, c.row.version, ...gate.values),
+          query(`INSERT INTO appointment_events SELECT ?,?,?,?, ?,${DB_NOW}
+            WHERE EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=? AND a.id=? AND a.version=?)`,
+          business, c.row.id, c.row.version + 1, c.row.status, session.userId, business, c.row.id, c.row.version + 1),
+        ]
+      }),
+    )
+    if (!committed) throw stale()
+  } catch (error) {
+    if (isConstraint(error, 'appointment_')) throw stale()
+    throw error
+  }
+  return { ...(await seriesDetails(store, business, session, seriesId)), updated: true }
 }
 
 export async function cancelBookingSeries(store:Store,business:string,session:Session,seriesId:string) {

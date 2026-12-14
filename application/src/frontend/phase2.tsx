@@ -213,14 +213,16 @@ function WorkspaceScreen() {
 export function PhaseTwo({ brand }: { brand: string }) {
   const path = location.pathname
   const exchange = /^\/guest-access\/(appointment|queue)\/([a-z0-9-]{1,64})\/?$/.exec(path)
-  const slug = path.startsWith('/profile/') ? path.slice('/profile/'.length).replace(/\/$/,'') : undefined
+  const branchPage = /^\/(book|embed)\/([a-z0-9-]+)(?:\/b\/([a-z0-9-]+))?\/?$/.exec(path)
+  const embedded = branchPage?.[1] === 'embed'
+  const slug = path.startsWith('/profile/') ? path.slice('/profile/'.length).replace(/\/$/,'') : branchPage?.[2]
   const guestId = /^\/appointment\/([a-z0-9-]+)\/?$/.exec(path)?.[1]
   const queueId = /^\/queue-pass\/([a-z0-9-]+)\/?$/.exec(path)?.[1]
   const waiting = /^\/waiting\/([a-z0-9-]+)\/([a-z0-9-]+)\/?$/.exec(path)
   const waitlistId=/^\/waitlist-pass\/([a-z0-9-]+)\/?$/.exec(path)?.[1]
   const query = new URLSearchParams(location.search)
-  const mode = query.get('mode')
-  const bookingTarget = { branch: query.get('branch') ?? undefined, service: query.get('service') ?? undefined }
+  const mode = embedded ? 'booking' : query.get('mode')
+  const bookingTarget = { branch: branchPage?.[3] ?? query.get('branch') ?? undefined, service: query.get('service') ?? undefined }
   const available = useCapability()
   const [profile, setProfile] = useState<PublicProfile>()
   const [error, setError] = useState('')
@@ -240,13 +242,13 @@ export function PhaseTwo({ brand }: { brand: string }) {
   return (
     <div className="phase-layout">
       <a className="skip" href="#main-content">Skip to content</a>
-      <header className="phase-top"><a href="/" className="brand"><span className="brand-icon"><CalendarDays size={22} aria-hidden /></span>{brand}</a>
+      {!embedded && <header className="phase-top"><a href="/" className="brand"><span className="brand-icon"><CalendarDays size={22} aria-hidden /></span>{brand}</a>
         <div className="phase-actions"><Button onClick={() => {
           const current = document.documentElement.dataset.theme ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
           const next = current === 'dark' ? 'light' : 'dark'
           document.documentElement.dataset.theme = next
           try { localStorage.setItem('queue-theme', next) } catch { /* browser preference is optional */ }
-        }}>Toggle theme</Button><a className="phase-back" href="/"><ChevronLeft size={17} aria-hidden /> Overview</a></div></header>
+        }}>Toggle theme</Button><a className="phase-back" href="/"><ChevronLeft size={17} aria-hidden /> Overview</a></div></header>}
       <main id="main-content" tabIndex={-1} className="phase-main">
         {available === undefined && <p role="status">Loading…</p>}
         {available === false && <section className="panel"><h1 className="phase-title">Workspace unavailable</h1>
@@ -254,10 +256,11 @@ export function PhaseTwo({ brand }: { brand: string }) {
         {available && (exchange ? <GuestExchange kind={exchange[1]==='queue'?'queue':'appointment'} id={exchange[2]!} /> :
           queueId ? <QueuePass key={queueId} id={queueId} /> : guestId ? <GuestAppointment key={guestId} id={guestId} /> :
           waitlistId ? <WaitlistPass key={waitlistId} id={waitlistId} /> : waiting ? <WaitingDisplay slug={waiting[1]!} laneId={waiting[2]!} /> : slug ? profile ? <>
-          <ProfileCard profile={profile} mediaBase={'/api/v2/public/' + slug + '/media/'} />
+          {!embedded && <ProfileCard profile={profile} mediaBase={'/api/v2/public/' + slug + '/media/'} />}
+          {embedded && <h1 className="phase-title">{profile.name}</h1>}
           {mode !== 'walk-in' && <BookingForm slug={slug} {...bookingTarget} />}
-          {mode !== 'booking' && <WalkIn slug={slug} {...bookingTarget} />}
-          {(mode === 'booking' || mode === 'walk-in') && <a className="text-link" href={'/profile/' + encodeURIComponent(slug)}>View all booking options</a>}
+          {!embedded && mode !== 'booking' && <WalkIn slug={slug} {...bookingTarget} />}
+          {!embedded && (mode === 'booking' || mode === 'walk-in') && <a className="text-link" href={'/profile/' + encodeURIComponent(slug)}>View all booking options</a>}
         </>
           : <p role="status">{error || 'Loading business profile…'}</p>
           : path.startsWith('/auth') ? <AuthScreen /> : path==='/platform' ? <PlatformDashboard /> : <WorkspaceScreen />)}

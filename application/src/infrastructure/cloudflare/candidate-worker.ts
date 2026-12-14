@@ -58,8 +58,8 @@ export default {
       if (url.pathname === '/api/v2' || url.pathname.startsWith('/api/v2/')) {
         const identity = { origin: env.APP_ORIGIN, rpId: env.WEBAUTHN_RP_ID }
         const admission = providerAdmission(env.ADMISSION, url.hostname)
-        if (isQueueLivePath(url.pathname)) {
-          return openQueueLive(request, { db: env.DB, rooms: env.QUEUE_ROOMS, config: identity, context, admission })
+        if (isQueueLivePath(url.pathname, true)) {
+          return openQueueLive(request, { db: env.DB, rooms: env.QUEUE_ROOMS, config: identity, context, candidate: true })
         }
         return createIdentityApi(env.DB, identity, standardDiagnostics, queueNotifier(env.DB, env.QUEUE_ROOMS, context),
           { admission, cookieName: '__Host-queue_candidate_session' }).fetch(request)

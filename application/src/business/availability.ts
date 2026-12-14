@@ -7,7 +7,7 @@ import { workspaceReadGuard } from './profile'
 
 const DAY = 86_400_000
 type Capacity = { staffId: string; branchZone: string; businessZone: string; duration: number; before: number;
-  after: number; notice: number; advance: number; dailyLimit: number | null }
+  after: number; notice: number; advance: number; dailyLimit: number | null; staffDailyLimit: number | null }
 type Rule = { scope: 'business' | 'branch' | 'staff'; staffId: string | null;
   week: string; blocked: string; overrides: string }
 
@@ -28,7 +28,7 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
   const eligible = await store.list<Capacity>(query(`
     SELECT st.id AS staffId,b.time_zone AS branchZone,coalesce(json_extract(p.profile_json,'$.timezone'),'UTC') AS businessZone,
       sv.duration_minutes AS duration,sv.before_minutes AS before,sv.after_minutes AS after,sv.notice_minutes AS notice,
-      sv.advance_minutes AS advance,sv.daily_limit AS dailyLimit
+      sv.advance_minutes AS advance,sv.daily_limit AS dailyLimit,st.daily_booking_limit AS staffDailyLimit
     FROM operation_services sv JOIN operation_service_branches sb
       ON sb.business_id=sv.business_id AND sb.service_id=sv.id
     JOIN operation_branches b ON b.business_id=sb.business_id AND b.id=sb.branch_id
@@ -49,10 +49,21 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
       (SELECT local_day FROM appointments WHERE business_id=e.business_id AND id=?) AS existingDate
     FROM platform_entitlements e WHERE e.business_id=? AND ${scope.text}`,except??null,business,...scope.values))
   if (plan && !plan.effective && !plan.existingDate) return {slots:[]}
-  const rules = await store.list<Rule>(query(`
-    SELECT scope,staff_id AS staffId,week,overrides,blocked FROM operation_calendars WHERE business_id=?
-      AND (scope='business' OR branch_id=? OR staff_id IN(SELECT value FROM json_each(?))) AND ${scope.text}`,
-      business,branch,JSON.stringify(eligible.map(staff=>staff.staffId)),...scope.values))
+  const [rules, serviceRule, approvedLeaves] = await Promise.all([
+    store.list<Rule>(query(`
+      SELECT scope,staff_id AS staffId,week,overrides,blocked FROM operation_calendars WHERE business_id=?
+        AND (scope='business' OR branch_id=? OR staff_id IN(SELECT value FROM json_each(?))) AND ${scope.text}`,
+      business,branch,JSON.stringify(eligible.map(staff=>staff.staffId)),...scope.values)),
+    store.first<{ timeZone: string; weeklyJson: string; overridesJson: string }>(query(`
+      SELECT time_zone AS timeZone,weekly_json AS weeklyJson,overrides_json AS overridesJson
+      FROM service_calendars WHERE business_id=? AND service_id=? AND ${scope.text}`,
+      business, service, ...scope.values)),
+    store.list<{ staffId: string; start: number; end: number }>(query(`
+      SELECT staff_id AS staffId,starts_at AS start,ends_at AS end FROM staff_leave_requests
+      WHERE business_id=? AND status='approved' AND staff_id IN(SELECT value FROM json_each(?))
+        AND starts_at<? AND ends_at>? AND ${scope.text} LIMIT 200`,
+      business, JSON.stringify(eligible.map(staff=>staff.staffId)), to+480*60000, from-480*60000, ...scope.values)),
+  ])
   const common = rules.filter(rule=>rule.scope !== 'staff')
   if (common.length !== 2) return {slots:[]}
   const occupied = await store.list<{staffId:string;start:number;end:number}>(query(`
@@ -74,24 +85,45 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
       AND local_day BETWEEN ? AND ? AND ${scope.text} GROUP BY local_day HAVING count(*)>=?`,
   business,except??'',bookingDay(first.branchZone,from-DAY),bookingDay(first.branchZone,to+DAY),...scope.values,plan.limit)) : []
   const planFull=new Set(planDays.map(day=>day.local_day))
-  function dateAllowed(date:string) {
-    return !atLimit.has(date) && (!plan || date===plan.existingDate || (Boolean(plan.effective) && plan.limit>0 && !planFull.has(date)))
+  const staffWithLimits=eligible.filter(s=>s.staffDailyLimit!==null)
+  const fullStaffDays=staffWithLimits.length ? await store.list<{staff_id:string;local_day:string}>(query(`
+    SELECT a.staff_id,a.local_day FROM appointments a JOIN operation_staff st
+      ON st.business_id=a.business_id AND st.id=a.staff_id
+    WHERE a.business_id=? AND a.staff_id IN (SELECT value FROM json_each(?))
+      AND a.status<>'cancelled' AND a.id<>? AND a.local_day BETWEEN ? AND ?
+      AND st.daily_booking_limit IS NOT NULL AND ${scope.text}
+    GROUP BY a.staff_id,a.local_day,st.daily_booking_limit HAVING count(*)>=st.daily_booking_limit`,
+  business,JSON.stringify(staffWithLimits.map(s=>s.staffId)),except??'',
+  bookingDay(first.branchZone,from-DAY),bookingDay(first.branchZone,to+DAY),...scope.values)) : []
+  const staffFull=new Set(fullStaffDays.map(row=>`${row.staff_id}:${row.local_day}`))
+  function dateAllowed(date:string,staffId:string) {
+    return !atLimit.has(date) && !staffFull.has(`${staffId}:${date}`) &&
+      (!plan || date===plan.existingDate || (Boolean(plan.effective) && plan.limit>0 && !planFull.has(date)))
   }
   const slots = eligible.flatMap(staff => {
     const match = rules.find(rule=>rule.staffId === staff.staffId)
     if (!match) return []
     const applicable = [...common,match]
-    const calendars: Calendar[] = applicable.map(rule=>({
-      timeZone: rule.scope==='branch' ? staff.branchZone : staff.businessZone,
-      weekly: JSON.parse(rule.week) as WeeklyWindow[],
-      overrides: Object.fromEntries((JSON.parse(rule.overrides) as {date:string;windows:CivilWindow[]}[])
-        .map(override=>[override.date,override.windows])),
-    }))
+    const calendars: Calendar[] = [
+      ...applicable.map(rule=>({
+        timeZone: rule.scope==='branch' ? staff.branchZone : staff.businessZone,
+        weekly: JSON.parse(rule.week) as WeeklyWindow[],
+        overrides: Object.fromEntries((JSON.parse(rule.overrides) as {date:string;windows:CivilWindow[]}[])
+          .map(override=>[override.date,override.windows])),
+      })),
+      ...(serviceRule ? [{
+        timeZone: serviceRule.timeZone,
+        weekly: JSON.parse(serviceRule.weeklyJson) as WeeklyWindow[],
+        overrides: Object.fromEntries((JSON.parse(serviceRule.overridesJson) as {date:string;windows:CivilWindow[]}[])
+          .map(override=>[override.date,override.windows])),
+      }] : []),
+    ]
     const blocked = [...applicable.flatMap(rule=>JSON.parse(rule.blocked) as InstantRange[]),
-      ...occupied.filter(item=>item.staffId===staff.staffId)]
+      ...occupied.filter(item=>item.staffId===staff.staffId),
+      ...approvedLeaves.filter(item=>item.staffId===staff.staffId)]
     return findAvailability({from,to,now,calendars,blocked,durationMinutes:staff.duration,
       beforeMinutes:staff.before,afterMinutes:staff.after,noticeMinutes:staff.notice,advanceMinutes:staff.advance,
-      limit:128}).filter(slot=>dateAllowed(bookingDay(staff.branchZone,slot.start))).map(slot=>({...staff,...slot}))
+      limit:128}).filter(slot=>dateAllowed(bookingDay(staff.branchZone,slot.start),staff.staffId)).map(slot=>({...staff,...slot}))
   })
   slots.sort((a,b)=>a.start-b.start || a.staffId.localeCompare(b.staffId))
   return {slots:slots.slice(0,128)}

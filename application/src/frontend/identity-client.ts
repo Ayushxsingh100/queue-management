@@ -83,7 +83,7 @@ export async function call<T>(path: string, init: RequestInit = {}, admissionAct
   }
   try {
     const response = await fetch('/api/v2' + path, { credentials: 'same-origin', cache: 'no-store', ...init, headers })
-    if (path.startsWith('/evaluation/') || path === '/account/logout') resetCapabilitiesCache()
+    if (path.startsWith('/evaluation/') || path === '/account/logout' || path === '/account/logout-all') resetCapabilitiesCache()
     if (!response.ok) {
       const body = await response.json().catch(() => null) as { error?: { code?: string } } | null
       throw new ApiFailure(response.status, body?.error?.code ?? 'request_unavailable')

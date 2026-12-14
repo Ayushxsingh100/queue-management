@@ -502,8 +502,19 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
     expect(staleIssue.status).toBe(403)
     expect((await resume(generation)).status).toBe(409)
     expect((await redeem(emergencyInvite.code, 'c')).status).toBe(403)
-    expect((await callWorker('queue-management-evaluation-isolate-c', '/api/v2/evaluation/gate',
-      { headers: { 'X-Evaluation-Access': rotatedSecret }, body: {} })).status).toBe(200)
+    const rotatedGate = await callWorker('queue-management-evaluation-isolate-c', '/api/v2/evaluation/gate',
+      { headers: { 'X-Evaluation-Access': rotatedSecret }, body: {} })
+    expect(rotatedGate.status).toBe(200)
+    const rotatedCookie = rotatedGate.headers.get('Set-Cookie')!.split(';')[0]!
+    const { sessionId: rotatedSessionId } = await rotatedGate.json() as { sessionId: string }
+    expect((await revokeSession(rotatedSessionId)).status).toBe(404)
+    expect((await call('/api/v2/evaluation/sessions/revoke-all',
+      { headers: { 'X-Evaluation-Access': accessSecret }, body: {} })).status).toBe(403)
+    expect(await (await call('/api/v2/evaluation/invitations',
+      { headers: { 'X-Evaluation-Access': accessSecret } })).json()).toEqual({ invitations: [], sessions: [] })
+    const rotatedState = await callWorker('queue-management-evaluation-isolate-c', '/api/v2/evaluation/gate',
+      { headers: { Cookie: rotatedCookie } })
+    expect(await rotatedState.json()).toMatchObject({ invited: true, sessionId: rotatedSessionId })
 
     const fresh = await callWorker('queue-management-evaluation-isolate-c', '/api/v2/evaluation/invitations',
       { headers: { 'X-Evaluation-Access': rotatedSecret }, body: { audience: 'tester', label: 'Quarantine fixture' } })

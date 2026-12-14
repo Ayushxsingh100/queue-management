@@ -221,8 +221,8 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
         const revokeInviteMatch = /^\/api\/v2\/evaluation\/invitations\/([a-f0-9-]{36})$/i.exec(url.pathname)
         if (revokeInviteMatch && request.method === 'DELETE') {
           if (!trustedWriteOrigin(request, config)) return fail(403, 'origin_rejected')
-          const { store } = await hasMaintainerAuthority(request, env, policy, nowFn)
-          return Response.json(await revokeEvaluationInvitation(store, revokeInviteMatch[1]!, nowFn), {
+          const { store, gate } = await hasMaintainerAuthority(request, env, policy, nowFn)
+          return Response.json(await revokeEvaluationInvitation(store, policy, revokeInviteMatch[1]!, nowFn, gate), {
             headers: evaluationSecurityHeaders,
           })
         }
@@ -230,8 +230,8 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
         const revokeSessionMatch = /^\/api\/v2\/evaluation\/sessions\/([a-f0-9-]{36})$/i.exec(url.pathname)
         if (revokeSessionMatch && request.method === 'DELETE') {
           if (!trustedWriteOrigin(request, config)) return fail(403, 'origin_rejected')
-          const { store } = await hasMaintainerAuthority(request, env, policy, nowFn)
-          const revoked = await revokeEvaluationSessionById(store, revokeSessionMatch[1]!, nowFn)
+          const { store, gate } = await hasMaintainerAuthority(request, env, policy, nowFn)
+          const revoked = await revokeEvaluationSessionById(store, policy, revokeSessionMatch[1]!, nowFn, gate)
           await revalidateEvaluationRooms(env.DB, env.QUEUE_ROOMS)
           return Response.json(revoked, {
             headers: evaluationSecurityHeaders,
@@ -240,8 +240,8 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
 
         if (url.pathname === '/api/v2/evaluation/sessions/revoke-all' && request.method === 'POST') {
           if (!trustedWriteOrigin(request, config)) return fail(403, 'origin_rejected')
-          const { store } = await hasMaintainerAuthority(request, env, policy, nowFn)
-          const revoked = await revokeAllEvaluationSessions(store, policy, nowFn)
+          const { store, gate } = await hasMaintainerAuthority(request, env, policy, nowFn)
+          const revoked = await revokeAllEvaluationSessions(store, policy, nowFn, gate)
           await revalidateEvaluationRooms(env.DB, env.QUEUE_ROOMS)
           return Response.json(revoked, { headers: evaluationSecurityHeaders })
         }

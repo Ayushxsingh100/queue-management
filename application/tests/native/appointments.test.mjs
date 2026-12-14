@@ -437,6 +437,20 @@ test('Phase 14: deterministic synthetic evaluation fixture seeds, resets and pas
   assert.equal(resetRun.status, 0, resetRun.stderr)
   assert.equal(JSON.parse(resetRun.stdout.trim()).recreated, true)
 
+  // Seed active v45 evaluation invitation & session to prove restore quarantine revokes them cleanly
+  const evalDb = new DatabaseSync(sourceFile)
+  try {
+    const t0 = Date.now()
+    evalDb.prepare(
+      `INSERT INTO evaluation_invitations(id,code_digest,audience,label,access_secret_digest,created_by,created_at,expires_at,max_uses,uses_count,revoked_at)
+       VALUES('inv-restore-1','digest-inv-1','tester','Restore Check','sec-dig','eval-owner',?,?,1,0,NULL)`
+    ).run(t0, t0 + 3_600_000)
+    evalDb.prepare(
+      `INSERT INTO evaluation_sessions(token_digest,session_id,invitation_id,role,label,access_secret_digest,created_at,expires_at,revoked_at)
+       VALUES('tok-restore-1','sess-restore-1','inv-restore-1','tester','Restore Check','sec-dig',?,?,NULL)`
+    ).run(t0, t0 + 3_600_000)
+  } finally { evalDb.close() }
+
   const restoreRun = spawnSync(process.execPath, ['scripts/backup-restore.mjs', sourceFile, backupFile, restoredFile, manifestFile], {
     encoding: 'utf8',
   })
@@ -445,12 +459,14 @@ test('Phase 14: deterministic synthetic evaluation fixture seeds, resets and pas
   assert.equal(manifest.integrity, 'ok')
   assert.equal(manifest.quarantined, true)
   assert.equal(manifest.epochRotated, true)
-  assert.equal(manifest.sourceVersion, 44)
-  assert.equal(manifest.targetVersion, 44)
+  assert.equal(manifest.sourceVersion, 45)
+  assert.equal(manifest.targetVersion, 45)
 
   const checkDb = new DatabaseSync(restoredFile)
   try {
     assert.deepEqual(checkDb.prepare('PRAGMA foreign_key_check').all(), [])
     assert.equal(checkDb.prepare('SELECT id FROM restore_quarantine WHERE id=1').get().id, 1)
+    assert.notEqual(checkDb.prepare("SELECT revoked_at FROM evaluation_sessions WHERE session_id='sess-restore-1'").get().revoked_at, null)
+    assert.notEqual(checkDb.prepare("SELECT revoked_at FROM evaluation_invitations WHERE id='inv-restore-1'").get().revoked_at, null)
   } finally { checkDb.close() }
 })

@@ -41,7 +41,7 @@ function unavailable(status = 404) {
 }
 
 export async function openQueueLive(request: Request, options: {
-  db: D1Database; rooms?: Rooms; config?: LocalIdentityConfig; context: ExecutionContext; admission?: AdmissionVerifier; candidate?: boolean
+  db: D1Database; rooms?: Rooms; config?: LocalIdentityConfig; context: ExecutionContext; admission?: AdmissionVerifier; candidate?: boolean; roomRateLimit?: number
 }) {
   const url = new URL(request.url)
   if (!options.config || !options.rooms || request.method !== 'GET' ||
@@ -99,6 +99,9 @@ export async function openQueueLive(request: Request, options: {
         headers.set('X-Queue-Visit-Id', visitId)
       }
     }
+    if (typeof options.roomRateLimit === 'number') {
+      headers.set('X-Queue-Room-Rate-Limit', String(options.roomRateLimit))
+    }
     const response = await stub(options.rooms, target).fetch('https://queue.internal/connect', {
       headers,
     })
@@ -113,6 +116,16 @@ export function queueNotifier(db: D1Database, rooms: Rooms | undefined, context:
     context.waitUntil(Promise.allSettled([...new Set(lanes)].slice(0, 8).map(laneId =>
       publishLane(db, rooms, { businessId, laneId }, forceRevalidate))))
   }
+}
+
+export async function suspendBusinessRooms(db: D1Database, rooms: Rooms | undefined, businessId?: string): Promise<void> {
+  if (!rooms || typeof rooms.idFromName !== 'function') return
+  const store = new Store(db)
+  const lanes = businessId
+    ? await store.list<{ business_id: string; id: string }>(query('SELECT business_id, id FROM queue_lanes WHERE business_id=? LIMIT 64', businessId))
+    : await store.list<{ business_id: string; id: string }>(query('SELECT business_id, id FROM queue_lanes LIMIT 64'))
+  await Promise.allSettled(lanes.map(lane =>
+    stub(rooms, { businessId: lane.business_id, laneId: lane.id }).fetch('https://queue.internal/suspend', { method: 'POST' })))
 }
 
 async function publishLane(db: D1Database, rooms: Rooms, target: DeliveryTarget, forceRevalidate = false) {

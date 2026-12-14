@@ -11,18 +11,49 @@ function isCursor(value: unknown): value is QueueCursor {
 }
 
 /** This room accepts only trusted worker subrequests and carries no customer data. */
-export class QueueInvalidationRoom extends DurableObject<{ DB: D1Database }> {
+export class QueueInvalidationRoom extends DurableObject<{ DB: D1Database; EVALUATION_SUSPENDED?: string }> {
+  private readonly connectAttempts: number[] = []
+
+  private roomRateLimit(header: string | null): number {
+    const parsed = Number(header)
+    return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 1000 ? parsed : 30
+  }
+
+  private async closeAllForSuspension(): Promise<number> {
+    let closed = 0
+    for (const { socket } of this.activeSockets()) {
+      socket.close(subscriptionRefreshCode, 'Evaluation suspended')
+      closed++
+    }
+    return closed
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
     if (url.origin !== 'https://queue.internal') return new Response(null, { status: 404 })
     const path = url.pathname
+    if (path === '/suspend' && request.method === 'POST') {
+      const closed = await this.closeAllForSuspension()
+      return new Response(null, { status: 204, headers: { 'X-Queue-Closed': String(closed) } })
+    }
+    if (this.env.EVALUATION_SUSPENDED === 'true') {
+      await this.closeAllForSuspension()
+      return new Response(null, { status: 503 })
+    }
     if (path === '/connect' && request.method === 'GET' && request.headers.get('Upgrade') === 'websocket') {
+      const now = Date.now()
+      const cutoff = now - 60_000
+      while (this.connectAttempts.length > 0 && this.connectAttempts[0]! <= cutoff) this.connectAttempts.shift()
+      if (this.connectAttempts.length >= this.roomRateLimit(request.headers.get('X-Queue-Room-Rate-Limit'))) {
+        return new Response(null, { status: 429 })
+      }
+      this.connectAttempts.push(now)
       const subscription = attachment(this.connectionHeaders(request.headers))
       if (!subscription) return new Response(null, { status: 400 })
       const [checked] = await revalidateSubscriptions(new Store(this.env.DB), subscription, [subscription])
       if (checked?.state !== 'active') return new Response(null, { status: 404 })
       if (checked.guestExpires !== null) subscription.expires = Math.min(subscription.expires, checked.guestExpires)
-      if (subscription.expires <= Date.now()) return new Response(null, { status: 404 })
+      if (subscription.expires <= now) return new Response(null, { status: 404 })
       if (this.activeSockets().length >= 64) return new Response(null, { status: 429 })
       const pair = new WebSocketPair()
       this.ctx.acceptWebSocket(pair[1])
@@ -104,9 +135,21 @@ export class QueueInvalidationRoom extends DurableObject<{ DB: D1Database }> {
     if (scheduled === null || next < scheduled) await this.ctx.storage.setAlarm(next)
   }
 
-  async alarm(): Promise<void> { await this.scheduleExpiry() }
+  async alarm(): Promise<void> {
+    if (this.env.EVALUATION_SUSPENDED === 'true') {
+      await this.closeAllForSuspension()
+      return
+    }
+    await this.scheduleExpiry()
+  }
 
-  webSocketMessage(socket: WebSocket): void { socket.close(1008, 'Receive-only subscription') }
+  webSocketMessage(socket: WebSocket): void {
+    if (this.env.EVALUATION_SUSPENDED === 'true') {
+      void this.closeAllForSuspension()
+      return
+    }
+    socket.close(1008, 'Receive-only subscription')
+  }
 
   webSocketClose(socket: WebSocket, code: number): void {
     if (code !== 1006) socket.close()

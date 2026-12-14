@@ -126,9 +126,9 @@ export function ProfileCard({ profile, mediaBase, preview = false }: { profile: 
             </ul>
           </details>
         )}
-        {links.some(([, address]) => address.startsWith('https://')) && (
+        {links.some(([, address]) => Boolean(address?.startsWith('https://'))) && (
           <ul className="phase-links mt-4">
-            {links.filter(([, address]) => address.startsWith('https://')).map(([label,address]) => (
+            {links.filter(([, address]) => Boolean(address?.startsWith('https://'))).map(([label,address]) => (
               <li key={label}><a href={address} rel="noopener noreferrer">{label}</a></li>
             ))}
           </ul>

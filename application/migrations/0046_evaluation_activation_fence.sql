@@ -5,6 +5,20 @@ CREATE TABLE evaluation_activation (
   suspended INTEGER NOT NULL CHECK (suspended IN (0,1))
 ) STRICT;
 
+CREATE TABLE evaluation_retired_secrets (
+  access_secret_digest TEXT PRIMARY KEY NOT NULL
+) STRICT;
+
+CREATE TRIGGER evaluation_activation_retire_secret
+BEFORE UPDATE OF access_secret_digest ON evaluation_activation
+WHEN NEW.access_secret_digest<>OLD.access_secret_digest
+BEGIN
+  SELECT CASE WHEN EXISTS(
+    SELECT 1 FROM evaluation_retired_secrets WHERE access_secret_digest=NEW.access_secret_digest
+  ) THEN RAISE(ABORT,'evaluation_secret_retired') END;
+  INSERT INTO evaluation_retired_secrets VALUES(OLD.access_secret_digest);
+END;
+
 ALTER TABLE evaluation_invitations ADD COLUMN activation_generation INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE evaluation_sessions ADD COLUMN activation_generation INTEGER NOT NULL DEFAULT 0;
 

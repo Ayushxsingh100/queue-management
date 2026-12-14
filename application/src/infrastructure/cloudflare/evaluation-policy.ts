@@ -381,6 +381,7 @@ export async function createEvaluationInvitation(
 
 export async function listEvaluationAccessState(store: Store, policy: EvaluationPolicy) {
   const accessDigest = await digest(policy.accessSecret)
+  const active = activeEvaluationControl(accessDigest)
   const [invitations, sessions] = await Promise.all([
     store.list<{
       id: string; audience: EvaluationRole; label: string; createdAt: number; expiresAt: number
@@ -389,9 +390,9 @@ export async function listEvaluationAccessState(store: Store, policy: Evaluation
       `SELECT id, audience, label, created_at AS createdAt, expires_at AS expiresAt,
               max_uses AS maxUses, uses_count AS usesCount, revoked_at AS revokedAt
        FROM evaluation_invitations
-       WHERE access_secret_digest = ?
+       WHERE access_secret_digest = ? AND ${active.text}
        ORDER BY created_at DESC LIMIT 50`,
-      accessDigest,
+      accessDigest, ...active.values,
     )),
     store.list<{
       sessionId: string; invitationId: string | null; role: EvaluationRole; label: string
@@ -400,46 +401,77 @@ export async function listEvaluationAccessState(store: Store, policy: Evaluation
       `SELECT session_id AS sessionId, invitation_id AS invitationId, role, label,
               created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt
        FROM evaluation_sessions
-       WHERE access_secret_digest = ?
+       WHERE access_secret_digest = ? AND ${active.text}
        ORDER BY created_at DESC LIMIT 50`,
-      accessDigest,
+      accessDigest, ...active.values,
     )),
   ])
   return { invitations, sessions }
 }
 
-export async function revokeEvaluationInvitation(store: Store, invitationId: string, clock: () => number = Date.now) {
+function activeEvaluationControl(accessDigest: string) {
+  return query(`EXISTS(SELECT 1 FROM evaluation_activation
+    WHERE singleton=1 AND access_secret_digest=? AND suspended=0)`, accessDigest)
+}
+
+export async function revokeEvaluationInvitation(
+  store: Store, policy: EvaluationPolicy, invitationId: string, clock: () => number = Date.now,
+  gate?: EvaluationGateSession,
+) {
+  const accessDigest = await digest(policy.accessSecret)
+  const guard = and(activeEvaluationControl(accessDigest), ...(gate ? [gateWriteGuard(gate)] : []))
   const outcomes = await store.batch([
-    query('UPDATE evaluation_invitations SET revoked_at=? WHERE id=? AND revoked_at IS NULL', clock(), invitationId),
+    query(`UPDATE evaluation_invitations SET revoked_at=?
+      WHERE id=? AND revoked_at IS NULL AND access_secret_digest=? AND ${guard.text}`,
+    clock(), invitationId, accessDigest, ...guard.values),
   ])
   if (outcomes[0]?.meta.changes !== 1) throw new EvaluationPolicyError(404, 'evaluation_invitation_unavailable')
   return { id: invitationId, revoked: true }
 }
 
-export async function revokeEvaluationSessionById(store: Store, sessionId: string, clock: () => number = Date.now) {
+export async function revokeEvaluationSessionById(
+  store: Store, policy: EvaluationPolicy, sessionId: string, clock: () => number = Date.now,
+  gate?: EvaluationGateSession,
+) {
+  const accessDigest = await digest(policy.accessSecret)
+  const guard = and(activeEvaluationControl(accessDigest), ...(gate ? [gateWriteGuard(gate)] : []))
   const outcomes = await store.batch([
-    query('UPDATE evaluation_sessions SET revoked_at=? WHERE session_id=? AND revoked_at IS NULL', clock(), sessionId),
+    query(`UPDATE evaluation_sessions SET revoked_at=?
+      WHERE session_id=? AND revoked_at IS NULL AND access_secret_digest=? AND ${guard.text}`,
+    clock(), sessionId, accessDigest, ...guard.values),
   ])
   if (outcomes[0]?.meta.changes !== 1) throw new EvaluationPolicyError(404, 'evaluation_session_unavailable')
   return { sessionId, revoked: true }
 }
 
 export async function revokeAllEvaluationSessions(
-  store: Store, policy: EvaluationPolicy, clock: () => number = Date.now,
+  store: Store, policy: EvaluationPolicy, clock: () => number = Date.now, gate?: EvaluationGateSession,
 ) {
   const now = clock()
   const accessDigest = await digest(policy.accessSecret)
+  const adminGuard = gate ? gateWriteGuard(gate) : query('1')
+  // A suspended digest cannot issue credentials. The sweep therefore updates
+  // only the digest suspended here, or finds no live rows after an earlier sweep.
   const outcomes = await store.batch([
     initialiseActivation(accessDigest, 1),
     query(`UPDATE evaluation_activation SET generation=generation+1,suspended=1
-      WHERE singleton=1 RETURNING generation`),
-    query('UPDATE evaluation_sessions SET revoked_at=? WHERE revoked_at IS NULL', now),
-    query('UPDATE evaluation_invitations SET revoked_at=? WHERE revoked_at IS NULL', now),
+      WHERE singleton=1 AND access_secret_digest=? AND ${adminGuard.text} RETURNING generation`,
+    accessDigest, ...adminGuard.values),
+    query(`UPDATE evaluation_invitations SET revoked_at=?
+      WHERE revoked_at IS NULL AND access_secret_digest=?
+        AND EXISTS(SELECT 1 FROM evaluation_activation WHERE singleton=1 AND suspended=1 AND access_secret_digest=?)`,
+    now, accessDigest, accessDigest),
+    query(`UPDATE evaluation_sessions SET revoked_at=?
+      WHERE revoked_at IS NULL AND access_secret_digest=?
+        AND EXISTS(SELECT 1 FROM evaluation_activation WHERE singleton=1 AND suspended=1 AND access_secret_digest=?)`,
+    now, accessDigest, accessDigest),
   ])
+  const activation = outcomes[1]?.results[0] as { generation: number } | undefined
+  if (!activation) throw new EvaluationPolicyError(403, 'evaluation_access_required')
   return {
-    generation: (outcomes[1]?.results[0] as { generation: number } | undefined)?.generation,
-    revokedSessions: outcomes[2]?.meta.changes ?? 0,
-    revokedInvitations: outcomes[3]?.meta.changes ?? 0,
+    generation: activation.generation,
+    revokedInvitations: outcomes[2]?.meta.changes ?? 0,
+    revokedSessions: outcomes[3]?.meta.changes ?? 0,
   }
 }
 

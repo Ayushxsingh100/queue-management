@@ -6,12 +6,12 @@ Queue Management combines scheduled appointments and walk-in visits in one queue
 
 ## Features
 
-- Appointment availability by branch, service and staff, including bounded multi-session recurrence, conflict preview, individual staff daily booking limits, rescheduling, cancellation and waitlist recovery.
-- Hybrid queues with sequential tokens, check-in, staff dispatch, transfers, compatible lane consolidation preserving original tokens, service priorities and bounded private wait estimates.
-- Branded booking pages, bounded staff and service photos (respecting public/private visibility), QR links and public waiting displays that show token numbers.
-- Passkey-based business accounts, branch-scoped staff permissions, separate platform administration (including synthetic platform subscription invoicing and tenant integration policy oversight) and staff-assisted guest credential recovery.
-- A deterministic booking assistant with typed English, Hindi and Hinglish input, category/description recommendations (non-medical), detail capture with pre-confirmation editing and explicit customer confirmation.
-- Local reporting (with `.csv`, native `.xlsx` and printable exports), customer preferences and timeline history, configurable in-app/synthetic notification and email templates, opt-in follow-ups, upcoming-turn alerts, local synthetic payment status notifications and a bounded unattended local scheduler.
+- Appointment availability by branch, service and staff, including bounded multi-session recurrence, conflict preview, individual staff daily booking limits, service calendars, staff leave approvals, delayed appointment notices, rescheduling, cancellation and waitlist recovery.
+- Hybrid queues with sequential tokens, check-in status, staff dispatch balancing, transfers, manual ordinal reordering, compatible staff reassignment, lane break windows, department grouping, configurable late rules, compatible lane consolidation preserving original tokens, service priorities and bounded private wait estimates.
+- Branded booking and branch-scoped `/book/:slug/b/:branch` pages, isolated `/embed/:slug` iframe widget, bounded staff and service photos (respecting public/private visibility), branded QR links and configurable public waiting displays.
+- Passkey-based business accounts, branch-scoped staff permissions, separate platform administration (search/pagination, onboarding progress, support resolution, announcement expiry, synthetic platform subscription invoicing and tenant integration policy oversight) and staff-assisted guest credential recovery with compromised-link revocation and restoration.
+- A deterministic booking assistant with typed English, Hindi and Hinglish input, category/description recommendations (non-medical), policy/contact Q&A, detail capture with pre-confirmation editing and explicit customer confirmation.
+- Local reporting (with `.csv`, native `.xlsx`, downloadable `.pdf`, cross-period retention and combined peak hours), customer preferences/alias spend reconciliation and timeline history, configurable in-app/synthetic notification and email templates, opt-in follow-ups, upcoming-turn alerts, local synthetic payment status notifications and a bounded unattended local scheduler.
 
 ## Architecture
 
@@ -62,7 +62,7 @@ npm run test:integration
 npm run test:browser
 ```
 
-To verify packaging locally, run `npm run build:worker` followed by `npm run check:artifacts`. The Worker build command uses Wrangler dry-run. The verified schema v41 checkpoint recorded 140 passing application test cases (`50` unit, `50` native SQLite including `SIGKILL` scheduler crash recovery and tenant shard portability, `4` Worker integration, `7` browser, and `29` isolated identity Playwright cases) plus `12` passing `phase0-poc` cases (`8` unit, `4` end-to-end) and staged D1 migration verification (`0001`–`0041`).
+To verify packaging locally, run `npm run build:worker` followed by `npm run check:artifacts`. The Worker build command uses Wrangler dry-run. The verified schema v43 release recorded 160 passing automated cases: 148 application test cases (`54` unit, `52` native SQLite including `PP-R01` financial triggers, `PUB-04`/`M04.058`, `PUB-05` `SIGKILL` scheduler crash recovery and durable SQLite shard routing, `4` Worker integration, `7` browser, and `31` isolated identity Playwright cases including `PP-R02` compromised-link recovery and `PP-R04` role-based accessibility) plus `12` passing `phase0-poc` cases (`8` unit, `4` end-to-end) and staged D1 migration verification (`0001`–`0043`).
 
 ## Current limitations
 

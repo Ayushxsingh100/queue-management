@@ -6,11 +6,25 @@ import { bookingDay } from './availability'
 import { flag, id, integer, text } from './operations-input'
 import { workspaceGuard } from './profile'
 
+type DisplayBranding = { accentColor?: string; headerLabel?: string; showProgress?: boolean }
 type DisplayRow = {
   enabled: number
   announcement: string
   instructions: string
   delayMinutes: number | null
+  brandingJson?: string
+}
+
+function parseBranding(raw: string | undefined): DisplayBranding {
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    return {
+      ...(typeof parsed.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(parsed.accentColor) ? { accentColor: parsed.accentColor } : {}),
+      ...(typeof parsed.headerLabel === 'string' ? { headerLabel: parsed.headerLabel.slice(0, 80) } : {}),
+      ...(typeof parsed.showProgress === 'boolean' ? { showProgress: parsed.showProgress } : {}),
+    }
+  } catch { return {} }
 }
 
 interface DisplayTarget {
@@ -45,7 +59,7 @@ export async function publicWaiting(store: Store, business: string, laneId: stri
     epoch: string; version: number; businessName: string; branchName: string; laneStatus: string
     mode: QueuePolicy['mode']; appointmentStreak: number; earlyMinutes: number; lateMinutes: number
     fairnessMinutes: number; burstLimit: number
-    serving: string; waiting: string; announcement: string; instructions: string; delayMinutes: number | null
+    serving: string; waiting: string; announcement: string; instructions: string; delayMinutes: number | null; brandingJson: string
   }>(query(`
     SELECT l.epoch,l.event_version AS version,l.mode,l.appointment_streak AS appointmentStreak,
       coalesce((SELECT lp.early_minutes FROM queue_lane_policies lp WHERE lp.business_id=l.business_id AND lp.lane_id=l.id),10) AS earlyMinutes,
@@ -53,7 +67,7 @@ export async function publicWaiting(store: Store, business: string, laneId: stri
       coalesce((SELECT lp.fairness_minutes FROM queue_lane_policies lp WHERE lp.business_id=l.business_id AND lp.lane_id=l.id),40) AS fairnessMinutes,
       coalesce((SELECT lp.burst_limit FROM queue_lane_policies lp WHERE lp.business_id=l.business_id AND lp.lane_id=l.id),2) AS burstLimit,
       json_extract(p.profile_json,'$.name') AS businessName,branch.display_name AS branchName,l.status AS laneStatus,
-      d.announcement,d.instructions,d.delay_minutes AS delayMinutes,
+      d.announcement,d.instructions,d.delay_minutes AS delayMinutes,coalesce(d.branding_json,'{}') AS brandingJson,
       (SELECT json_group_array(token) FROM (
         SELECT token FROM queue_entries
         WHERE business_id=l.business_id AND lane_id=l.id AND local_day=? AND status IN ('called','serving')
@@ -61,7 +75,7 @@ export async function publicWaiting(store: Store, business: string, laneId: stri
       )) AS serving,
       (SELECT json_group_array(json_object(
         'id',e.id,'laneId',e.lane_id,'serviceId',e.service_id,'source',e.source,'token',e.token,
-        'joinedAt',e.joined_at,'manualPriority',e.priority,'servicePriority',s.queue_priority,
+        'joinedAt',e.joined_at,'manualPriority',e.priority,'servicePriority',s.queue_priority,'manualOrder',e.manual_order,
         'durationMinutes',s.duration_minutes+s.before_minutes+s.after_minutes,
         'assignedStaffId',e.staff_id,'appointmentAt',a.starts_at
       )) FROM (
@@ -73,7 +87,7 @@ export async function publicWaiting(store: Store, business: string, laneId: stri
     ${publicDisplay} AND o.time_zone=?
   `,day,day,business,lane,zone.timeZone))
   if (!row) throw unavailable()
-  const { delayMinutes, serving, waiting, mode, appointmentStreak, earlyMinutes, lateMinutes, fairnessMinutes, burstLimit, ...safe } = row
+  const { delayMinutes, serving, waiting, mode, appointmentStreak, earlyMinutes, lateMinutes, fairnessMinutes, burstLimit, brandingJson, ...safe } = row
   const now = Date.now()
   const parsedWaiting = JSON.parse(waiting) as (QueueCandidate & { token: number })[]
   const tokenById = new Map(parsedWaiting.map(item => [item.id, item.token]))
@@ -82,6 +96,7 @@ export async function publicWaiting(store: Store, business: string, laneId: stri
       ...item,
       eligibleAt: item.appointmentAt == null ? item.joinedAt : Math.max(item.joinedAt, item.appointmentAt - earlyMinutes * 60_000),
       appointmentAt: item.appointmentAt ?? undefined,
+      manualOrder: item.manualOrder ?? undefined,
       assignedStaffId: item.assignedStaffId ?? undefined,
     })),
     now,
@@ -89,21 +104,29 @@ export async function publicWaiting(store: Store, business: string, laneId: stri
     appointmentStreak,
   )
   const upcoming = ranked.slice(0, 8).map(item => tokenById.get(item.id)!).filter((t): t is number => t != null)
+  const parsedBranding = parseBranding(brandingJson)
+  const hasCustomBranding = Boolean(
+    parsedBranding.headerLabel ||
+    (parsedBranding.accentColor && parsedBranding.accentColor.toLowerCase() !== '#0f766e') ||
+    parsedBranding.showProgress === false,
+  )
   // A fresh branch-local day starts a new board, without relabelling a prior day's tokens.
   return { ...safe, day, serving: JSON.parse(serving) as number[], upcoming,
+    ...(hasCustomBranding ? { branding: parsedBranding } : {}),
     ...(delayMinutes === null ? {} : { delayMinutes }) }
 }
 
 export async function displayPreferences(store: Store, business: string, laneId: string, scope: Query) {
   const row = await store.first<DisplayRow>(query(`
     SELECT coalesce(d.enabled,0) AS enabled,coalesce(d.announcement,'') AS announcement,
-      coalesce(d.instructions,'') AS instructions,d.delay_minutes AS delayMinutes
+      coalesce(d.instructions,'') AS instructions,d.delay_minutes AS delayMinutes,coalesce(d.branding_json,'{}') AS brandingJson
     FROM queue_lanes l
     LEFT JOIN queue_waiting_displays d ON d.business_id=l.business_id AND d.lane_id=l.id
     WHERE l.business_id=? AND l.id=? AND ${scope.text}
   `,business,id(laneId),...scope.values))
   if (!row) return
-  return { ...row, enabled: Boolean(row.enabled) }
+  const { brandingJson, ...rest } = row
+  return { ...rest, enabled: Boolean(rest.enabled), branding: parseBranding(brandingJson) }
 }
 
 export async function setDisplay(store: Store, business: string, session: Session, input: Record<string, unknown>) {
@@ -114,6 +137,13 @@ export async function setDisplay(store: Store, business: string, session: Sessio
   const announcement = text(input.announcement,200)
   const instructions = text(input.instructions,280)
   const delay = input.delayMinutes == null ? null : integer(input.delayMinutes,1,180)
+  const rawBrand = typeof input.branding === 'object' && input.branding && !Array.isArray(input.branding)
+    ? (input.branding as Record<string, unknown>) : {}
+  const brandingJson = JSON.stringify({
+    ...(typeof rawBrand.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(rawBrand.accentColor) ? { accentColor: rawBrand.accentColor } : {}),
+    ...(typeof rawBrand.headerLabel === 'string' && rawBrand.headerLabel.trim() ? { headerLabel: text(rawBrand.headerLabel, 80) } : {}),
+    ...(typeof rawBrand.showProgress === 'boolean' ? { showProgress: rawBrand.showProgress } : {}),
+  })
   const scope = workspaceGuard(session,business,'manager')
   const laneScope = query(`EXISTS(
     SELECT 1 FROM queue_lanes l JOIN operation_branches o ON o.business_id=l.business_id AND o.id=l.branch_id
@@ -123,11 +153,11 @@ export async function setDisplay(store: Store, business: string, session: Sessio
   const gate = and(authority,query('EXISTS(SELECT 1 FROM queue_lanes WHERE business_id=? AND id=? AND version=?)',business,lane,version))
   const applied = await guardedWrite(store,{ type:'queue.display.updated',actor:session.userId,business },gate,approved=>[
     query(`
-      INSERT INTO queue_waiting_displays(business_id,lane_id,enabled,announcement,instructions,delay_minutes)
-      SELECT ?,?,?,?,?,? WHERE ${approved.text}
+      INSERT INTO queue_waiting_displays(business_id,lane_id,enabled,announcement,instructions,delay_minutes,branding_json)
+      SELECT ?,?,?,?,?,?,? WHERE ${approved.text}
       ON CONFLICT(business_id,lane_id) DO UPDATE SET enabled=excluded.enabled,announcement=excluded.announcement,
-        instructions=excluded.instructions,delay_minutes=excluded.delay_minutes
-    `,business,lane,enabled,announcement,instructions,delay,...approved.values),
+        instructions=excluded.instructions,delay_minutes=excluded.delay_minutes,branding_json=excluded.branding_json
+    `,business,lane,enabled,announcement,instructions,delay,brandingJson,...approved.values),
     query(`UPDATE queue_lanes SET version=version+1,event_version=event_version+1
       WHERE business_id=? AND id=? AND ${approved.text}`,business,lane,...approved.values),
     query(`

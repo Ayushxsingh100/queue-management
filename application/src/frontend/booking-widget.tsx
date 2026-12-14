@@ -20,16 +20,24 @@ export function BookingWidget({slug}:{slug:string}) {
     }).catch((error:unknown)=>{if (!controller.signal.aborted) setMessage(describeError(error))})
     return ()=>controller.abort()
   },[opened,slug])
-  const url=publicQrUrl(location.origin,slug,{mode:'booking',branch:branch||undefined,service:service||undefined})
-  const escaped=url?.replaceAll('&','&amp;').replaceAll('"','&quot;')
-  const markup=escaped?'<a href="'+escaped+'"'+(style==='button'?' class="booking-button"':'')+'>Book an appointment</a>':''
+  const baseUrl = branch
+    ? `${location.origin}/book/${encodeURIComponent(slug)}/b/${encodeURIComponent(branch)}` + (service ? `?service=${encodeURIComponent(service)}` : '')
+    : publicQrUrl(location.origin, slug, { mode: 'booking', branch: branch || undefined, service: service || undefined })
+  const embedUrl = `${location.origin}/embed/${encodeURIComponent(slug)}` +
+    (branch ? `/b/${encodeURIComponent(branch)}` : '') + (service ? `?service=${encodeURIComponent(service)}` : '')
+  const escaped = (style === 'iframe' ? embedUrl : baseUrl)?.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
+  const markup = escaped
+    ? (style === 'iframe'
+        ? `<iframe src="${escaped}" title="Book an appointment" width="100%" height="640" style="border:0" referrerpolicy="no-referrer"></iframe>`
+        : '<a href="' + escaped + '"' + (style === 'button' ? ' class="booking-button"' : '') + '>Book an appointment</a>')
+    : ''
   async function copy() {
     try {await navigator.clipboard.writeText(markup);setMessage('Booking link copied.')}
     catch {setMessage('Select and copy the HTML below.')}
   }
   return <details className="panel" onToggle={event=>setOpened(event.currentTarget.open)}>
     <summary>Website booking link</summary>
-    <p>Add this link to an external site to open your public booking page. A button can use your site’s CSS.</p>
+    <p>Share a public branch booking link or isolated embed iframe. Private workspace and staff routes keep frame-ancestors blocked.</p>
     {catalogue && <div className="booking-grid">
       <label className="booking-field">Link branch<select className="ui-input" value={branch}
         onChange={event=>{setBranch(event.target.value);setService('')}}>
@@ -41,7 +49,7 @@ export function BookingWidget({slug}:{slug:string}) {
       </select></label>
     </div>}
     <label className="booking-field">Link presentation<select className="ui-input" value={style} onChange={event=>setStyle(event.target.value)}>
-      <option value="link">Text link</option><option value="button">Site-styled button</option>
+      <option value="link">Text link</option><option value="button">Site-styled button</option><option value="iframe">Isolated embed iframe</option>
     </select></label>
     <label className="booking-field">Booking link HTML<textarea className="ui-input" readOnly value={markup} rows={3}/></label>
     <Button type="button" disabled={!markup} onClick={()=>void copy()}>Copy booking link</Button>

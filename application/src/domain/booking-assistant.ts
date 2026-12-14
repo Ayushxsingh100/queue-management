@@ -1,6 +1,6 @@
 const day=86_400_000
 export const messageLimit=240
-export type Intent='booking'|'cancel'|'reschedule'|'availability'|'price'|'hours'|'branch'|'queue'|'recommend'
+export type Intent='booking'|'cancel'|'reschedule'|'availability'|'price'|'hours'|'branch'|'queue'|'recommend'|'policy'
 export type Preference={minute:number}|{period:'morning'|'afternoon'|'evening'}
 const weekdays=[
   ['sunday','ravivar','रविवार'],['monday','somvar','सोमवार'],['tuesday','mangalvar','मंगलवार'],
@@ -181,6 +181,7 @@ export function parseBookingRequest(input:string,zone:string,now=Date.now()):Par
   const message=normaliseMessage(input)
   const intents:readonly [Intent,readonly string[]][]=[
     ['recommend',['recommend','suggest','which service','best service','sujhav','konsa','सुझाव','कौन सा']],
+    ['policy',['policy','rule','rules','late','contact','phone','support','help','niyam','नियम','संपर्क']],
     ['reschedule',['reschedule','shift','change appointment','बदलना','बदल दो']],
     ['cancel',['cancel','रद्द','कैंसल']],
     ['price',['price','cost','rate','kitna','कितना','कीमत','charges']],

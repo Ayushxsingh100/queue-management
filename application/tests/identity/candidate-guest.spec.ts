@@ -153,3 +153,148 @@ test('PUB-01 & PUB-03: atomic device switching and cookie-authorised guest queue
     expect((await deviceB.request.get(origin+'/api/v2/guest-access/queue/queue-visit')).status()).toBe(404)
   } finally {await Promise.allSettled([deviceA.close(),deviceB.close(),runtime.dispose()])}
 })
+
+test('PP-R02: distinguishes lost-device, compromised-link recovery, full revocation, restoration and linked appointment-to-queue proof cutoff',async({browser})=>{
+  const origin='https://localhost:8797'
+  const tIssue1=randomSecret(),tEx1=randomSecret(),tExLost=randomSecret(),tExComp=randomSecret(),tIssueBad=randomSecret(),tLegacyQueue=randomSecret(),tSwitch=randomSecret(),tExSwitch=randomSecret(),tExRestore=randomSecret()
+  const runtime=new Miniflare(convertV4MiniflareOptions({
+    host:'127.0.0.1',port:8797,https:true,workers:[{
+    name:'queue-candidate-ppr02',compatibilityDate:'2026-12-10',
+    modules:true,scriptPath:resolve('.wrangler/candidate-fixture/candidate-worker.js'),
+    bindings:{APP_MODE:'candidate',CANDIDATE_AUTHORITY:'isolated-local-review',APP_ORIGIN:origin,WEBAUTHN_RP_ID:'localhost'},
+    d1Databases:{DB:'queue-candidate-ppr02-db'},
+    durableObjects:{QUEUE_ROOMS:{className:'QueueInvalidationRoom',useSQLite:true}},
+    serviceBindings:{ADMISSION:'synthetic-admission-verifier'},
+    assets:{directory:resolve('dist'),binding:'ASSETS',routerConfig:{has_user_worker:true},
+      run_worker_first:['/api','/api/*','/app','/app/*'],assetConfig:{not_found_handling:'single-page-application'}},
+    },{
+      name:'synthetic-admission-verifier',compatibilityDate:'2026-12-10',modules:true,
+      bindings:{TOKENS:JSON.stringify([tIssue1,tEx1,tExLost,tExComp,tIssueBad,tLegacyQueue,tSwitch,tExSwitch,tExRestore])},
+      script:`let used=new Set();export default {async fetch(request,env){
+        const {token,hostname,action}=await request.json()
+        const valid=JSON.parse(env.TOKENS)
+        const success=hostname==='localhost' && !used.has(token) && valid.includes(token)
+        if(success)used.add(token)
+        return Response.json({success,hostname:'localhost',action})
+      }}`,
+    }],
+  }))
+  const staffCtx=await browser.newContext({ignoreHTTPSErrors:true})
+  const guestCtxA=await browser.newContext({ignoreHTTPSErrors:true})
+  const guestCtxB=await browser.newContext({ignoreHTTPSErrors:true})
+  const attackerCtx=await browser.newContext({ignoreHTTPSErrors:true})
+  try {
+    const db=await runtime.getD1Database('DB','queue-candidate-ppr02')
+    for(const migration of readdirSync('migrations').filter(name=>/^\d{4}_.+\.sql$/.test(name)).sort()) {
+      await db.batch(unstable_splitSqlQuery(readFileSync('migrations/'+migration,'utf8')).map(sql=>db.prepare(sql)))
+    }
+    const staffId='staff-r02',staffSessionSecret=randomSecret(),businessId='biz-r02',apptId='appt-r02',legacyKey=randomSecret()
+    const now=Date.now(),today=new Date().toISOString().slice(0,10)
+    const {digest:shaDigest}=await import('../../src/identity/protocol')
+    const setupSql=`INSERT INTO businesses VALUES('${businessId}','synthetic-ppr02','active');
+      INSERT INTO business_profiles VALUES('${businessId}','{"name":"Synthetic Recovery Clinic","timezone":"UTC"}',1,1,0);
+      INSERT INTO branches(business_id,id,display_name) VALUES('${businessId}','main','Main Branch');
+      INSERT OR IGNORE INTO operation_branches(business_id,id,time_zone) VALUES('${businessId}','main','UTC');
+      INSERT INTO users(id,status) VALUES('${staffId}','active');
+      INSERT INTO account_profiles(user_id,login_name,user_handle,created_at,recovery_epoch)
+        VALUES('${staffId}','synthetic-staff-r02','handle-r02',${now},0);
+      INSERT INTO sessions(token_digest,user_id,created_at,expires_at,public_id,auth_at,idle_until,touched_at)
+        VALUES('${await shaDigest(staffSessionSecret)}','${staffId}',${now},${now+86400_000},'sess-r02',${now},${now+3600_000},${now});
+      INSERT INTO roles(business_id,id,name) VALUES('${businessId}','owner','owner');
+      INSERT INTO memberships(business_id,user_id,role_id,status) VALUES('${businessId}','${staffId}','owner','active');
+      INSERT INTO operation_staff(business_id,id,name,designation,bio,skills,specialisations,active) VALUES('${businessId}','prov','Dr R02','','','[]','[]',1);
+      INSERT INTO operation_services(business_id,id,name,description,mode,duration_minutes,before_minutes,after_minutes,
+        price_minor,currency,notice_minutes,advance_minutes,instructions,questions,active)
+        VALUES('${businessId}','svc','Consultation','','appointment',15,0,0,500,'INR',0,2880,'','[]',1);
+      INSERT INTO operation_calendars(business_id,id,scope,branch_id,staff_id,week,overrides,blocked) VALUES
+        ('${businessId}','cal-biz','business',NULL,NULL,'${JSON.stringify([0,1,2,3,4,5,6].map(d=>({weekday:d,startMinute:0,endMinute:1440})))}','[]','[]'),
+        ('${businessId}','cal-main','branch','main',NULL,'${JSON.stringify([0,1,2,3,4,5,6].map(d=>({weekday:d,startMinute:0,endMinute:1440})))}','[]','[]'),
+        ('${businessId}','cal-prov','staff',NULL,'prov','${JSON.stringify([0,1,2,3,4,5,6].map(d=>({weekday:d,startMinute:0,endMinute:1440})))}','[]','[]');
+      INSERT INTO operation_staff_branches VALUES('${businessId}','prov','main');
+      INSERT INTO operation_service_staff VALUES('${businessId}','svc','prov');
+      INSERT INTO operation_service_branches VALUES('${businessId}','svc','main');
+      INSERT INTO queue_lanes(business_id,id,branch_id,name,status,mode,epoch) VALUES('${businessId}','lane-r02','main','Main Lane','open','fcfs','epoch-r02');
+      INSERT INTO appointments(business_id,id,branch_id,service_id,staff_id,starts_at,ends_at,occupied_from,occupied_to,
+        local_day,status,customer_name,contact,notes,answers_json,guest_digest,created_at)
+        VALUES('${businessId}','${apptId}','main','svc','prov',${now+15*60_000},${now+30*60_000},${now+15*60_000},${now+30*60_000},'${today}','confirmed','Guest R02','','','[]','${await shaDigest(legacyKey)}',${now});`
+    await db.batch(unstable_splitSqlQuery(setupSql).map(sql=>db.prepare(sql)))
+    const checkRes=await attackerCtx.request.post(origin+`/api/v2/guest/appointments/${apptId}`,{
+      headers:{Origin:origin,'X-Booking-Key':legacyKey,'Idempotency-Key':crypto.randomUUID()},
+      data:{operation:'check-in'},
+    })
+    expect(checkRes.status()).toBe(200)
+    const {id:entryId}=await checkRes.json() as {id:string}
+
+    // Attach staff session cookie
+    await staffCtx.addCookies([{name:'__Host-queue_candidate_session',value:staffSessionSecret,url:origin,httpOnly:true,secure:true,sameSite:'Strict'}])
+
+    // 1. Baseline: Guest A exchanges original legacyKey cleanly
+    const issueRes=await guestCtxA.request.post(origin+`/api/v2/guest-access/appointment/${apptId}/issue`,{headers:{Origin:origin,'X-Admission-Proof':tIssue1,'X-Booking-Key':legacyKey},data:{}})
+    expect(issueRes.status()).toBe(201)
+    const {exchange:ex1}=await issueRes.json() as {exchange:string}
+    expect((await guestCtxA.request.post(origin+`/api/v2/guest-access/appointment/${apptId}/exchange`,{headers:{Origin:origin,'X-Admission-Proof':tEx1},data:{exchange:ex1}})).status()).toBe(204)
+    expect((await guestCtxA.request.get(origin+`/api/v2/guest-access/appointment/${apptId}`)).status()).toBe(200)
+
+    // Failed recovery check: self-asserted customer_name as verificationNote MUST be rejected (409) leaving session A active
+    const badRec=await staffCtx.request.post(origin+`/api/v2/workspaces/${businessId}/guest-recovery`,{
+      headers:{Origin:origin},
+      data:{kind:'appointment',visitId:apptId,recoveryMode:'lost-device',verificationMethod:'in-person-id',verificationNote:'Guest R02'},
+    })
+    expect(badRec.status()).toBe(409)
+    expect((await guestCtxA.request.get(origin+`/api/v2/guest-access/appointment/${apptId}`)).status()).toBe(200)
+
+    // 2. Lost-device recovery: invalidates old Device A cookie session, succeeds on Device B, preserves legacy continuity
+    const lostRes=await staffCtx.request.post(origin+`/api/v2/workspaces/${businessId}/guest-recovery`,{
+      headers:{Origin:origin},
+      data:{kind:'appointment',visitId:apptId,recoveryMode:'lost-device',verificationMethod:'in-person-id',verificationNote:'Checked government photo ID #101'},
+    })
+    expect(lostRes.status()).toBe(201)
+    const lostBody=await lostRes.json() as {exchange:string;legacyProofRevoked:boolean}
+    expect(lostBody.legacyProofRevoked).toBe(false)
+    expect((await guestCtxA.request.get(origin+`/api/v2/guest-access/appointment/${apptId}`)).status()).toBe(404)
+    expect((await guestCtxB.request.post(origin+`/api/v2/guest-access/appointment/${apptId}/exchange`,{headers:{Origin:origin,'X-Admission-Proof':tExLost},data:{exchange:lostBody.exchange}})).status()).toBe(204)
+    expect((await guestCtxB.request.get(origin+`/api/v2/guest-access/appointment/${apptId}/queue/${entryId}`)).status()).toBe(200)
+    // Legacy endpoint still works after lost-device recovery because original proof wasn't reported compromised
+    expect((await attackerCtx.request.get(origin+`/api/v2/guest/appointments/${apptId}`,{headers:{'X-Booking-Key':legacyKey}})).status()).toBe(200)
+
+    // 3. Compromised-link recovery: permanently blocks original legacyKey everywhere + revokes old session B
+    const compRes=await staffCtx.request.post(origin+`/api/v2/workspaces/${businessId}/guest-recovery`,{
+      headers:{Origin:origin},
+      data:{kind:'appointment',visitId:apptId,recoveryMode:'compromised-link',verificationMethod:'branch-reference-check',verificationNote:'Customer reported forwarded confirmation link'},
+    })
+    expect(compRes.status()).toBe(201)
+    const compBody=await compRes.json() as {exchange:string;legacyProofRevoked:boolean}
+    expect(compBody.legacyProofRevoked).toBe(true)
+    expect((await guestCtxB.request.get(origin+`/api/v2/guest-access/appointment/${apptId}`)).status()).toBe(404)
+
+    // Compromised original key CANNOT call issue, legacy appointment, legacy queue, comms, payment, OR legacy websocket
+    expect((await attackerCtx.request.post(origin+`/api/v2/guest-access/appointment/${apptId}/issue`,{headers:{Origin:origin,'X-Admission-Proof':tIssueBad,'X-Booking-Key':legacyKey},data:{}})).status()).toBe(404)
+    expect((await attackerCtx.request.get(origin+`/api/v2/guest/appointments/${apptId}`,{headers:{'X-Booking-Key':legacyKey}})).status()).toBe(404)
+    expect((await attackerCtx.request.get(origin+`/api/v2/guest/queue/${entryId}`,{headers:{'X-Admission-Proof':tLegacyQueue,'X-Queue-Key':legacyKey}})).status()).toBe(404)
+    expect((await attackerCtx.request.get(origin+`/api/v2/guest/appointments/${apptId}/communications`,{headers:{'X-Booking-Key':legacyKey}})).status()).toBe(404)
+
+    // Verified customer consumes compromised-link recovery exchange -> linked queue + cookie-based device switching still work!
+    expect((await guestCtxB.request.post(origin+`/api/v2/guest-access/appointment/${apptId}/exchange`,{headers:{Origin:origin,'X-Admission-Proof':tExComp},data:{exchange:compBody.exchange}})).status()).toBe(204)
+    expect((await guestCtxB.request.get(origin+`/api/v2/guest-access/appointment/${apptId}/queue/${entryId}`)).status()).toBe(200)
+    const cookieIssue=await guestCtxB.request.post(origin+`/api/v2/guest-access/appointment/${apptId}/issue`,{headers:{Origin:origin,'X-Admission-Proof':tSwitch},data:{}})
+    expect(cookieIssue.status()).toBe(201)
+    const {exchange:switchCode}=await cookieIssue.json() as {exchange:string}
+    expect((await guestCtxA.request.post(origin+`/api/v2/guest-access/appointment/${apptId}/exchange`,{headers:{Origin:origin,'X-Admission-Proof':tExSwitch},data:{exchange:switchCode}})).status()).toBe(204)
+    expect((await guestCtxA.request.get(origin+`/api/v2/guest-access/appointment/${apptId}`)).status()).toBe(200)
+    expect((await guestCtxB.request.get(origin+`/api/v2/guest-access/appointment/${apptId}`)).status()).toBe(404)
+
+    // 4. Full revocation + restoration: blocks active session A completely, then restores fresh exchange WITHOUT reviving legacyKey
+    expect((await staffCtx.request.post(origin+`/api/v2/workspaces/${businessId}/guest-recovery/revoke`,{headers:{Origin:origin},data:{kind:'appointment',visitId:apptId}})).status()).toBe(200)
+    expect((await guestCtxA.request.get(origin+`/api/v2/guest-access/appointment/${apptId}`)).status()).toBe(404)
+    const restRes=await staffCtx.request.post(origin+`/api/v2/workspaces/${businessId}/guest-recovery/restore`,{
+      headers:{Origin:origin},
+      data:{kind:'appointment',visitId:apptId,verificationMethod:'in-person-id',verificationNote:'Verified guest at front desk for restoration'},
+    })
+    expect(restRes.status()).toBe(201)
+    const {exchange:restCode}=await restRes.json() as {exchange:string}
+    expect((await guestCtxA.request.post(origin+`/api/v2/guest-access/appointment/${apptId}/exchange`,{headers:{Origin:origin,'X-Admission-Proof':tExRestore},data:{exchange:restCode}})).status()).toBe(204)
+    expect((await guestCtxA.request.get(origin+`/api/v2/guest-access/appointment/${apptId}`)).status()).toBe(200)
+    // Compromised static key stays permanently blocked even after restoration
+    expect((await attackerCtx.request.get(origin+`/api/v2/guest/appointments/${apptId}`,{headers:{'X-Booking-Key':legacyKey}})).status()).toBe(404)
+  } finally {await Promise.allSettled([staffCtx.close(),guestCtxA.close(),guestCtxB.close(),attackerCtx.close(),runtime.dispose()])}
+})

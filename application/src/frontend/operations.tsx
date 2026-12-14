@@ -8,11 +8,15 @@ import './operations.css'
 interface Versioned { id: string; version: number }
 interface Named extends Versioned { name: string; active: boolean }
 interface Branch extends Named { address: string; contact: string; timeZone: string; isDefault: boolean }
+interface Department extends Named { branchId: string }
+interface StaffLeaveRow { id: string; staffId: string; staffName: string; startsAt: number; endsAt: number; reason: string; status: string }
+interface ServiceCalendarRow { serviceId: string; timeZone: string; weekly: (Window & { weekday: number })[]; overrides: { date: string; windows: Window[] }[] }
 interface Staff extends Named {
   designation: string; bio: string; skills: string[]; specialisations: string[]
   userId: string | null; branchIds: string[]
-  dailyBookingLimit?: number | null; experienceYears?: number | null; availabilityStatus?: 'available' | 'busy' | 'away'
-  photoVisibility?: 'public' | 'private' | null; todayBookings?: number
+  dailyBookingLimit?: number | null; dailyTokenLimit?: number | null; workloadTarget?: number | null
+  experienceYears?: number | null; availabilityStatus?: 'available' | 'busy' | 'away'
+  photoVisibility?: 'public' | 'private' | null; todayBookings?: number; todayTokens?: number
 }
 interface Service extends Named {
   description: string; categoryId: string | null; mode: 'appointment' | 'walk-in' | 'hybrid'
@@ -28,20 +32,23 @@ interface Rule extends Versioned {
   blocked: { start: number; end: number }[]
 }
 interface OperationsView {
-  branches: Branch[]; staff: Staff[]; categories: Named[]; services: Service[]
+  branches: Branch[]; staff: Staff[]; categories: Named[]; services: Service[]; departments?: Department[]
+  serviceCalendars?: ServiceCalendarRow[]; staffLeave?: StaffLeaveRow[]
   members: { userId: string; loginName: string }[]; rules: Rule[]; canManage: boolean
   mediaQuota?: { usedBytes: number; limitBytes: number; blobs: number }
 }
-type Entity = 'branch' | 'staff' | 'service' | 'category'
+type Entity = 'branch' | 'staff' | 'service' | 'category' | 'department'
 type Pane = Entity | 'schedule'
-const entities: Record<Entity, { plural: string; singular: string; data: 'branches' | 'staff' | 'services' | 'categories' }> = {
+const entities: Record<Entity, { plural: string; singular: string; data: 'branches' | 'staff' | 'services' | 'categories' | 'departments' }> = {
   branch: { plural: 'Branches', singular: 'branch', data: 'branches' },
   staff: { plural: 'Staff', singular: 'staff profile', data: 'staff' },
   service: { plural: 'Services', singular: 'service', data: 'services' },
   category: { plural: 'Categories', singular: 'category', data: 'categories' },
+  department: { plural: 'Departments', singular: 'department', data: 'departments' },
 }
 const panes: { id: Pane; name: string }[] = [
   { id: 'branch', name: 'Branches' },
+  { id: 'department', name: 'Departments' },
   { id: 'staff', name: 'Staff' },
   { id: 'service', name: 'Services' },
   { id: 'category', name: 'Categories' },
@@ -93,6 +100,8 @@ function StaffFields({ item, view }: { item?: Staff; view: OperationsView }) {
       </select>
     </Field>
     <NumericField label="Daily booking limit (branch-local day, optional)" name="dailyBookingLimit" min={1} max={1000} required={false} value={item?.dailyBookingLimit ?? undefined} />
+    <NumericField label="Daily token limit across lanes (optional)" name="dailyTokenLimit" min={1} max={1000} required={false} value={item?.dailyTokenLimit ?? undefined} />
+    <NumericField label="Workload target (daily balancing, optional)" name="workloadTarget" min={1} max={200} required={false} value={item?.workloadTarget ?? undefined} />
     <NumericField label="Experience (years, optional)" name="experienceYears" min={0} max={60} required={false} value={item?.experienceYears ?? undefined} />
     <Field label="Live availability status">
       <select className="ui-input" name="availabilityStatus" defaultValue={item?.availabilityStatus ?? 'available'}>
@@ -162,9 +171,12 @@ function readForm(kind: Entity, form: FormData) {
     skills: strings('skills', ','), specialisations: strings('specialisations', ','),
     userId: string('userId') || null, branchIds: ids('branchIds'),
     dailyBookingLimit: string('dailyBookingLimit') ? Number(string('dailyBookingLimit')) : null,
+    dailyTokenLimit: string('dailyTokenLimit') ? Number(string('dailyTokenLimit')) : null,
+    workloadTarget: string('workloadTarget') ? Number(string('workloadTarget')) : null,
     experienceYears: string('experienceYears') ? Number(string('experienceYears')) : null,
     availabilityStatus: string('availabilityStatus') || 'available',
   }
+  if (kind === 'department') return { ...shared, branchId: string('branchId') }
   if (kind === 'service') return {
     ...shared, description: string('description'), categoryId: string('categoryId') || null, mode: string('mode'),
     durationMinutes: Number(string('durationMinutes')), beforeMinutes: Number(string('beforeMinutes')),
@@ -283,7 +295,7 @@ function EntityPane({ businessId, kind, view, busy, save, reload }: {
   const [status, setStatus] = useState('all')
   const [editing, setEditing] = useState<string>()
   const [creating, setCreating] = useState(false)
-  const entries = view[data]
+  const entries = view[data] ?? []
   const editable = entries.find(item => item.id === editing)
   const filtered = entries.filter(item =>
     (item.name + ' ' + itemDetails(kind, item, view)).toLowerCase().includes(search.trim().toLowerCase()) &&
@@ -327,9 +339,15 @@ function EntityPane({ businessId, kind, view, busy, save, reload }: {
       <h3 id="ops-edit-heading" className="phase-section-heading">{creating ? 'Add ' + singular : 'Edit ' + editable?.name}</h3>
       <form className="operations-form" key={editable ? editable.id + '-' + editable.version : 'new'} onSubmit={event => void submit(event)}>
         <div className="operations-grid">
-          <Input id="ops-record-name" label={kind === 'staff' ? 'Staff name' : kind === 'branch' ? 'Branch name' : kind === 'service' ? 'Service name' : 'Category name'}
+          <Input id="ops-record-name" label={kind === 'staff' ? 'Staff name' : kind === 'branch' ? 'Branch name' : kind === 'service' ? 'Service name' : kind === 'department' ? 'Department name' : 'Category name'}
             name="name" required maxLength={80} defaultValue={editable?.name} />
           <label className="operations-choice"><input name="active" type="checkbox" defaultChecked={editable?.active ?? true} />Active</label>
+          {kind === 'department' && <Field label="Branch">
+            <select className="ui-input" name="branchId" required defaultValue={(editable as Department | undefined)?.branchId ?? view.branches[0]?.id ?? ''}>
+              <option value="">Choose a branch</option>
+              {view.branches.filter(b => b.active).map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
+            </select>
+          </Field>}
           {kind === 'branch' && <BranchFields item={editable as Branch | undefined}
             defaultZone={view.branches.find(branch => branch.isDefault)?.timeZone ?? 'UTC'} />}
           {kind === 'staff' && <StaffFields item={editable as Staff | undefined} view={view} />}
@@ -604,6 +622,143 @@ function AvailabilityPreview({ path, view }: { path: string; view: OperationsVie
   </section>
 }
 
+function ServiceCalendarPanel({ businessId, view, busy, reload }: {
+  businessId: string; view: OperationsView; busy: boolean; reload: () => void
+}) {
+  const services = view.services.filter(s => s.active)
+  const [serviceId, setServiceId] = useState(services[0]?.id ?? '')
+  const existing = view.serviceCalendars?.find(c => c.serviceId === serviceId)
+  const [timeZone, setTimeZone] = useState(existing?.timeZone ?? view.branches[0]?.timeZone ?? 'UTC')
+  const [week, setWeek] = useState<WeekEntry[]>(() => existing?.weekly.map(w => ({ ...editableWindow(w), weekday: String(w.weekday) })) ?? [])
+  const [status, setStatus] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  function selectService(id: string) {
+    setServiceId(id)
+    const next = view.serviceCalendars?.find(c => c.serviceId === id)
+    setTimeZone(next?.timeZone ?? view.branches[0]?.timeZone ?? 'UTC')
+    setWeek(next?.weekly.map(w => ({ ...editableWindow(w), weekday: String(w.weekday) })) ?? [])
+    setStatus('')
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!serviceId || busy || saving) return
+    setSaving(true); setStatus('')
+    try {
+      await write('/workspaces/' + encodeURIComponent(businessId) + '/services/' + encodeURIComponent(serviceId) + '/calendar', {
+        timeZone: timeZone.trim() || 'UTC',
+        week: week.map(row => ({ ...buildWindow(row), weekday: Number(row.weekday) })),
+        overrides: existing?.overrides ?? [],
+      }, 'POST')
+      setStatus('Service availability calendar saved.')
+      reload()
+    } catch (error) {
+      setStatus(describeError(error))
+    } finally { setSaving(false) }
+  }
+
+  if (!services.length) return null
+  return <section className="panel" aria-labelledby="ops-service-cal-heading">
+    <h3 id="ops-service-cal-heading" className="phase-section-heading">Service availability schedules</h3>
+    <div className="operations-filters">
+      <Field label="Service schedule"><select className="ui-input" value={serviceId} onChange={e => selectService(e.target.value)}>
+        {services.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+      </select></Field>
+      <Field label="Timezone"><input className="ui-input" value={timeZone} onChange={e => setTimeZone(e.target.value)} maxLength={64} /></Field>
+    </div>
+    {view.canManage ? <form className="operations-form mt-3" onSubmit={e => void submit(e)}>
+      <fieldset className="operations-fieldset" disabled={busy || saving}>
+        <legend>Service weekly hours</legend>
+        {week.map((row, index) => {
+          const update = (v: Partial<WeekEntry>) => setWeek(rows => rows.map(r => r.key === row.key ? { ...r, ...v } : r))
+          return <div className="operations-rule" key={row.key}>
+            <Field label="Day"><select className="ui-input" value={row.weekday} onChange={e => update({ weekday: e.target.value })}>
+              {days.map((d, val) => <option key={d} value={val}>{d}</option>)}
+            </select></Field>
+            <TimeFields row={row} onChange={update} />
+            <Button type="button" aria-label={'Remove service interval ' + (index + 1)}
+              onClick={() => setWeek(rows => rows.filter(r => r.key !== row.key))}>Remove</Button>
+          </div>
+        })}
+        <Button type="button" onClick={() => setWeek(rows => [...rows, { ...editableWindow(), weekday: '1' }])}>Add service interval</Button>
+      </fieldset>
+      {status && <p role="status" className="operations-status">{status}</p>}
+      <Button className="operations-primary" disabled={busy || saving}>{saving ? 'Saving…' : 'Save service calendar'}</Button>
+    </form> : <p className="muted mt-2">{existing?.weekly.length ? existing.weekly.map(w => `${days[w.weekday]} ${splitClock(w.startMinute)}–${splitClock(w.endMinute)}`).join(', ') : 'Uses branch and staff hours.'}</p>}
+  </section>
+}
+
+function StaffLeavePanel({ businessId, view, busy, reload }: {
+  businessId: string; view: OperationsView; busy: boolean; reload: () => void
+}) {
+  const activeStaff = view.staff.filter(s => s.active)
+  const [staffId, setStaffId] = useState(activeStaff[0]?.id ?? '')
+  const [startsAt, setStartsAt] = useState('')
+  const [endsAt, setEndsAt] = useState('')
+  const [reason, setReason] = useState('')
+  const [status, setStatus] = useState('')
+  const [saving, setSaving] = useState(false)
+  const leaves = view.staffLeave ?? []
+
+  async function requestLeave(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!staffId || busy || saving) return
+    const start = Date.parse(startsAt + 'Z')
+    const end = Date.parse(endsAt + 'Z')
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+      setStatus('Enter valid leave start and end times (UTC).')
+      return
+    }
+    setSaving(true); setStatus('')
+    try {
+      await write('/workspaces/' + encodeURIComponent(businessId) + '/staff/' + encodeURIComponent(staffId) + '/leave', {
+        startsAt: start, endsAt: end, reason: reason.trim(),
+      }, 'POST')
+      setStartsAt(''); setEndsAt(''); setReason('')
+      setStatus('Leave request recorded.')
+      reload()
+    } catch (error) {
+      setStatus(describeError(error))
+    } finally { setSaving(false) }
+  }
+
+  async function decide(leaveId: string, decision: 'approved' | 'rejected') {
+    if (busy || saving) return
+    setSaving(true); setStatus('')
+    try {
+      await write('/workspaces/' + encodeURIComponent(businessId) + '/staff/leave/' + encodeURIComponent(leaveId) + '/decide', { status: decision }, 'POST')
+      setStatus(`Leave request ${decision}.`)
+      reload()
+    } catch (error) {
+      setStatus(describeError(error))
+    } finally { setSaving(false) }
+  }
+
+  return <section className="panel" aria-labelledby="ops-leave-heading">
+    <h3 id="ops-leave-heading" className="phase-section-heading">Staff leave requests</h3>
+    {activeStaff.length > 0 && <form className="operations-form mt-2" onSubmit={e => void requestLeave(e)}>
+      <div className="operations-grid">
+        <Field label="Staff member"><select className="ui-input" value={staffId} onChange={e => setStaffId(e.target.value)} required>
+          {activeStaff.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+        </select></Field>
+        <Field label="Leave starts (UTC)"><input className="ui-input" type="datetime-local" value={startsAt} onChange={e => setStartsAt(e.target.value)} required /></Field>
+        <Field label="Leave ends (UTC)"><input className="ui-input" type="datetime-local" value={endsAt} onChange={e => setEndsAt(e.target.value)} required /></Field>
+        <Field label="Leave reason"><input className="ui-input" value={reason} onChange={e => setReason(e.target.value)} maxLength={200} required minLength={3} /></Field>
+      </div>
+      {status && <p role="status" className="operations-status">{status}</p>}
+      <Button className="operations-primary" disabled={busy || saving}>{saving ? 'Submitting…' : 'Submit leave request'}</Button>
+    </form>}
+    {leaves.length > 0 && <ul className="phase-rows mt-3">{leaves.map(l => <li key={l.id}>
+      <span><strong>{l.staffName}</strong> · {new Date(l.startsAt).toISOString().slice(0, 16)}–{new Date(l.endsAt).toISOString().slice(0, 16)} · {l.reason} · <em>{l.status}</em></span>
+      {view.canManage && l.status === 'pending' && <span className="operations-actions">
+        <Button type="button" disabled={busy || saving} onClick={() => void decide(l.id, 'approved')}>Approve</Button>
+        <Button type="button" disabled={busy || saving} onClick={() => void decide(l.id, 'rejected')}>Reject</Button>
+      </span>}
+    </li>)}</ul>}
+  </section>
+}
+
 export function Operations({ id }: { id: string }) {
   const [pane, setPane] = useState<Pane>('branch')
   const [snapshot, setSnapshot] = useState<{ id: string; data: OperationsView }>()
@@ -669,6 +824,8 @@ export function Operations({ id }: { id: string }) {
     {feedback && <p className="operations-status" role="status">{feedback}</p>}
     {view && (pane === 'schedule' ? <>
       <SchedulePane view={view} busy={busy} save={save} />
+      <ServiceCalendarPanel businessId={id} view={view} busy={busy} reload={() => setRevision(v => v + 1)} />
+      <StaffLeavePanel businessId={id} view={view} busy={busy} reload={() => setRevision(v => v + 1)} />
       <AvailabilityPreview key={id} path={path} view={view} />
     </> :
       <EntityPane key={pane} businessId={id} kind={pane} view={view} busy={busy} save={save} reload={() => setRevision(v => v + 1)} />)}

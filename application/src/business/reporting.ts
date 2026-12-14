@@ -1,6 +1,7 @@
 import { isCivilDate } from '../domain/availability'
 import { csvDocument } from '../domain/csv'
 import { meanWaitingCount, waitingTransitionLimit, type WaitingTransition } from '../domain/queue-metrics'
+import { pdfReport } from '../domain/pdf'
 import { xlsxWorkbook } from '../domain/xlsx'
 import { and, type Session } from '../identity/authority'
 import { Rejected } from '../identity/protocol'
@@ -39,6 +40,11 @@ export async function operationalReport(store:Store,business:string,session:Sess
     business,start,end,...scope.values,...filters.map(item=>item.value))
   const a=where('a'),e=where('e'),v=where('v')
   const observationStart=Date.parse(start), observationEnd=Math.min(Date.now(),Date.parse(end)+day)
+  const windowDays = Math.max(1, span + 1)
+  const prevEndMs = Date.parse(start) - day
+  const prevStartMs = Date.parse(start) - windowDays * day
+  const prevStart = new Date(prevStartMs).toISOString().slice(0, 10)
+  const prevEnd = new Date(prevEndMs).toISOString().slice(0, 10)
   const q=(sql:string,scopeQuery:Query)=>query(sql.replace('@WHERE',scopeQuery.text),...scopeQuery.values)
   const results=await store.batch([
     q('SELECT a.local_day AS day,a.status,count(*) AS total FROM appointments a WHERE @WHERE GROUP BY a.local_day,a.status ORDER BY a.local_day',a),
@@ -92,6 +98,25 @@ export async function operationalReport(store:Store,business:string,session:Sess
       FROM crm_visit_links l JOIN crm_operational_visits v ON v.business_id=l.business_id AND v.kind=l.kind AND v.visit_id=l.visit_id
       LEFT JOIN crm_active_merges m ON m.business_id=l.business_id AND m.source_id=l.customer_id
       WHERE v.status='completed' AND @WHERE GROUP BY cid LIMIT 1000`,v),
+    query(`SELECT count(DISTINCT prev.cid) AS priorCustomers,
+      count(DISTINCT CASE WHEN cur.cid IS NOT NULL THEN prev.cid END) AS retainedCustomers
+      FROM (
+        SELECT coalesce(m.target_id,l.customer_id) AS cid FROM crm_visit_links l
+        JOIN crm_operational_visits v ON v.business_id=l.business_id AND v.kind=l.kind AND v.visit_id=l.visit_id
+        LEFT JOIN crm_active_merges m ON m.business_id=l.business_id AND m.source_id=l.customer_id
+        WHERE v.business_id=? AND v.status='completed' AND v.local_day BETWEEN ? AND ? AND ${scope.text}
+      ) prev
+      LEFT JOIN (
+        SELECT DISTINCT coalesce(m.target_id,l.customer_id) AS cid FROM crm_visit_links l
+        JOIN crm_operational_visits v ON v.business_id=l.business_id AND v.kind=l.kind AND v.visit_id=l.visit_id
+        LEFT JOIN crm_active_merges m ON m.business_id=l.business_id AND m.source_id=l.customer_id
+        WHERE v.business_id=? AND v.status='completed' AND v.local_day BETWEEN ? AND ? AND ${scope.text}
+      ) cur ON cur.cid=prev.cid`, business, prevStart, prevEnd, ...scope.values, business, start, end, ...scope.values),
+    q(`SELECT a.starts_at AS at,b.time_zone AS zone FROM appointments a
+      JOIN operation_branches b ON b.business_id=a.business_id AND b.id=a.branch_id
+      WHERE @WHERE AND a.status<>'cancelled' AND NOT EXISTS(
+        SELECT 1 FROM queue_entries qe WHERE qe.business_id=a.business_id AND qe.appointment_id=a.id
+      ) LIMIT 4001`, a),
   ])
   const rows=<T>(index:number)=>results[index]?.results as T[] ?? []
   const queues=rows<QueueMetric & {started:number;finished:number}>(1)
@@ -100,6 +125,7 @@ export async function operationalReport(store:Store,business:string,session:Sess
   const divide=(total:number,count:number)=>count ? total/count/60_000 : null
   const history=rows<RepeatMetric>(5)[0]
   const arrivals=rows<Arrival>(4)
+  const unqueuedAppts=rows<{at:number;zone:string}>(19)
   const formats=new Map<string,Intl.DateTimeFormat>(), counts=new Map<string,number>(), waitAccum=new Map<string,{totalMs:number;count:number}>()
   if(arrivals.length<=4000)for(const arrival of arrivals) {
     let format=formats.get(arrival.zone)
@@ -114,7 +140,17 @@ export async function operationalReport(store:Store,business:string,session:Sess
       waitAccum.set(hour, { totalMs: prev.totalMs + arrival.waitMs, count: prev.count + 1 })
     }
   }
-  const hours:HourMetric[]=[...counts].map(([hour,total])=>({hour,total})).sort((a,b)=>b.total-a.total || a.hour.localeCompare(b.hour))
+  const combinedCounts = new Map(counts)
+  if(unqueuedAppts.length<=4000)for(const appt of unqueuedAppts) {
+    let format=formats.get(appt.zone)
+    if(!format) {
+      format=new Intl.DateTimeFormat('en-GB',{timeZone:appt.zone,hour:'2-digit',hourCycle:'h23'})
+      formats.set(appt.zone,format)
+    }
+    const hour=format.format(appt.at)
+    combinedCounts.set(hour,(combinedCounts.get(hour) ?? 0)+1)
+  }
+  const hours:HourMetric[]=[...combinedCounts].map(([hour,total])=>({hour,total})).sort((a,b)=>b.total-a.total || a.hour.localeCompare(b.hour))
   const peakWaitingHours = [...counts].map(([hour, count]) => {
     const w = waitAccum.get(hour)
     return { hour, count, avgWaitMinutes: w && w.count ? Math.round((w.totalMs / w.count / 60_000) * 10) / 10 : null }
@@ -152,6 +188,10 @@ export async function operationalReport(store:Store,business:string,session:Sess
     fourPlus: customerCo.filter(c => c.visits >= 4).length,
   }
   const newCustomers = customerCo.filter(c => c.visits === 1 && c.firstDay >= start && c.firstDay <= end).length
+  const retRow = rows<{ priorCustomers: number; retainedCustomers: number }>(18)[0]
+  const priorCustomers = retRow?.priorCustomers ?? 0
+  const retainedCustomers = retRow?.retainedCustomers ?? 0
+  const retentionRatePct = priorCustomers ? Math.round((retainedCustomers / priorCustomers) * 1000) / 10 : null
 
   let revenue: { totalNetMinor: number; daily: { day: string; netMinor: number }[]; monthly: { month: string; netMinor: number }[]; currency: string } | null = null
   const finGuard = financeGuard(session, business, 'report.read', query('o.branch_id'))
@@ -207,6 +247,7 @@ export async function operationalReport(store:Store,business:string,session:Sess
       repeatRatePct: linked ? Math.round((repeat / linked) * 1000) / 10 : null,
       newCustomers,
       frequencyBuckets,
+      retention: { priorWindow: `${prevStart}..${prevEnd}`, priorCustomers, retainedCustomers, retentionRatePct },
     },
     branches:rows<GroupMetric>(10),
     visitTrends:rows<{day:string;customers:number;visits:number}>(11),
@@ -222,7 +263,7 @@ export async function exportOperationalReport(
   business: string,
   session: Session,
   params: URLSearchParams,
-  format: 'csv' | 'xlsx',
+  format: 'csv' | 'xlsx' | 'pdf',
 ) {
   const data = await operationalReport(store, business, session, params)
   const summaryRows = [
@@ -237,6 +278,7 @@ export async function exportOperationalReport(
     ['Linked customers', data.customers.linked],
     ['Repeat customers', data.customers.repeat],
     ['Repeat rate (%)', data.customers.repeatRatePct ?? 'N/A'],
+    ['Cross-period retention (%)', data.customers.retention?.retentionRatePct ?? 'N/A'],
     ['Revenue net (INR paise)', data.revenue?.totalNetMinor ?? 'Restricted'],
   ]
   const staffRows = [
@@ -255,6 +297,16 @@ export async function exportOperationalReport(
     ['Day', 'Status', 'Total'],
     ...data.appointments.map(row => [row.day, row.status, row.total]),
   ]
+  if (format === 'pdf') {
+    const bytes = pdfReport('Operational Report', new Date().toISOString(), [
+      { title: 'Summary', lines: summaryRows.slice(1).map(r => `${r[0]}: ${r[1]}`) },
+      { title: 'Staff Utilisation', lines: staffRows.slice(1).map(r => `${r[1]}: booked ${r[2]}m, served ${r[3]}m, entries ${r[4]}, completed ${r[5]}`) },
+      { title: 'Peak Hours', lines: data.hours.slice(0, 10).map(h => `${h.hour}:00 -> ${h.total} visits`) },
+      { title: 'Services', lines: serviceRows.slice(1).map(r => `${r[1]}: total ${r[2]}, completed ${r[3]}, avg ${r[4]}m`) },
+      { title: 'Branches', lines: branchRows.slice(1).map(r => `${r[1]}: total ${r[2]}, completed ${r[3]}, avg ${r[4]}m`) },
+    ])
+    return { contentType: 'application/pdf', filename: 'operational-report.pdf', body: bytes }
+  }
   if (format === 'xlsx') {
     const bytes = xlsxWorkbook([
       { name: 'Summary', rows: summaryRows },

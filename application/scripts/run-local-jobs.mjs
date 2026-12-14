@@ -14,7 +14,7 @@ if (!persistTo || acknowledgement !== '--synthetic-local' || (mode && mode !== '
 
 const storage = resolve(persistTo, 'v3')
 if (!statSync(storage).isDirectory()) throw new Error('Run local migrations in this disposable directory first')
-const proxy = await getPlatformProxy({ configPath: 'wrangler.local.jsonc', persist: { path: storage } })
+const proxy = await getPlatformProxy({ configPath: 'wrangler.scheduler.jsonc', persist: { path: storage } })
 const vite = await createServer({ configFile: false, server: { middlewareMode: true }, appType: 'custom' })
 const shutdown = new AbortController()
 const stop = () => shutdown.abort()

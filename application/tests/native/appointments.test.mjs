@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { fork } from 'node:child_process'
+import { fork, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -408,4 +408,49 @@ test('LR-R01: enforces linked visit credential-family revocation, trigger immuta
   ])
   assert.equal(concurrent.filter(r => r.ok && r.rows.length === 1).length, 1)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+})
+
+test('Phase 14: deterministic synthetic evaluation fixture seeds, resets and passes quarantined v44 backup/restore', t => {
+  const migrationsAll = readdirSync(directory).filter(name => /^\d{4}_[a-z0-9_]+\.sql$/.test(name)).sort()
+  const parent = resolve(tmpdir())
+  const dir = mkdtempSync(join(parent, 'queue-eval-seed-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const sourceFile = join(dir, 'eval-source.sqlite')
+  const backupFile = join(dir, 'eval-backup.sqlite')
+  const restoredFile = join(dir, 'eval-restored.sqlite')
+  const manifestFile = join(dir, 'eval-manifest.json')
+  const db = new DatabaseSync(sourceFile)
+  try {
+    db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL')
+    db.exec('BEGIN; ' + migrationsAll.map(name => readFileSync(new URL(name, directory), 'utf8')).join('\n') + '\nCOMMIT;')
+  } finally { db.close() }
+
+  const seedRun = spawnSync(process.execPath, ['scripts/seed-evaluation-fixture.mjs', sourceFile, '--confirm-synthetic-only'], {
+    encoding: 'utf8',
+  })
+  assert.equal(seedRun.status, 0, seedRun.stderr)
+  assert.equal(JSON.parse(seedRun.stdout.trim()).seeded, 'synthetic-eval-studio')
+
+  const resetRun = spawnSync(process.execPath, ['scripts/seed-evaluation-fixture.mjs', sourceFile, '--confirm-synthetic-only', '--recreate'], {
+    encoding: 'utf8',
+  })
+  assert.equal(resetRun.status, 0, resetRun.stderr)
+  assert.equal(JSON.parse(resetRun.stdout.trim()).recreated, true)
+
+  const restoreRun = spawnSync(process.execPath, ['scripts/backup-restore.mjs', sourceFile, backupFile, restoredFile, manifestFile], {
+    encoding: 'utf8',
+  })
+  assert.equal(restoreRun.status, 0, restoreRun.stderr)
+  const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'))
+  assert.equal(manifest.integrity, 'ok')
+  assert.equal(manifest.quarantined, true)
+  assert.equal(manifest.epochRotated, true)
+  assert.equal(manifest.sourceVersion, 44)
+  assert.equal(manifest.targetVersion, 44)
+
+  const checkDb = new DatabaseSync(restoredFile)
+  try {
+    assert.deepEqual(checkDb.prepare('PRAGMA foreign_key_check').all(), [])
+    assert.equal(checkDb.prepare('SELECT id FROM restore_quarantine WHERE id=1').get().id, 1)
+  } finally { checkDb.close() }
 })

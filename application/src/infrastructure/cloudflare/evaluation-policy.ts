@@ -5,6 +5,7 @@ import { digest, randomSecret, validSecret } from '../../identity/protocol'
 import { query, Store } from '../../persistence/d1/store'
 import { runLocalScheduler, systemJobCapabilities } from '../../business/local-system-jobs'
 import type { QueueInvalidationRoom } from './queue-room'
+import type { ExternalAccess } from './evaluation-external-access'
 
 export type EvaluationRole = 'operator' | 'tester' | 'customer'
 
@@ -22,6 +23,9 @@ export interface EvaluationBindings {
   TURNSTILE_SITE_KEY?: string
   TURNSTILE_SECRET_KEY?: string
   EVALUATION_ACCESS_SECRET?: string
+  EVALUATION_EXTERNAL_ACCESS?: string
+  EVALUATION_ACCESS_ISSUER?: string
+  EVALUATION_ACCESS_AUDIENCE?: string
   EVALUATION_BOOTSTRAP_DIGEST?: string
   EVALUATION_BOOTSTRAP_EXPIRES_AT?: string
   DB: D1Database
@@ -39,12 +43,14 @@ export interface EvaluationPolicy {
   turnstileSiteKey: string
   turnstileSecret: string
   accessSecret: string
+  externalAccess?: ExternalAccess
   bootstrapDigest?: string
   bootstrapExpiresAt?: number
 }
 
 export interface EvaluationGateSession {
   sessionId: string
+  generation: number
   role: EvaluationRole
   label: string
   expiresAt: number
@@ -130,6 +136,19 @@ export function parseEvaluationConfig(env: Partial<EvaluationBindings>): Evaluat
     throw new EvaluationPolicyError(503, 'evaluation_access_secret_invalid')
   }
 
+  let externalAccess: ExternalAccess | undefined
+  if (env.EVALUATION_EXTERNAL_ACCESS !== undefined ||
+      env.EVALUATION_ACCESS_ISSUER !== undefined || env.EVALUATION_ACCESS_AUDIENCE !== undefined) {
+    const issuer = env.EVALUATION_ACCESS_ISSUER ?? ''
+    const audience = env.EVALUATION_ACCESS_AUDIENCE ?? ''
+    if (env.EVALUATION_EXTERNAL_ACCESS !== 'required' ||
+        !/^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com$/.test(issuer) ||
+        !/^[a-f0-9]{64}$/.test(audience)) {
+      throw new EvaluationPolicyError(503, 'evaluation_external_access_invalid')
+    }
+    externalAccess = { issuer, audience }
+  }
+
   let roomSocketRateLimit: number | undefined
   if (env.EVALUATION_WS_ROOM_RATE_LIMIT !== undefined && env.EVALUATION_WS_ROOM_RATE_LIMIT !== '') {
     const parsed = Number(env.EVALUATION_WS_ROOM_RATE_LIMIT)
@@ -169,6 +188,7 @@ export function parseEvaluationConfig(env: Partial<EvaluationBindings>): Evaluat
     turnstileSiteKey,
     turnstileSecret,
     accessSecret,
+    externalAccess,
     bootstrapDigest,
     bootstrapExpiresAt,
   })
@@ -211,8 +231,11 @@ export async function readEvaluationGateSession(
   const [tokenDigest, accessDigest] = await Promise.all([digest(rawToken), digest(policy.accessSecret)])
   const now = clock()
   const row = await db.prepare(
-    `SELECT s.session_id AS sessionId, s.role AS role, s.label AS label, s.expires_at AS expiresAt
+    `SELECT s.session_id AS sessionId, s.role AS role, s.label AS label, s.expires_at AS expiresAt,
+            s.activation_generation AS generation
      FROM evaluation_sessions s
+     JOIN evaluation_activation a ON a.singleton=1 AND a.suspended=0
+       AND a.generation=s.activation_generation AND a.access_secret_digest=s.access_secret_digest
      WHERE s.token_digest = ?
        AND s.revoked_at IS NULL
        AND s.expires_at > ?
@@ -234,76 +257,77 @@ export async function openEvaluationGateSession(
   const ttlMs = Math.max(60_000, Math.min(MAX_EVALUATION_SESSION_TTL_MS, Math.trunc(sessionTtlMs)))
   const accessDigest = await digest(policy.accessSecret)
 
-  let role: EvaluationRole | undefined
-  let label: string | undefined
-  let invitationId: string | null = null
-
-  if (await verifyMaintainerAccessHeader(request, policy)) {
-    role = 'operator'
-    label = 'Maintainer operator'
-  } else {
-    const bodyCode = typeof body === 'object' && body !== null && 'code' in body && typeof body.code === 'string'
-      ? body.code.trim()
-      : ''
-    const inviteCode = bodyCode || (request.headers.get('X-Evaluation-Invite') ?? '').trim()
-    if (inviteCode.length < 16 || inviteCode.length > 128 || /[\p{Cc}\p{Cf}\s]/u.test(inviteCode)) {
-      throw new EvaluationPolicyError(403, 'evaluation_access_required')
-    }
-    const codeDigest = await digest(inviteCode)
-    const redeemed = await store.batch([
-      query(
-        `UPDATE evaluation_invitations
-         SET uses_count = uses_count + 1
-         WHERE code_digest = ?
-           AND revoked_at IS NULL
-           AND expires_at > ?
-           AND access_secret_digest = ?
-           AND uses_count < max_uses
-           AND NOT EXISTS(SELECT 1 FROM restore_quarantine WHERE id = 1)
-         RETURNING id, audience, label`,
-        codeDigest, now, accessDigest,
-      ),
-    ])
-    const row = redeemed[0]?.results[0] as { id: string; audience: EvaluationRole; label: string } | undefined
-    if (!row) {
-      throw new EvaluationPolicyError(403, 'evaluation_access_required')
-    }
-    role = row.audience
-    label = row.label
-    invitationId = row.id
+  const maintainer = await verifyMaintainerAccessHeader(request, policy)
+  const bodyCode = typeof body === 'object' && body !== null && 'code' in body && typeof body.code === 'string'
+    ? body.code.trim()
+    : ''
+  const inviteCode = bodyCode || (request.headers.get('X-Evaluation-Invite') ?? '').trim()
+  if (!maintainer &&
+      (inviteCode.length < 16 || inviteCode.length > 128 || /[\p{Cc}\p{Cf}\s]/u.test(inviteCode))) {
+    throw new EvaluationPolicyError(403, 'evaluation_access_required')
   }
 
   const token = randomSecret(32)
   const tokenDigest = await digest(token)
   const sessionId = crypto.randomUUID()
   const expiresAt = now + ttlMs
-  const outcomes = await store.batch([
-    query(
-      `INSERT INTO evaluation_sessions(
-         token_digest, session_id, invitation_id, role, label, access_secret_digest, created_at, expires_at, revoked_at
-       )
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL
-       WHERE NOT EXISTS(SELECT 1 FROM restore_quarantine WHERE id = 1)`,
-      tokenDigest, sessionId, invitationId, role, label, accessDigest, now, expiresAt,
-    ),
-  ])
-  if (outcomes[0]?.meta.changes !== 1) {
-    throw new EvaluationPolicyError(503, 'restore_quarantined')
-  }
-  return { token, sessionId, role, label, expiresAt, maxAgeSeconds: Math.floor(ttlMs / 1000) }
+  const insert = `INSERT INTO evaluation_sessions(
+    token_digest, session_id, invitation_id, role, label, access_secret_digest, created_at, expires_at,
+    activation_generation
+  )`
+  const active = `a.singleton=1 AND a.suspended=0 AND a.access_secret_digest=?
+    AND NOT EXISTS(SELECT 1 FROM restore_quarantine)`
+  const returning = ` RETURNING role, label, activation_generation AS generation`
+  const statements = maintainer
+    ? [
+        initialiseActivation(accessDigest),
+        query(`${insert}
+          SELECT ?,?,NULL,'operator','Maintainer operator',a.access_secret_digest,?,?,a.generation
+          FROM evaluation_activation a WHERE ${active}${returning}`,
+        tokenDigest, sessionId, now, expiresAt, accessDigest),
+      ]
+    : [query(`${insert}
+        SELECT ?,?,i.id,i.audience,i.label,a.access_secret_digest,?,?,a.generation
+        FROM evaluation_invitations i JOIN evaluation_activation a
+          ON a.generation=i.activation_generation AND a.access_secret_digest=i.access_secret_digest
+        WHERE i.code_digest=? AND i.revoked_at IS NULL AND i.expires_at>max(?,${DB_NOW})
+          AND i.uses_count<i.max_uses AND ${active}${returning}`,
+      tokenDigest, sessionId, now, expiresAt, await digest(inviteCode), now, accessDigest)]
+  // D1 commits the guarded insert and the invitation accounting trigger as one
+  // write. A losing or rolled-back insert cannot consume an invitation.
+  const outcomes = await store.batch(statements)
+  const row = outcomes.at(-1)?.results[0] as Pick<EvaluationGateSession, 'role' | 'label' | 'generation'> | undefined
+  if (!row) throw new EvaluationPolicyError(403, 'evaluation_access_required')
+  return { ...row, token, sessionId, expiresAt, maxAgeSeconds: Math.floor(ttlMs / 1000) }
+}
+
+function initialiseActivation(accessDigest: string, suspended = 0) {
+  return query(`INSERT INTO evaluation_activation(singleton,generation,access_secret_digest,suspended)
+    SELECT 1,1,?,? WHERE NOT EXISTS(SELECT 1 FROM restore_quarantine)
+    ON CONFLICT(singleton) DO NOTHING`, accessDigest, suspended)
+}
+
+function gateWriteGuard(gate: EvaluationGateSession) {
+  return query(`EXISTS(SELECT 1 FROM evaluation_sessions s JOIN evaluation_activation a
+    ON a.singleton=1 AND a.suspended=0 AND a.generation=s.activation_generation
+    AND a.access_secret_digest=s.access_secret_digest
+    WHERE s.session_id=? AND s.activation_generation=? AND s.revoked_at IS NULL AND s.expires_at>${DB_NOW})`,
+  gate.sessionId, gate.generation)
 }
 
 export async function revokeCurrentEvaluationSession(
   store: Store,
   request: Request,
   clock: () => number = Date.now,
-): Promise<void> {
+): Promise<string | undefined> {
   const rawToken = readCookieValue(request.headers.get('Cookie'), EVALUATION_GATE_COOKIE)
   if (!validSecret(rawToken)) return
   const tokenDigest = await digest(rawToken)
-  await store.batch([
-    query('UPDATE evaluation_sessions SET revoked_at=? WHERE token_digest=? AND revoked_at IS NULL', clock(), tokenDigest),
+  const [outcome] = await store.batch([
+    query(`UPDATE evaluation_sessions SET revoked_at=? WHERE token_digest=? AND revoked_at IS NULL
+      RETURNING session_id AS sessionId`, clock(), tokenDigest),
   ])
+  return (outcome?.results[0] as { sessionId: string } | undefined)?.sessionId
 }
 
 export async function createEvaluationInvitation(
@@ -312,6 +336,7 @@ export async function createEvaluationInvitation(
   createdBy: string | null,
   input: unknown,
   clock: () => number = Date.now,
+  gate?: EvaluationGateSession,
 ) {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
     throw new EvaluationPolicyError(400, 'invalid_evaluation_invitation')
@@ -336,17 +361,21 @@ export async function createEvaluationInvitation(
   const id = crypto.randomUUID()
   const code = randomSecret(24)
   const [codeDigest, accessDigest] = await Promise.all([digest(code), digest(policy.accessSecret)])
+  const guard = gate ? gateWriteGuard(gate) : query('1')
   const inserted = await store.batch([
+    ...(!gate ? [initialiseActivation(accessDigest)] : []),
     query(
       `INSERT INTO evaluation_invitations(
-         id, code_digest, audience, label, access_secret_digest, created_by, created_at, expires_at, max_uses, uses_count, revoked_at
+         id, code_digest, audience, label, access_secret_digest, created_by, created_at, expires_at,
+         max_uses, activation_generation
        )
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL
-       WHERE NOT EXISTS(SELECT 1 FROM restore_quarantine WHERE id = 1)`,
-      id, codeDigest, audience, rawLabel, accessDigest, createdBy, now, expiresAt, maxUses,
+       SELECT ?,?,?,?,?,?,?,?,?,a.generation FROM evaluation_activation a
+       WHERE a.singleton=1 AND a.suspended=0 AND a.access_secret_digest=?
+         AND NOT EXISTS(SELECT 1 FROM restore_quarantine) AND ${guard.text}`,
+      id, codeDigest, audience, rawLabel, accessDigest, createdBy, now, expiresAt, maxUses, accessDigest, ...guard.values,
     ),
   ])
-  if (inserted[0]?.meta.changes !== 1) throw new EvaluationPolicyError(503, 'restore_quarantined')
+  if (inserted.at(-1)?.meta.changes !== 1) throw new EvaluationPolicyError(403, 'evaluation_access_required')
   return { id, code, audience, label: rawLabel, expiresAt, maxUses }
 }
 
@@ -395,16 +424,35 @@ export async function revokeEvaluationSessionById(store: Store, sessionId: strin
   return { sessionId, revoked: true }
 }
 
-export async function revokeAllEvaluationSessions(store: Store, clock: () => number = Date.now) {
+export async function revokeAllEvaluationSessions(
+  store: Store, policy: EvaluationPolicy, clock: () => number = Date.now,
+) {
   const now = clock()
+  const accessDigest = await digest(policy.accessSecret)
   const outcomes = await store.batch([
+    initialiseActivation(accessDigest, 1),
+    query(`UPDATE evaluation_activation SET generation=generation+1,suspended=1
+      WHERE singleton=1 RETURNING generation`),
     query('UPDATE evaluation_sessions SET revoked_at=? WHERE revoked_at IS NULL', now),
-    query('UPDATE evaluation_invitations SET revoked_at=? WHERE revoked_at IS NULL AND uses_count < max_uses', now),
+    query('UPDATE evaluation_invitations SET revoked_at=? WHERE revoked_at IS NULL', now),
   ])
   return {
-    revokedSessions: outcomes[0]?.meta.changes ?? 0,
-    revokedInvitations: outcomes[1]?.meta.changes ?? 0,
+    generation: (outcomes[1]?.results[0] as { generation: number } | undefined)?.generation,
+    revokedSessions: outcomes[2]?.meta.changes ?? 0,
+    revokedInvitations: outcomes[3]?.meta.changes ?? 0,
   }
+}
+
+export async function resumeEvaluation(store: Store, policy: EvaluationPolicy, expectedGeneration: number) {
+  const accessDigest = await digest(policy.accessSecret)
+  const [updated] = await store.batch([query(`UPDATE evaluation_activation
+    SET suspended=0,generation=generation+1,access_secret_digest=?
+    WHERE singleton=1 AND suspended=1 AND generation=? AND access_secret_digest<>?
+      AND NOT EXISTS(SELECT 1 FROM restore_quarantine)
+    RETURNING generation`, accessDigest, expectedGeneration, accessDigest)])
+  const row = updated?.results[0] as { generation: number } | undefined
+  if (!row) throw new EvaluationPolicyError(409, 'evaluation_activation_conflict')
+  return row
 }
 
 export function createEvaluationSocketAdmission(
@@ -480,6 +528,7 @@ export async function bootstrapEvaluationPlatform(
   policy: EvaluationPolicy,
   session: Session,
   authorizationSecret: string | undefined,
+  gate: EvaluationGateSession,
   clock: () => number = Date.now,
 ) {
   if (!policy.bootstrapDigest) throw new EvaluationPolicyError(404, 'evaluation_bootstrap_disabled')
@@ -506,6 +555,8 @@ export async function bootstrapEvaluationPlatform(
   const auditId = crypto.randomUUID()
   const guard = and(
     sessionGuard(session, true),
+    gateWriteGuard(gate),
+    query(`? >= ${DB_NOW}`, policy.bootstrapExpiresAt),
     query(`NOT EXISTS(SELECT 1 FROM restore_quarantine)`),
     query(`NOT EXISTS(SELECT 1 FROM platform_bootstrap)`),
     query(`NOT EXISTS(SELECT 1 FROM businesses WHERE slug NOT LIKE 'synthetic-%')`),
@@ -549,6 +600,10 @@ export async function runEvaluationSchedulerTick(
   }
   await enforceEvaluationDatabaseState(env.DB!, policy.maxBusinesses)
   const store = new Store(env.DB!)
+  const accessDigest = await digest(policy.accessSecret)
+  if (!await store.first(query('SELECT 1 FROM evaluation_activation WHERE singleton=1 AND suspended=0 AND access_secret_digest=?', accessDigest))) {
+    throw new EvaluationPolicyError(503, 'evaluation_suspended')
+  }
   const limit = Math.max(1, Math.min(3, maxCapabilitiesPerTick))
   const results = []
   for (const cap of systemJobCapabilities.slice(0, limit)) {

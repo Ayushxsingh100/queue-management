@@ -32,6 +32,7 @@
     "@simplewebauthn/server": "14.2.0",
     "drizzle-orm": "0.45.4",
     "hono": "5.0.2",
+    "jose": "6.3.1",
     "lucide-react": "1.91.0",
     "qrcode.react": "4.2.0",
     "react": "19.3.1",

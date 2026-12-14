@@ -20,6 +20,7 @@ import {
   parseEvaluationConfig,
   readCookieValue,
   readEvaluationGateSession,
+  resumeEvaluation,
   revokeAllEvaluationSessions,
   revokeCurrentEvaluationSession,
   revokeEvaluationInvitation,
@@ -27,9 +28,11 @@ import {
   runEvaluationSchedulerTick,
   verifyMaintainerAccessHeader,
   type EvaluationBindings,
+  type EvaluationGateSession,
 } from './evaluation-policy'
-import { isQueueLivePath, openQueueLive, queueNotifier, suspendBusinessRooms } from './queue-live'
+import { isQueueLivePath, openQueueLive, queueNotifier, revalidateEvaluationRooms } from './queue-live'
 import { QueueInvalidationRoom } from './queue-room'
+import { externalAccessVerifier } from './evaluation-external-access'
 
 export { QueueInvalidationRoom }
 
@@ -75,7 +78,7 @@ async function hasMaintainerAuthority(
   env: EvaluationBindings,
   policy: ReturnType<typeof parseEvaluationConfig>,
   clock: () => number,
-): Promise<{ store: Store; userId: string | null }> {
+): Promise<{ store: Store; userId: string | null; gate?: EvaluationGateSession }> {
   const store = new Store(env.DB)
   if (await verifyMaintainerAccessHeader(request, policy)) {
     return { store, userId: null }
@@ -91,7 +94,7 @@ async function hasMaintainerAuthority(
      WHERE user_id = ? AND role = 'operator' AND revoked_at IS NULL AND granted_at <= ?`,
   ).bind(session.userId, session.authAt).first<{ ok: number }>()
   if (!operator) throw new EvaluationPolicyError(403, 'platform_unavailable')
-  return { store, userId: session.userId }
+  return { store, userId: session.userId, gate }
 }
 
 /**
@@ -104,6 +107,8 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
   let cachedSocketAdmission: AdmissionVerifier | undefined
   let cachedTurnstileKey = ''
   let cachedTurnstileAdmission: AdmissionVerifier | undefined
+  let cachedExternalKey = ''
+  let cachedExternalVerifier: ReturnType<typeof externalAccessVerifier> | undefined
   const nowFn = hooks.clock ?? Date.now
 
   return {
@@ -113,6 +118,16 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
         const config = parseConfig('production', policy.origin)
         const url = new URL(request.url)
         if (url.origin !== policy.origin) return fail(503, 'evaluation_origin_mismatch')
+        let externalExpiry: number | undefined
+        if (policy.externalAccess) {
+          const key = policy.externalAccess.issuer + ':' + policy.externalAccess.audience
+          if (key !== cachedExternalKey || !cachedExternalVerifier) {
+            cachedExternalKey = key
+            cachedExternalVerifier = externalAccessVerifier(policy.externalAccess, hooks.fetchFn, nowFn)
+          }
+          externalExpiry = await cachedExternalVerifier(request)
+          if (externalExpiry === undefined) return fail(403, 'evaluation_external_access_required')
+        }
 
         // Lightweight un-gated status/hygiene routes (0 D1 writes; 0 D1 reads when unauthenticated)
         if (url.pathname === '/robots.txt' && request.method === 'GET') {
@@ -167,7 +182,9 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
           if (!trustedWriteOrigin(request, config)) return fail(403, 'origin_rejected')
           const store = new Store(env.DB)
           if (request.method === 'DELETE') {
-            await revokeCurrentEvaluationSession(store, request, nowFn)
+            if (await revokeCurrentEvaluationSession(store, request, nowFn)) {
+              await revalidateEvaluationRooms(env.DB, env.QUEUE_ROOMS)
+            }
             const headers = new Headers(evaluationSecurityHeaders)
             headers.append('Set-Cookie', `${EVALUATION_GATE_COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax`)
             return new Response(null, { status: 204, headers })
@@ -189,13 +206,13 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
         if (url.pathname === '/api/v2/evaluation/invitations') {
           if (request.method !== 'GET' && request.method !== 'POST') return fail(404, 'route_unavailable')
           if (request.method === 'POST' && !trustedWriteOrigin(request, config)) return fail(403, 'origin_rejected')
-          const { store, userId } = await hasMaintainerAuthority(request, env, policy, nowFn)
+          const { store, userId, gate } = await hasMaintainerAuthority(request, env, policy, nowFn)
           await enforceEvaluationDatabaseState(env.DB, policy.maxBusinesses)
           if (request.method === 'GET') {
             return Response.json(await listEvaluationAccessState(store, policy), { headers: evaluationSecurityHeaders })
           }
           const body = await request.json().catch(() => null)
-          return Response.json(await createEvaluationInvitation(store, policy, userId, body, nowFn), {
+          return Response.json(await createEvaluationInvitation(store, policy, userId, body, nowFn, gate), {
             status: 201,
             headers: evaluationSecurityHeaders,
           })
@@ -214,7 +231,9 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
         if (revokeSessionMatch && request.method === 'DELETE') {
           if (!trustedWriteOrigin(request, config)) return fail(403, 'origin_rejected')
           const { store } = await hasMaintainerAuthority(request, env, policy, nowFn)
-          return Response.json(await revokeEvaluationSessionById(store, revokeSessionMatch[1]!, nowFn), {
+          const revoked = await revokeEvaluationSessionById(store, revokeSessionMatch[1]!, nowFn)
+          await revalidateEvaluationRooms(env.DB, env.QUEUE_ROOMS)
+          return Response.json(revoked, {
             headers: evaluationSecurityHeaders,
           })
         }
@@ -222,9 +241,23 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
         if (url.pathname === '/api/v2/evaluation/sessions/revoke-all' && request.method === 'POST') {
           if (!trustedWriteOrigin(request, config)) return fail(403, 'origin_rejected')
           const { store } = await hasMaintainerAuthority(request, env, policy, nowFn)
-          const revoked = await revokeAllEvaluationSessions(store, nowFn)
-          await suspendBusinessRooms(env.DB, env.QUEUE_ROOMS)
+          const revoked = await revokeAllEvaluationSessions(store, policy, nowFn)
+          await revalidateEvaluationRooms(env.DB, env.QUEUE_ROOMS)
           return Response.json(revoked, { headers: evaluationSecurityHeaders })
+        }
+
+        if (url.pathname === '/api/v2/evaluation/sessions/resume' && request.method === 'POST') {
+          if (!trustedWriteOrigin(request, config)) return fail(403, 'origin_rejected')
+          // A prior evaluation cookie cannot restart a suspended activation.
+          if (!await verifyMaintainerAccessHeader(request, policy)) return fail(403, 'evaluation_access_required')
+          const body = await request.json().catch(() => null) as { generation?: unknown } | null
+          const generation = body?.generation
+          if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1) {
+            return fail(400, 'invalid_evaluation_generation')
+          }
+          await enforceEvaluationDatabaseState(env.DB, policy.maxBusinesses)
+          const result = await resumeEvaluation(new Store(env.DB), policy, generation)
+          return Response.json(result, { headers: evaluationSecurityHeaders })
         }
 
         // Generic public landing / access page / non-sensitive shell documents (zero synthetic tenant data)
@@ -270,6 +303,7 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
             policy,
             session,
             request.headers.get('X-Bootstrap-Authorization') ?? undefined,
+            gate,
             nowFn,
           )
           return Response.json(result, { status: 201, headers: evaluationSecurityHeaders })
@@ -304,6 +338,8 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
               admission: hooks.socketAdmission ?? cachedSocketAdmission,
               candidate: true,
               roomRateLimit: hooks.roomRateLimit ?? policy.roomSocketRateLimit,
+              evaluation: { sessionId: gate.sessionId, generation: gate.generation },
+              evaluationAccessExpiry: externalExpiry,
             })
             return wsRes.status === 101 ? wsRes : withEvaluationHeaders(wsRes)
           }
@@ -319,6 +355,14 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
             queueNotifier(env.DB, env.QUEUE_ROOMS, context),
             { admission, cookieName: EVALUATION_SESSION_COOKIE },
           ).fetch(request)
+          if (apiRes.ok && request.method === 'POST' &&
+              (url.pathname === '/api/v2/account/logout' || url.pathname === '/api/v2/account/logout-all')) {
+            await revokeCurrentEvaluationSession(new Store(env.DB), request, nowFn)
+            await revalidateEvaluationRooms(env.DB, env.QUEUE_ROOMS)
+            const response = withEvaluationHeaders(apiRes)
+            response.headers.append('Set-Cookie', `${EVALUATION_GATE_COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax`)
+            return response
+          }
           return withEvaluationHeaders(apiRes)
         }
 

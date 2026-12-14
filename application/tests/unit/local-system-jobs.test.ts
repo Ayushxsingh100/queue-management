@@ -37,7 +37,7 @@ it('fences competing system leases, restarts expired work and respects policy an
     expect(await finishLocalNoShow(secondStore,replacement!)).toBe(true)
     expect(db.prepare('SELECT status FROM appointments').get()?.status).toBe('no-show')
     expect(db.prepare('SELECT actor FROM local_system_job_runs').get()?.actor).toBe('system:local-scheduler')
-    expect(await runLocalScheduler(secondStore)).toEqual({claimed:false,completed:false})
+    expect(await runLocalScheduler(secondStore)).toMatchObject({claimed:false,completed:false})
     db.exec('UPDATE local_system_job_grants SET next_at=0')
     const beforePolicy = await claimLocalNoShow(firstStore)
     db.exec('UPDATE appointment_job_policy SET mark_no_show=0; UPDATE appointment_job_policy SET mark_no_show=1;')
@@ -48,5 +48,27 @@ it('fences competing system leases, restarts expired work and respects policy an
     db.exec('UPDATE local_system_job_grants SET next_at=0; INSERT INTO restore_quarantine VALUES(1,\'review\',printf(\'%064d\',0),0)')
     expect(await claimLocalNoShow(firstStore)).toBeUndefined()
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+  } finally { db.close() }
+})
+
+it('skips grant lease writes when no work is due in non-empty idle scheduler cycles', async () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec('PRAGMA foreign_keys=ON')
+    const migrations = new URL('../../migrations/', import.meta.url)
+    for (const file of readdirSync(migrations).filter(name => /^\d{4}_.+\.sql$/.test(name)).sort()) db.exec(readFileSync(new URL(file, migrations), 'utf8'))
+    db.exec(`INSERT INTO businesses VALUES('idle','synthetic-idle','active');
+      INSERT INTO branches(business_id,id,display_name) VALUES('idle','main','Main');
+      INSERT OR IGNORE INTO operation_branches(business_id,id,time_zone) VALUES('idle','main','UTC');
+      INSERT INTO local_system_job_grants(business_id,branch_id,capability,enabled) VALUES
+        ('idle','main','waitlist-match',1),
+        ('idle','main','upcoming-turn',1),
+        ('idle','main','notification-dispatch',1),
+        ('idle','main','queue-outbox-repair',1);`)
+    const store = new Store(testSQLiteBinding(db))
+    const beforeChanges = db.prepare('SELECT total_changes() AS n').get()?.n
+    expect(await runLocalScheduler(store)).toMatchObject({ claimed: false, completed: false })
+    expect(db.prepare('SELECT total_changes() AS n').get()?.n).toBe(beforeChanges)
+    expect(db.prepare('SELECT count(*) AS n FROM local_system_job_runs').get()?.n).toBe(0)
   } finally { db.close() }
 })

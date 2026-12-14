@@ -1,11 +1,18 @@
 import { isResourceId } from '../../api/security'
 import { DB_NOW } from '../../identity/authority'
 import { DAY, MINUTE, validSecret } from '../../identity/protocol'
-import { query, type Store } from '../../persistence/d1/store'
+import { query, type Query, type Store } from '../../persistence/d1/store'
 
 export type RoomTarget = Readonly<{ businessId: string; laneId: string }>
 export type RoomAudience = Readonly<{ kind: 'public' }> |
-  Readonly<{ kind: 'guest'; entryId: string; digest: string }>
+  Readonly<{
+    kind: 'guest'
+    entryId: string
+    digest: string
+    authMode?: 'legacy' | 'candidate'
+    visitKind?: 'appointment' | 'queue'
+    visitId?: string
+  }>
 export type RoomSubscription = RoomTarget & RoomAudience & { expires: number }
 
 export function attachment(value: unknown): RoomSubscription | undefined {
@@ -17,7 +24,14 @@ export function attachment(value: unknown): RoomSubscription | undefined {
   const base = { businessId: value.businessId, laneId: value.laneId, expires: value.expires }
   if (value.kind === 'public') return { ...base, kind: value.kind }
   if (value.kind === 'guest' && 'entryId' in value && typeof value.entryId === 'string' && isResourceId(value.entryId) &&
-      'digest' in value && validSecret(value.digest)) return { ...base, kind: value.kind, entryId: value.entryId, digest: value.digest }
+      'digest' in value && validSecret(value.digest)) {
+    const authMode = 'authMode' in value && value.authMode === 'candidate' ? 'candidate' as const : 'legacy' as const
+    if (authMode === 'legacy') return { ...base, kind: value.kind, entryId: value.entryId, digest: value.digest, authMode }
+    if ('visitKind' in value && (value.visitKind === 'appointment' || value.visitKind === 'queue') &&
+        'visitId' in value && typeof value.visitId === 'string' && isResourceId(value.visitId)) {
+      return { ...base, kind: value.kind, entryId: value.entryId, digest: value.digest, authMode, visitKind: value.visitKind, visitId: value.visitId }
+    }
+  }
 }
 
 export function queueSocketExpiry(now: number) {
@@ -29,7 +43,7 @@ export type SubscriptionState = 'active' | 'detached' | 'ended'
 
 export async function revalidateSubscriptions(store: Store, target: RoomTarget, audiences: readonly RoomAudience[]) {
   const bounded = audiences.slice(0, 64)
-  return store.list<{ index: number; state: SubscriptionState; guestExpires: number | null }>(query(`
+  const q: Query = query(`
     WITH lane AS (
       SELECT l.business_id,l.id,l.branch_id,p.published,coalesce(d.enabled,0) AS display_enabled
       FROM queue_lanes l
@@ -44,14 +58,32 @@ export async function revalidateSubscriptions(store: Store, target: RoomTarget, 
         WHEN json_extract(request.value,'$.kind')='public' THEN
           CASE WHEN lane.published=1 AND lane.display_enabled=1 THEN 'active' ELSE 'detached' END
         WHEN e.id IS NULL OR e.joined_at<=${DB_NOW}-? THEN 'detached'
+        WHEN coalesce(json_extract(request.value,'$.authMode'),'legacy')='candidate' AND (
+          g.session_digest IS NULL OR g.session_expires IS NULL OR g.session_expires<=${DB_NOW}
+          OR (g.kind='appointment' AND (a.id IS NULL OR a.branch_id<>e.branch_id OR e.appointment_id<>a.id))
+        ) THEN 'detached'
         WHEN e.status IN ('cancelled','completed','no-show') THEN 'ended'
         WHEN e.lane_id=lane.id AND e.branch_id=lane.branch_id THEN 'active'
         ELSE 'detached'
       END AS state,
-      e.joined_at+? AS guestExpires
+      CASE
+        WHEN coalesce(json_extract(request.value,'$.authMode'),'legacy')='candidate' AND g.session_expires IS NOT NULL
+          THEN min(e.joined_at+?, g.session_expires)
+        ELSE e.joined_at+?
+      END AS guestExpires
     FROM lane CROSS JOIN json_each(?) request
     LEFT JOIN queue_entries e
       ON e.business_id=lane.business_id AND e.id=json_extract(request.value,'$.entryId')
-      AND e.guest_digest=json_extract(request.value,'$.digest')
-  `,target.businessId,target.laneId,7*DAY,7*DAY,JSON.stringify(bounded)))
+      AND (coalesce(json_extract(request.value,'$.authMode'),'legacy')='candidate'
+        OR e.guest_digest=json_extract(request.value,'$.digest'))
+    LEFT JOIN candidate_guest_access g
+      ON coalesce(json_extract(request.value,'$.authMode'),'legacy')='candidate'
+      AND g.business_id=lane.business_id
+      AND g.kind=json_extract(request.value,'$.visitKind')
+      AND g.visit_id=json_extract(request.value,'$.visitId')
+      AND g.session_digest=json_extract(request.value,'$.digest')
+    LEFT JOIN appointments a
+      ON g.kind='appointment' AND a.business_id=lane.business_id AND a.id=g.visit_id
+  `, target.businessId, target.laneId, 7 * DAY, 7 * DAY, 7 * DAY, JSON.stringify(bounded))
+  return store.list<{ index: number; state: SubscriptionState; guestExpires: number | null }>(q)
 }

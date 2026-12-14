@@ -1,14 +1,27 @@
 import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
 import { Rejected } from '../identity/protocol'
 import { query, type Store } from '../persistence/d1/store'
-import { deliveryUpdate, inAppTransport, type LocalNotificationTransport } from '../domain/notifications'
+import {
+  approvedNotificationEvents,
+  defaultNotificationTemplates,
+  deliveryUpdate,
+  inAppTransport,
+  LocalEmailCapture,
+  renderNotificationTemplate,
+  validateNotificationTemplate,
+  type LocalNotificationTransport,
+  type NotificationEventType,
+  type TemplateVariable,
+} from '../domain/notifications'
+import { rankWaitingCandidates, type QueueCandidate, type QueuePolicy } from '../domain/queue'
 import { guestScope } from './booking'
 import { guestAccess } from './queue'
-import { flag } from './operations-input'
+import { flag, integer, text } from './operations-input'
 import { workspaceGuard, workspaceReadGuard } from './profile'
 
 export type VisitKind = 'appointment' | 'walk-in'
 const unavailable = () => new Rejected(404,'communication_unavailable')
+const invalidTemplate = (code: string) => new Rejected(400, code)
 
 async function visitAuthority(kind:VisitKind,visitId:string,key:string|undefined) {
   if(kind==='appointment') {
@@ -78,9 +91,215 @@ export async function changeCommunicationPreference(store:Store,kind:VisitKind,v
 export async function communicationsDesk(store:Store,business:string,session:Session) {
   const scope=workspaceReadGuard(session,business,true)
   if(!await store.first(query('SELECT 1 WHERE '+scope.text,...scope.values))) throw unavailable()
-  return {notices:await store.list<{event:string;state:string;dueAt:number;attempts:number}>(query(
-    'SELECT event,state,due_at AS dueAt,attempts FROM communication_outbox WHERE business_id=? AND '+scope.text+
-    ' ORDER BY created_at DESC,event LIMIT 40',business,...scope.values))}
+  const [notices, settings, templates] = await Promise.all([
+    store.list<{event:string;state:string;dueAt:number;attempts:number}>(query(
+      'SELECT event,state,due_at AS dueAt,attempts FROM communication_outbox WHERE business_id=? AND '+scope.text+
+      ' ORDER BY created_at DESC,event LIMIT 40',business,...scope.values)),
+    store.first<{ upcomingTurnThreshold: number; followupEnabled: number; followupDelayMinutes: number; followupMessage: string }>(query(
+      `SELECT upcoming_turn_threshold AS upcomingTurnThreshold,followup_enabled AS followupEnabled,
+         followup_delay_minutes AS followupDelayMinutes,followup_message AS followupMessage
+       FROM communication_settings WHERE business_id=? AND ${scope.text}`, business, ...scope.values)),
+    store.list<{ channel: string; eventType: string; version: number; subject: string; body: string }>(query(
+      `SELECT t.channel,t.event_type AS eventType,t.active_version AS version,r.subject,r.body
+       FROM communication_templates t
+       JOIN communication_template_revisions r ON r.business_id=t.business_id AND r.channel=t.channel
+         AND r.event_type=t.event_type AND r.version=t.active_version
+       WHERE t.business_id=? AND ${scope.text} ORDER BY t.channel,t.event_type`, business, ...scope.values)),
+  ])
+  return {
+    notices,
+    settings: settings ? { ...settings, followupEnabled: Boolean(settings.followupEnabled) }
+      : { upcomingTurnThreshold: 2, followupEnabled: false, followupDelayMinutes: 60, followupMessage: '' },
+    templates,
+    approvedEvents: approvedNotificationEvents,
+  }
+}
+
+export async function saveCommunicationSettings(
+  store: Store,
+  business: string,
+  session: Session,
+  input: Record<string, unknown>,
+) {
+  requireFresh(session)
+  const scope = workspaceGuard(session, business, 'manager')
+  const threshold = integer(input.upcomingTurnThreshold, 1, 10)
+  const followupEnabled = flag(input.followupEnabled)
+  const followupDelayMinutes = integer(input.followupDelayMinutes, 5, 10080)
+  const followupMessage = text(input.followupMessage, 280)
+  const done = await guardedWrite(
+    store,
+    { type: 'communications.settings.saved', actor: session.userId, business },
+    scope,
+    gate => [
+      query(`INSERT INTO communication_settings SELECT ?,?,?,?,?,${DB_NOW} WHERE ${gate.text}
+        ON CONFLICT(business_id) DO UPDATE SET upcoming_turn_threshold=excluded.upcoming_turn_threshold,
+          followup_enabled=excluded.followup_enabled,followup_delay_minutes=excluded.followup_delay_minutes,
+          followup_message=excluded.followup_message,updated_at=excluded.updated_at`,
+      business, threshold, followupEnabled, followupDelayMinutes, followupMessage, ...gate.values),
+    ],
+  )
+  if (!done) throw unavailable()
+  return { upcomingTurnThreshold: threshold, followupEnabled: Boolean(followupEnabled), followupDelayMinutes, followupMessage }
+}
+
+export async function saveNotificationTemplate(
+  store: Store,
+  business: string,
+  session: Session,
+  input: Record<string, unknown>,
+) {
+  requireFresh(session)
+  const scope = workspaceGuard(session, business, 'manager')
+  const validated = validateNotificationTemplate(input.channel, input.eventType, input.subject, input.body)
+  if (!validated.ok) throw invalidTemplate(validated.error)
+  const current = await store.first<{ version: number }>(query(
+    `SELECT coalesce(max(version),0) AS version FROM communication_template_revisions
+     WHERE business_id=? AND channel=? AND event_type=? AND ${scope.text}`,
+    business, validated.channel, validated.eventType, ...scope.values))
+  if (!current && !await store.first(query(`SELECT 1 WHERE ${scope.text}`, ...scope.values))) throw unavailable()
+  const nextVersion = (current?.version ?? 0) + 1
+  const versionGate = and(scope, query(
+    `coalesce((SELECT max(version) FROM communication_template_revisions
+      WHERE business_id=? AND channel=? AND event_type=?),0)=?`,
+    business, validated.channel, validated.eventType, nextVersion - 1))
+  const saved = await guardedWrite(
+    store,
+    { type: 'communications.template.saved', actor: session.userId, business },
+    versionGate,
+    gate => [
+      query(`INSERT INTO communication_template_revisions SELECT ?,?,?,?,?,?,?,${DB_NOW} WHERE ${gate.text}`,
+        business, validated.channel, validated.eventType, nextVersion, validated.subject, validated.body, session.userId, ...gate.values),
+      query(`INSERT INTO communication_templates SELECT ?,?,?,?,${DB_NOW} WHERE ${gate.text}
+        ON CONFLICT(business_id,channel,event_type) DO UPDATE SET active_version=excluded.active_version,updated_at=excluded.updated_at`,
+      business, validated.channel, validated.eventType, nextVersion, ...gate.values),
+    ],
+  )
+  if (!saved) throw new Rejected(409, 'template_version_conflict')
+  return { channel: validated.channel, eventType: validated.eventType, version: nextVersion, subject: validated.subject, body: validated.body }
+}
+
+export async function previewNotificationTemplate(
+  store: Store,
+  business: string,
+  session: Session,
+  input: Record<string, unknown>,
+) {
+  const scope = workspaceReadGuard(session, business, true)
+  if (!await store.first(query('SELECT 1 WHERE ' + scope.text, ...scope.values))) throw unavailable()
+  const channel = input.channel === 'email' ? 'email' : 'in-app'
+  const eventType = String(input.eventType ?? '') as NotificationEventType
+  const defaults = defaultNotificationTemplates[eventType]
+  if (!defaults) throw invalidTemplate('invalid_event_type')
+  const subject = input.subject !== undefined ? input.subject : defaults.subject
+  const body = input.body !== undefined ? input.body : defaults.body
+  const validated = validateNotificationTemplate(channel, eventType, subject, body)
+  if (!validated.ok) throw invalidTemplate(validated.error)
+  const sampleRaw = typeof input.variables === 'object' && input.variables !== null && !Array.isArray(input.variables)
+    ? input.variables as Record<string, unknown> : {}
+  const sample: Partial<Record<TemplateVariable, string>> = {
+    customerName: String(sampleRaw.customerName ?? 'Asha Rao'),
+    businessName: String(sampleRaw.businessName ?? 'Demo Studio'),
+    branchName: String(sampleRaw.branchName ?? 'Main branch'),
+    serviceName: String(sampleRaw.serviceName ?? 'Consultation'),
+    token: String(sampleRaw.token ?? '12'),
+    appointmentTime: String(sampleRaw.appointmentTime ?? '2026-12-15 10:30'),
+    queuePosition: String(sampleRaw.queuePosition ?? '2'),
+    amount: String(sampleRaw.amount ?? '500.00'),
+    currency: String(sampleRaw.currency ?? 'INR'),
+    paymentState: String(sampleRaw.paymentState ?? 'awaiting verification'),
+  }
+  return {
+    ...renderNotificationTemplate({ subject: validated.subject, body: validated.body }, sample),
+    variables: validated.variables,
+    safe: true,
+  }
+}
+
+export async function testEmailTemplateDelivery(
+  store: Store,
+  business: string,
+  session: Session,
+  input: Record<string, unknown>,
+) {
+  requireFresh(session)
+  const scope = workspaceGuard(session, business, 'manager')
+  if (!await store.first(query('SELECT 1 WHERE ' + scope.text, ...scope.values))) throw unavailable()
+  const recipient = text(input.recipient, 120, true)
+  const rendered = await previewNotificationTemplate(store, business, session, { ...input, channel: 'email' })
+  const capture = new LocalEmailCapture()
+  const key = `${business}:${String(input.eventType ?? '')}:${Date.now()}`
+  const outcome = await capture.send({ key, recipient, subject: rendered.subject, text: rendered.body })
+  return {
+    captured: outcome === 'captured',
+    outcome,
+    externalDelivery: false,
+    recipient,
+    subject: rendered.subject,
+    text: rendered.body,
+  }
+}
+
+export async function generateUpcomingTurnNotifications(store: Store, business: string, branchId?: string) {
+  const settings = await store.first<{ threshold: number }>(query(
+    `SELECT upcoming_turn_threshold AS threshold FROM communication_settings WHERE business_id=?`, business))
+  const threshold = settings?.threshold ?? 2
+  const lanes = await store.list<{
+    id: string; epoch: string; mode: QueuePolicy['mode']; appointmentStreak: number
+    earlyMinutes: number; lateMinutes: number; fairnessMinutes: number; burstLimit: number
+  }>(query(
+    `SELECT l.id,l.epoch,l.mode,l.appointment_streak AS appointmentStreak,
+       coalesce(p.early_minutes,10) AS earlyMinutes,coalesce(p.late_minutes,15) AS lateMinutes,
+       coalesce(p.fairness_minutes,40) AS fairnessMinutes,coalesce(p.burst_limit,2) AS burstLimit
+     FROM queue_lanes l LEFT JOIN queue_lane_policies p ON p.business_id=l.business_id AND p.lane_id=l.id
+     WHERE l.business_id=? AND l.status='open' AND (? IS NULL OR l.branch_id=?) LIMIT 16`,
+    business, branchId ?? null, branchId ?? null))
+  if (!lanes.length) return 0
+  let queued = 0
+  const now = Date.now()
+  for (const lane of lanes) {
+    const rows = await store.list<{
+      id: string; kind: VisitKind; visitId: string; serviceId: string; source: 'appointment' | 'walk-in'
+      joinedAt: number; priority: number; servicePriority: number; staffId: string | null; durationMinutes: number; appointmentAt: number | null
+    }>(query(
+      `SELECT e.id,CASE WHEN e.appointment_id IS NULL THEN 'walk-in' ELSE 'appointment' END AS kind,
+         coalesce(e.appointment_id,e.id) AS visitId,e.service_id AS serviceId,e.source,e.joined_at AS joinedAt,
+         e.priority,s.queue_priority AS servicePriority,e.staff_id AS staffId,
+         s.duration_minutes+s.before_minutes+s.after_minutes AS durationMinutes,a.starts_at AS appointmentAt
+       FROM queue_entries e
+       JOIN operation_services s ON s.business_id=e.business_id AND s.id=e.service_id
+       LEFT JOIN appointments a ON a.business_id=e.business_id AND a.id=e.appointment_id
+       WHERE e.business_id=? AND e.lane_id=? AND e.status='waiting'
+       ORDER BY e.joined_at,e.id LIMIT 64`, business, lane.id))
+    if (!rows.length) continue
+    const candidates: QueueCandidate[] = rows.map(row => ({
+      id: row.id, laneId: lane.id, serviceId: row.serviceId, source: row.source, joinedAt: row.joinedAt,
+      eligibleAt: row.appointmentAt == null ? row.joinedAt : Math.max(row.joinedAt, row.appointmentAt - lane.earlyMinutes * 60_000),
+      appointmentAt: row.appointmentAt ?? undefined, manualPriority: row.priority, servicePriority: row.servicePriority,
+      assignedStaffId: row.staffId ?? undefined, durationMinutes: row.durationMinutes,
+    }))
+    const ranked = rankWaitingCandidates(
+      candidates,
+      now,
+      { mode: lane.mode, maxWalkInWaitMinutes: lane.fairnessMinutes, appointmentGraceMinutes: lane.lateMinutes, appointmentBurstLimit: lane.burstLimit },
+      lane.appointmentStreak,
+    )
+    const approaching = new Set(ranked.slice(0, threshold).map(item => item.id))
+    const eligible = rows.filter(row => approaching.has(row.id))
+    if (!eligible.length) continue
+    const origin = `upcoming:${lane.id}:${lane.epoch}`
+    const stmts = eligible.map(row => query(
+      `INSERT INTO communication_outbox(business_id,kind,visit_id,origin,event,due_at,created_at)
+       SELECT ?,?,?,?,'upcoming_turn',${DB_NOW},${DB_NOW}
+       WHERE EXISTS(SELECT 1 FROM communication_preferences p WHERE p.business_id=? AND p.kind=? AND p.visit_id=? AND p.enabled=1)
+         AND EXISTS(SELECT 1 FROM queue_entries e JOIN queue_lanes l ON l.business_id=e.business_id AND l.id=e.lane_id
+           WHERE e.business_id=? AND e.id=? AND e.status='waiting' AND l.id=? AND l.epoch=? AND l.status='open')
+       ON CONFLICT DO NOTHING`,
+      business, row.kind, row.visitId, origin, business, row.kind, row.visitId, business, row.id, lane.id, lane.epoch))
+    const res = await store.batch(stmts)
+    queued += res.reduce((sum, item) => sum + (item.meta.changes ?? 0), 0)
+  }
+  return queued
 }
 
 interface Pending {
@@ -89,6 +308,9 @@ interface Pending {
 
 const currentReminder = "EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=o.business_id AND a.id=o.visit_id"+
   " AND a.version=o.appointment_version AND a.status='confirmed' AND a.starts_at>"+DB_NOW+')'
+const currentUpcoming = "EXISTS(SELECT 1 FROM queue_entries e JOIN queue_lanes l ON l.business_id=e.business_id AND l.id=e.lane_id"+
+  " WHERE e.business_id=o.business_id AND coalesce(e.appointment_id,e.id)=o.visit_id AND e.status='waiting' AND l.status='open'"+
+  " AND o.origin='upcoming:'||l.id||':'||l.epoch)"
 
 async function expandQueueNotice(store: Store, business: string, session: Session) {
   const scope = workspaceGuard(session, business, 'manager')
@@ -126,12 +348,13 @@ export async function processLocalCommunications(store:Store,business:string,ses
   requireFresh(session)
   const scope=workspaceGuard(session,business,'manager')
   await expandQueueNotice(store, business, session)
+  await generateUpcomingTurnNotifications(store, business)
   const due=await store.list<Pending>(query(
     "SELECT kind,visit_id AS visitId,origin,event,attempts FROM communication_outbox WHERE business_id=? AND state='pending'"+
     ' AND due_at<='+DB_NOW+' AND '+scope.text+' ORDER BY due_at,kind,visit_id,origin,event LIMIT 20',business,...scope.values))
   if(!due.length) return communicationsDesk(store,business,session)
   const consent="EXISTS(SELECT 1 FROM communication_preferences p WHERE p.business_id=o.business_id AND p.kind=o.kind AND p.visit_id=o.visit_id AND p.enabled=1)"
-  const eligible='('+consent+" AND (o.event<>'appointment_reminder' OR "+currentReminder+'))'
+  const eligible='('+consent+" AND (o.event<>'appointment_reminder' OR "+currentReminder+") AND (o.event<>'upcoming_turn' OR "+currentUpcoming+'))'
   const applicable=and(scope,query("EXISTS(SELECT 1 FROM communication_outbox WHERE business_id=? AND state='pending'"+
     ' AND due_at<='+DB_NOW+')',business))
   const applied=await guardedWrite(store,{type:'communications.local.processed',actor:session.userId,business},applicable,gate=>
@@ -139,7 +362,7 @@ export async function processLocalCommunications(store:Store,business:string,ses
       const delivery=deliveryUpdate(transport.evaluate({event:job.event,deliveryKey:JSON.stringify([business,job.kind,job.visitId,job.origin,job.event])}),
         job.attempts,Date.now())
       return query('UPDATE communication_outbox AS o SET state=CASE WHEN NOT '+consent+" THEN 'suppressed'"+
-        " WHEN event='appointment_reminder' AND NOT "+currentReminder+" THEN 'stale' ELSE ? END,"+
+        " WHEN (event='appointment_reminder' AND NOT "+currentReminder+") OR (event='upcoming_turn' AND NOT "+currentUpcoming+") THEN 'stale' ELSE ? END,"+
         ' recorded_at=CASE WHEN ?=1 AND '+eligible+' THEN '+DB_NOW+' ELSE NULL END,'+
         ' attempts=CASE WHEN '+eligible+' THEN ? ELSE o.attempts END,due_at=?'+
         " WHERE business_id=? AND kind=? AND visit_id=? AND origin=? AND event=? AND attempts=? AND state='pending'"+

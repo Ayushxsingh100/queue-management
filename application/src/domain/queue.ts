@@ -237,3 +237,18 @@ export function estimateQueue(input: QueueInput & { readonly horizonMinutes?: nu
     }
   })
 }
+
+export function rankWaitingCandidates(
+  entries: readonly QueueCandidate[],
+  now: number,
+  policy: QueuePolicy,
+  appointmentStreak = 0,
+  estimates: readonly QueueEstimate[] = [],
+): QueueCandidate[] {
+  const likely = new Map(estimates.map(item => [item.entryId, item.likelyStart ?? Infinity]))
+  return [...entries].sort((a, b) => {
+    const startDiff = (likely.get(a.id) ?? Infinity) - (likely.get(b.id) ?? Infinity)
+    if (Number.isFinite(startDiff) && startDiff !== 0) return startDiff
+    return compareEntries(a, b, now, policy, appointmentStreak)
+  })
+}

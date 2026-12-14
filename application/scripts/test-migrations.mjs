@@ -192,6 +192,21 @@ try {
   console.log(run(['migrations','apply','DB']).trim())
   assert.equal(select('SELECT version FROM foundation_config')[0].version,36)
   assert.deepEqual(select('PRAGMA foreign_key_check'),[])
+  for (const migration of [
+    '0037_queue_consolidation.sql',
+    '0038_staff_service_media_and_limits.sql',
+    '0039_communications_and_templates.sql',
+    '0040_platform_invoices_and_integrations.sql',
+    '0041_guest_recovery_and_jobs.sql',
+  ]) {
+    copyFileSync(join('migrations', migration), join(migrations, migration))
+  }
+  console.log(run(['migrations', 'apply', 'DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 41)
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  assert.equal(select('SELECT count(*) AS count FROM platform_subscription_invoices')[0].count, 0)
+  assert.equal(select('SELECT count(*) AS count FROM guest_recovery_events')[0].count, 0)
+  console.log('Local D1 v36 to v41 upgrade preserved records and passed foreign_key_check.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

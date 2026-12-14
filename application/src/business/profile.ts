@@ -7,6 +7,10 @@ export const roles = ['owner', 'administrator', 'receptionist', 'staff', 'branch
 export type Role = typeof roles[number]
 export const CLOCK = DB_NOW
 
+export const profileThemes = ['classic', 'warm', 'minimal', 'contrast'] as const
+export type ProfileTheme = typeof profileThemes[number]
+export type OperatingStatus = 'open' | 'temporarily-closed'
+
 export interface BusinessProfile {
   name: string
   category: string
@@ -22,6 +26,8 @@ export interface BusinessProfile {
   region: string
   colour: string
   layout: 'standard' | 'feature'
+  theme?: ProfileTheme
+  operatingStatus?: OperatingStatus
   publishContact: boolean
 }
 
@@ -59,15 +65,21 @@ export function profileInput(data: Record<string, unknown>): BusinessProfile {
   const phone = field(data, 'phone', 36)
   const colour = field(data, 'colour', 7) || '#185c40'
   const layout = data.layout ?? 'standard'
+  const theme = data.theme === undefined ? 'classic' : data.theme
+  const operatingStatus = data.operatingStatus === undefined ? 'open' : data.operatingStatus
   if (!name || !category || !/^[A-Z]{2}$/.test(region) || !/^#[a-f0-9]{6}$/i.test(colour) ||
-      (layout !== 'standard' && layout !== 'feature') || (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) ||
+      (layout !== 'standard' && layout !== 'feature') ||
+      (typeof theme !== 'string' || !(profileThemes as readonly string[]).includes(theme)) ||
+      (operatingStatus !== 'open' && operatingStatus !== 'temporarily-closed') ||
+      (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) ||
       (phone && !/^[+0-9() .-]+$/.test(phone))) throw new Rejected(400, 'invalid_business_details')
   try { new Intl.DateTimeFormat('en', { timeZone: timezone }) } catch { throw new Rejected(400, 'invalid_timezone') }
   return {
     name, category, description: field(data, 'description', 600),
     ...(data.highlights === undefined ? {} : { highlights: profileHighlights(data.highlights) }), email, phone,
     address: field(data, 'address', 220), website: website(data, 'website'), social: website(data, 'social'),
-    map: website(data, 'map'), timezone, region, colour, layout, publishContact: data.publishContact === true,
+    map: website(data, 'map'), timezone, region, colour, layout, theme: theme as ProfileTheme,
+    operatingStatus, publishContact: data.publishContact === true,
   }
 }
 
@@ -236,18 +248,44 @@ export function publicProjection(slug: string, profile: BusinessProfile) {
   return {
     slug, name: profile.name, category: profile.category, description: profile.description, address: profile.address,
     website: profile.website, social: profile.social, map: profile.map, colour: profile.colour, layout: profile.layout,
+    theme: profile.theme ?? 'classic',
+    operatingStatus: profile.operatingStatus ?? 'open',
     ...(profile.highlights?.length ? { highlights: profile.highlights } : {}),
     ...(profile.publishContact ? { email: profile.email, phone: profile.phone } : {}),
   }
 }
 
 export async function readPublic(store: Store, slug: string) {
-  const row = await store.first<{ profile_json: string; logo: number; cover: number }>(query(`
-    SELECT p.profile_json,
+  const row = await store.first<{ id: string; profile_json: string; logo: number; cover: number }>(query(`
+    SELECT b.id, p.profile_json,
       EXISTS(SELECT 1 FROM business_media m WHERE m.business_id=b.id AND m.slot='logo') AS logo,
       EXISTS(SELECT 1 FROM business_media m WHERE m.business_id=b.id AND m.slot='cover') AS cover
     FROM businesses b JOIN business_profiles p ON p.business_id=b.id
     WHERE b.slug=? AND b.status='active' AND p.published=1`, slug))
   if (!row) throw new Rejected(404, 'profile_unavailable')
-  return { ...publicProjection(slug, JSON.parse(row.profile_json) as BusinessProfile), logo: Boolean(row.logo), cover: Boolean(row.cover) }
+  const branches = await store.list<{ id: string; name: string; timeZone: string; week: string | null; overrides: string | null }>(query(`
+    SELECT b.id,b.display_name AS name,o.time_zone AS timeZone,c.week,c.overrides
+    FROM operation_branches o JOIN branches b USING(business_id,id)
+    LEFT JOIN operation_calendars c ON c.business_id=o.business_id AND c.scope='branch' AND c.branch_id=o.id
+    WHERE o.business_id=? AND o.active=1 ORDER BY b.display_name LIMIT 16`, row.id))
+  const today = new Date().toISOString().slice(0, 10)
+  const horizon = new Date(Date.now() + 14 * DAY).toISOString().slice(0, 10)
+  return {
+    ...publicProjection(slug, JSON.parse(row.profile_json) as BusinessProfile),
+    logo: Boolean(row.logo),
+    cover: Boolean(row.cover),
+    branches: branches.map(branch => {
+      const overrides = branch.overrides ? JSON.parse(branch.overrides) as { date: string; windows: unknown[] }[] : []
+      return {
+        id: branch.id,
+        name: branch.name,
+        timeZone: branch.timeZone,
+        hours: branch.week ? JSON.parse(branch.week) : [],
+        closures: overrides
+          .filter(o => o.windows.length === 0 && o.date >= today && o.date <= horizon)
+          .map(o => o.date)
+          .sort(),
+      }
+    }),
+  }
 }

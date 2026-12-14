@@ -1,6 +1,6 @@
 const day=86_400_000
 export const messageLimit=240
-export type Intent='booking'|'cancel'|'reschedule'|'availability'|'price'|'hours'|'branch'|'queue'
+export type Intent='booking'|'cancel'|'reschedule'|'availability'|'price'|'hours'|'branch'|'queue'|'recommend'
 export type Preference={minute:number}|{period:'morning'|'afternoon'|'evening'}
 const weekdays=[
   ['sunday','ravivar','रविवार'],['monday','somvar','सोमवार'],['tuesday','mangalvar','मंगलवार'],
@@ -9,10 +9,15 @@ const weekdays=[
 ]
 const periods={morning:['morning','subah','सुबह'],afternoon:['afternoon','dopahar','दोपहर'],evening:['evening','shaam','sham','शाम']}
 const aliases=[['haircut','hair cut','बाल कटवाना','bal katwana'],['dental','dentist','दांत','दाँत'],['doctor','consultation','डॉक्टर','doctor consultation']]
+const medicalSafetyTerms = [
+  'fever','chest pain','symptom','symptoms','diagnosis','diagnose','prescription','prescribe',
+  'medicine','medication','tablet','antibiotic','treatment','cure','illness','disease','emergency',
+  'bukhar','dard','dawai','ilaj','bimari','दवाई','इलाज','बुखार','दर्द','बीमारी','इमरजेंसी',
+]
 
 export function normaliseMessage(input:string) {
   return input.normalize('NFKC').toLocaleLowerCase('en').replace(/[०-९]/g,c=>String(c.charCodeAt(0)-0x966))
-    .replace(/[^\p{L}\p{M}\p{N}:/-]+/gu,' ').trim().replace(/\s+/g,' ')
+    .replace(/[^\p{L}\p{M}\p{N}:/.\-@+]+/gu,' ').trim().replace(/\s+/g,' ')
 }
 const has=(message:string,term:string)=>(' '+message+' ').includes(' '+term+' ')
 const includes=(message:string,terms:readonly string[])=>terms.some(term=>has(message,term))
@@ -66,15 +71,116 @@ function readTime(text:string):{ preference?:Preference; timeIssue?:'ambiguous'|
   return {preference:{minute:60*adjusted+minutes}}
 }
 
+export interface ExtractedCustomerDetails {
+  customerName?: string
+  contact?: string
+  notes?: string
+}
+
+export function extractCustomerDetails(rawInput: string): ExtractedCustomerDetails {
+  const clean = rawInput.normalize('NFC').replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim().slice(0, messageLimit)
+  const details: ExtractedCustomerDetails = {}
+  const nameMatch = /(?:my name is|name is|name:|mera naam|naam)\s+([\p{L}][\p{L} .'-]{1,60}?)(?=\s+(?:contact|phone|email|note|notes|for|on|at|tomorrow|today|kal|aaj|hai|hoon|\d)|[,;]|$)/iu.exec(clean)
+  if (nameMatch?.[1]) {
+    const candidate = nameMatch[1].trim()
+    if (candidate.length >= 2 && candidate.length <= 100) details.customerName = candidate
+  }
+  const emailMatch = /\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/.exec(clean)
+  const phoneMatch = /(?:^|\s)(\+?[0-9][0-9 -]{7,15}[0-9])(?:\s|$)/.exec(clean)
+  if (emailMatch?.[1]) details.contact = emailMatch[1].slice(0, 120)
+  else if (phoneMatch?.[1]) details.contact = phoneMatch[1].trim().slice(0, 36)
+  const notesMatch = /(?:notes?:|note:)\s*([^;]{2,160})$/iu.exec(clean)
+  if (notesMatch?.[1]) details.notes = notesMatch[1].trim().slice(0, 200)
+  return details
+}
+
+export interface RecommendableService {
+  id: string
+  name: string
+  description?: string
+  categoryName?: string | null
+  aliases?: string[]
+  durationMinutes: number
+  priceMinor?: number
+  currency?: string
+  mode?: string
+}
+
+export interface ServiceRecommendation {
+  service: RecommendableService
+  score: number
+  reasons: string[]
+}
+
+export function recommendServices(
+  rawInput: string,
+  services: readonly RecommendableService[],
+  preferences?: { maxPriceMinor?: number; maxDurationMinutes?: number; mode?: string },
+): { medicalSafetyBlocked: boolean; disclaimer?: string; recommendations: ServiceRecommendation[] } {
+  const message = normaliseMessage(rawInput)
+  if (medicalSafetyTerms.some(term => message.includes(term))) {
+    return {
+      medicalSafetyBlocked: true,
+      disclaimer: 'This assistant cannot recommend medical treatment or clinical advice. Please consult a qualified clinician or select a published service directly.',
+      recommendations: [],
+    }
+  }
+  const budgetMatch = /(?:under|below|max|up to|kam|कम)\s*(?:rs\.?|inr|₹)?\s*(\d{2,6})/i.exec(rawInput)
+  const durationMatch = /(?:under|within|max)\s*(\d{1,3})\s*(?:min|mins|minutes)/i.exec(rawInput)
+  const maxPriceMinor = preferences?.maxPriceMinor ?? (budgetMatch ? Number(budgetMatch[1]) * 100 : undefined)
+  const maxDurationMinutes = preferences?.maxDurationMinutes ?? (durationMatch ? Number(durationMatch[1]) : /\b(quick|fast|short|jaldi|जल्दी)\b/i.test(message) ? 30 : undefined)
+  const tokens = message.split(' ').filter(t => t.length >= 3).slice(0, 24)
+  const ranked: ServiceRecommendation[] = []
+
+  for (const service of services.slice(0, 50)) {
+    if (preferences?.mode && service.mode && service.mode !== 'hybrid' && service.mode !== preferences.mode) continue
+    if (maxDurationMinutes !== undefined && service.durationMinutes > maxDurationMinutes) continue
+    if (maxPriceMinor !== undefined && typeof service.priceMinor === 'number' && service.priceMinor > maxPriceMinor) continue
+
+    let score = 0
+    const reasons: string[] = []
+    const normName = normaliseMessage(service.name)
+    const normDesc = normaliseMessage(service.description ?? '')
+    const normCat = normaliseMessage(service.categoryName ?? '')
+    const normAliases = (service.aliases ?? []).map(a => normaliseMessage(a)).filter(Boolean)
+
+    if (normName && has(message, normName)) { score += 10; reasons.push(`Matches service name "${service.name}"`) }
+    if (normAliases.some(a => has(message, a))) { score += 8; reasons.push('Matches published service alias') }
+    if (normCat && tokens.some(t => normCat.includes(t) || t.includes(normCat))) {
+      score += 5; reasons.push(`Matches category "${service.categoryName}"`)
+    }
+    const matchedKeywords = tokens.filter(t => normName.includes(t) || normDesc.includes(t))
+    if (matchedKeywords.length) {
+      score += Math.min(6, matchedKeywords.length * 2)
+      reasons.push(`Matches description/terms: ${matchedKeywords.slice(0, 3).join(', ')}`)
+    }
+    if (maxPriceMinor !== undefined && typeof service.priceMinor === 'number') {
+      score += 2
+      reasons.push(`Within budget (${service.currency ?? 'INR'} ${(service.priceMinor / 100).toFixed(0)})`)
+    }
+    if (maxDurationMinutes !== undefined) {
+      score += 2
+      reasons.push(`Fits within ${maxDurationMinutes} minutes (${service.durationMinutes} min)`)
+    }
+    if (score > 0 || (tokens.length === 0 && (maxPriceMinor !== undefined || maxDurationMinutes !== undefined))) {
+      if (!reasons.length) reasons.push(`Published service (${service.durationMinutes} min)`)
+      ranked.push({ service, score: score || 1, reasons })
+    }
+  }
+  ranked.sort((a, b) => b.score - a.score || a.service.durationMinutes - b.service.durationMinutes || a.service.name.localeCompare(b.service.name))
+  return { medicalSafetyBlocked: false, recommendations: ranked.slice(0, 5) }
+}
+
 type ParsedRequest = {
   intent:Intent;message:string;date?:string;dateIssue?:'invalid'|'ambiguous'|'past';preference?:Preference;
-  timeIssue?:'invalid'|'ambiguous';issue?:never
-} | {issue:'length'|'unsupported';intent?:never;message?:never;date?:never;dateIssue?:never;preference?:never;timeIssue?:never}
+  timeIssue?:'invalid'|'ambiguous';extracted:ExtractedCustomerDetails;issue?:never
+} | {issue:'length'|'unsupported';intent?:never;message?:never;date?:never;dateIssue?:never;preference?:never;timeIssue?:never;extracted?:never}
 
 export function parseBookingRequest(input:string,zone:string,now=Date.now()):ParsedRequest {
   if (input.length>messageLimit) return {issue:'length' as const}
   const message=normaliseMessage(input)
   const intents:readonly [Intent,readonly string[]][]=[
+    ['recommend',['recommend','suggest','which service','best service','sujhav','konsa','सुझाव','कौन सा']],
     ['reschedule',['reschedule','shift','change appointment','बदलना','बदल दो']],
     ['cancel',['cancel','रद्द','कैंसल']],
     ['price',['price','cost','rate','kitna','कितना','कीमत','charges']],
@@ -86,7 +192,7 @@ export function parseBookingRequest(input:string,zone:string,now=Date.now()):Par
   ]
   const intent=intents.find(([,words])=>terms(message,words))?.[0]
   if (!intent) return {issue:'unsupported' as const}
-  return {intent,message,...readDate(message,zone,now),...readTime(message)}
+  return {intent,message,...readDate(message,zone,now),...readTime(message),extracted:extractCustomerDetails(input)}
 }
 
 function oneEdit(a:string,b:string) {

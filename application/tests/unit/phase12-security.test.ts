@@ -20,6 +20,12 @@ describe('Phase 12 defensive boundaries', () => {
       { method: 'POST' }) as Parameters<typeof production.fetch>[0]
     const denied = await production.fetch(finance, { APP_MODE: 'production', DB: db })
     expect(denied.status).toBe(404)
+    const guestSocket = new Request('https://approved.example.invalid/api/v2/guest-access/queue/abc/live',
+      { headers: { Upgrade: 'websocket' } }) as Parameters<typeof production.fetch>[0]
+    expect((await production.fetch(guestSocket, { APP_MODE: 'production', DB: db })).status).toBe(404)
+    const scheduler = new Request('https://approved.example.invalid/api/v2/local-scheduler',
+      { method: 'POST' }) as Parameters<typeof production.fetch>[0]
+    expect((await production.fetch(scheduler, { APP_MODE: 'production', DB: db })).status).toBe(404)
   })
 
   it('enforces loopback and bounded per-action connections before socket creation', async () => {

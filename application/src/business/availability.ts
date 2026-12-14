@@ -7,7 +7,7 @@ import { workspaceReadGuard } from './profile'
 
 const DAY = 86_400_000
 type Capacity = { staffId: string; branchZone: string; businessZone: string; duration: number; before: number;
-  after: number; notice: number; advance: number; dailyLimit: number | null }
+  after: number; notice: number; advance: number; dailyLimit: number | null; staffDailyLimit: number | null }
 type Rule = { scope: 'business' | 'branch' | 'staff'; staffId: string | null;
   week: string; blocked: string; overrides: string }
 
@@ -28,7 +28,7 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
   const eligible = await store.list<Capacity>(query(`
     SELECT st.id AS staffId,b.time_zone AS branchZone,coalesce(json_extract(p.profile_json,'$.timezone'),'UTC') AS businessZone,
       sv.duration_minutes AS duration,sv.before_minutes AS before,sv.after_minutes AS after,sv.notice_minutes AS notice,
-      sv.advance_minutes AS advance,sv.daily_limit AS dailyLimit
+      sv.advance_minutes AS advance,sv.daily_limit AS dailyLimit,st.daily_booking_limit AS staffDailyLimit
     FROM operation_services sv JOIN operation_service_branches sb
       ON sb.business_id=sv.business_id AND sb.service_id=sv.id
     JOIN operation_branches b ON b.business_id=sb.business_id AND b.id=sb.branch_id
@@ -74,8 +74,20 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
       AND local_day BETWEEN ? AND ? AND ${scope.text} GROUP BY local_day HAVING count(*)>=?`,
   business,except??'',bookingDay(first.branchZone,from-DAY),bookingDay(first.branchZone,to+DAY),...scope.values,plan.limit)) : []
   const planFull=new Set(planDays.map(day=>day.local_day))
-  function dateAllowed(date:string) {
-    return !atLimit.has(date) && (!plan || date===plan.existingDate || (Boolean(plan.effective) && plan.limit>0 && !planFull.has(date)))
+  const staffWithLimits=eligible.filter(s=>s.staffDailyLimit!==null)
+  const fullStaffDays=staffWithLimits.length ? await store.list<{staff_id:string;local_day:string}>(query(`
+    SELECT a.staff_id,a.local_day FROM appointments a JOIN operation_staff st
+      ON st.business_id=a.business_id AND st.id=a.staff_id
+    WHERE a.business_id=? AND a.staff_id IN (SELECT value FROM json_each(?))
+      AND a.status<>'cancelled' AND a.id<>? AND a.local_day BETWEEN ? AND ?
+      AND st.daily_booking_limit IS NOT NULL AND ${scope.text}
+    GROUP BY a.staff_id,a.local_day,st.daily_booking_limit HAVING count(*)>=st.daily_booking_limit`,
+  business,JSON.stringify(staffWithLimits.map(s=>s.staffId)),except??'',
+  bookingDay(first.branchZone,from-DAY),bookingDay(first.branchZone,to+DAY),...scope.values)) : []
+  const staffFull=new Set(fullStaffDays.map(row=>`${row.staff_id}:${row.local_day}`))
+  function dateAllowed(date:string,staffId:string) {
+    return !atLimit.has(date) && !staffFull.has(`${staffId}:${date}`) &&
+      (!plan || date===plan.existingDate || (Boolean(plan.effective) && plan.limit>0 && !planFull.has(date)))
   }
   const slots = eligible.flatMap(staff => {
     const match = rules.find(rule=>rule.staffId === staff.staffId)
@@ -91,7 +103,7 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
       ...occupied.filter(item=>item.staffId===staff.staffId)]
     return findAvailability({from,to,now,calendars,blocked,durationMinutes:staff.duration,
       beforeMinutes:staff.before,afterMinutes:staff.after,noticeMinutes:staff.notice,advanceMinutes:staff.advance,
-      limit:128}).filter(slot=>dateAllowed(bookingDay(staff.branchZone,slot.start))).map(slot=>({...staff,...slot}))
+      limit:128}).filter(slot=>dateAllowed(bookingDay(staff.branchZone,slot.start),staff.staffId)).map(slot=>({...staff,...slot}))
   })
   slots.sort((a,b)=>a.start-b.start || a.staffId.localeCompare(b.staffId))
   return {slots:slots.slice(0,128)}

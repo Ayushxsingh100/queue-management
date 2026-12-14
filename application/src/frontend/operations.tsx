@@ -11,12 +11,14 @@ interface Branch extends Named { address: string; contact: string; timeZone: str
 interface Staff extends Named {
   designation: string; bio: string; skills: string[]; specialisations: string[]
   userId: string | null; branchIds: string[]
+  dailyBookingLimit?: number | null; experienceYears?: number | null; availabilityStatus?: 'available' | 'busy' | 'away'
+  photoVisibility?: 'public' | 'private' | null; todayBookings?: number
 }
 interface Service extends Named {
   description: string; categoryId: string | null; mode: 'appointment' | 'walk-in' | 'hybrid'
   durationMinutes: number; beforeMinutes: number; afterMinutes: number; priceMinor: number; currency: string
   dailyLimit: number | null; noticeMinutes: number; advanceMinutes: number; instructions: string; queuePriority?: number
-  questions: string[]; branchIds: string[]; staffIds: string[]
+  questions: string[]; branchIds: string[]; staffIds: string[]; hasPhoto?: boolean
 }
 interface Window { startMinute: number; endMinute: number }
 interface Rule extends Versioned {
@@ -28,6 +30,7 @@ interface Rule extends Versioned {
 interface OperationsView {
   branches: Branch[]; staff: Staff[]; categories: Named[]; services: Service[]
   members: { userId: string; loginName: string }[]; rules: Rule[]; canManage: boolean
+  mediaQuota?: { usedBytes: number; limitBytes: number; blobs: number }
 }
 type Entity = 'branch' | 'staff' | 'service' | 'category'
 type Pane = Entity | 'schedule'
@@ -87,6 +90,15 @@ function StaffFields({ item, view }: { item?: Staff; view: OperationsView }) {
       <select className="ui-input" name="userId" defaultValue={item?.userId ?? ''}>
         <option value="">No associated account</option>
         {view.members.map(member => <option key={member.userId} value={member.userId}>{member.loginName}</option>)}
+      </select>
+    </Field>
+    <NumericField label="Daily booking limit (branch-local day, optional)" name="dailyBookingLimit" min={1} max={1000} required={false} value={item?.dailyBookingLimit ?? undefined} />
+    <NumericField label="Experience (years, optional)" name="experienceYears" min={0} max={60} required={false} value={item?.experienceYears ?? undefined} />
+    <Field label="Live availability status">
+      <select className="ui-input" name="availabilityStatus" defaultValue={item?.availabilityStatus ?? 'available'}>
+        <option value="available">Available</option>
+        <option value="busy">Busy</option>
+        <option value="away">Away</option>
       </select>
     </Field>
     <Input id="ops-staff-skills" label="Skills (comma-separated)" name="skills" defaultValue={item?.skills.join(', ')} maxLength={300} />
@@ -149,6 +161,9 @@ function readForm(kind: Entity, form: FormData) {
     ...shared, designation: string('designation'), bio: string('bio'),
     skills: strings('skills', ','), specialisations: strings('specialisations', ','),
     userId: string('userId') || null, branchIds: ids('branchIds'),
+    dailyBookingLimit: string('dailyBookingLimit') ? Number(string('dailyBookingLimit')) : null,
+    experienceYears: string('experienceYears') ? Number(string('experienceYears')) : null,
+    availabilityStatus: string('availabilityStatus') || 'available',
   }
   if (kind === 'service') return {
     ...shared, description: string('description'), categoryId: string('categoryId') || null, mode: string('mode'),
@@ -169,18 +184,99 @@ function itemDetails(kind: Entity, item: Named, view: OperationsView): string {
   }
   if (kind === 'staff') {
     const staff = item as Staff
-    return [staff.designation, ...view.branches.filter(branch => staff.branchIds.includes(branch.id)).map(branch => branch.name)].filter(Boolean).join(' · ')
+    const limitText = staff.dailyBookingLimit ? `Today ${staff.todayBookings ?? 0}/${staff.dailyBookingLimit} bookings` : undefined
+    return [
+      staff.designation,
+      staff.experienceYears != null ? `${staff.experienceYears} yrs exp` : '',
+      staff.availabilityStatus ? `Status: ${staff.availabilityStatus}` : '',
+      limitText,
+      staff.photoVisibility ? `Photo (${staff.photoVisibility})` : '',
+      ...view.branches.filter(branch => staff.branchIds.includes(branch.id)).map(branch => branch.name),
+    ].filter(Boolean).join(' · ')
   }
   if (kind === 'service') {
     const service = item as Service
     const category = view.categories.find(candidate => candidate.id === service.categoryId)
-    return [modes[service.mode], service.durationMinutes + ' min', category?.name].filter(Boolean).join(' · ')
+    return [modes[service.mode], service.durationMinutes + ' min', service.hasPhoto ? 'Has photo' : '', category?.name].filter(Boolean).join(' · ')
   }
   return ''
 }
 
-function EntityPane({ kind, view, busy, save }: {
-  kind: Entity; view: OperationsView; busy: boolean; save: (payload: unknown) => Promise<boolean>
+function EntityPhotoManager({ business, kind, entity, onChanged }: {
+  business: string; kind: 'staff' | 'service'; entity: Staff | Service; onChanged: () => void
+}) {
+  const [status, setStatus] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [rev, setRev] = useState(0)
+  const mediaPath = `/workspaces/${encodeURIComponent(business)}/media/${kind}/${encodeURIComponent(entity.id)}`
+  const hasPhoto = kind === 'staff' ? Boolean((entity as Staff).photoVisibility) : Boolean((entity as Service).hasPhoto)
+  const visibility = kind === 'staff' ? ((entity as Staff).photoVisibility ?? 'private') : 'public'
+
+  async function upload(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const formData = new FormData(event.currentTarget)
+    const file = formData.get('photo')
+    if (!(file instanceof File) || !file.size || file.type !== 'image/png') {
+      setStatus('Choose a valid PNG image.')
+      return
+    }
+    const vis = kind === 'staff' ? String(formData.get('visibility') ?? 'private') : 'public'
+    setBusy(true); setStatus('')
+    try {
+      await call(mediaPath, { method: 'PUT', body: file, headers: { 'Content-Type': 'image/png', 'X-Media-Visibility': vis } })
+      setRev(r => r + 1); setStatus('Photograph saved.'); onChanged()
+    } catch (error) { setStatus(describeError(error)) }
+    finally { setBusy(false) }
+  }
+
+  async function remove() {
+    setBusy(true); setStatus('')
+    try {
+      await call(mediaPath, { method: 'DELETE' })
+      setRev(r => r + 1); setStatus('Photograph removed.'); onChanged()
+    } catch (error) { setStatus(describeError(error)) }
+    finally { setBusy(false) }
+  }
+
+  async function toggleVisibility(next: 'public' | 'private') {
+    setBusy(true); setStatus('')
+    try {
+      await write(`/workspaces/${encodeURIComponent(business)}/media/staff/${encodeURIComponent(entity.id)}/visibility`, { visibility: next })
+      setStatus(`Staff photograph visibility set to ${next}.`); onChanged()
+    } catch (error) { setStatus(describeError(error)) }
+    finally { setBusy(false) }
+  }
+
+  return <section className="operations-fieldset mt-4" aria-label={kind + ' photograph'}>
+    <h4>{kind === 'staff' ? 'Employee photograph' : 'Service photograph'}</h4>
+    <p className="operations-hint muted">
+      PNG only. {kind === 'staff' ? 'Up to 256 × 256 and 16 KiB. Private by default.' : 'Up to 320 × 240 and 24 KiB.'}
+    </p>
+    {hasPhoto && <div className="mt-2">
+      <img src={'/api/v2' + mediaPath + '?v=' + rev} alt={entity.name + ' photograph'} style={{ maxWidth: '96px', maxHeight: '96px', borderRadius: '6px' }} />
+      {kind === 'staff' && <div className="operations-actions mt-2">
+        <Button type="button" disabled={busy} onClick={() => void toggleVisibility(visibility === 'public' ? 'private' : 'public')}>
+          {visibility === 'public' ? 'Make photograph private' : 'Publish photograph'}
+        </Button>
+      </div>}
+    </div>}
+    <form className="operations-form mt-2" onSubmit={e => void upload(e)}>
+      <Input id={'entity-photo-' + entity.id} label="Upload PNG photograph" name="photo" type="file" accept="image/png" required />
+      {kind === 'staff' && <Field label="Initial visibility"><select name="visibility" className="ui-input" defaultValue={visibility}>
+        <option value="private">Private (workspace only)</option>
+        <option value="public">Public (visible on booking page)</option>
+      </select></Field>}
+      <div className="operations-actions">
+        <Button disabled={busy}>Save photograph</Button>
+        {hasPhoto && <Button type="button" disabled={busy} onClick={() => void remove()}>Remove photograph</Button>}
+      </div>
+    </form>
+    {status && <p role="status" className="operations-hint mt-2">{status}</p>}
+  </section>
+}
+
+function EntityPane({ businessId, kind, view, busy, save, reload }: {
+  businessId: string; kind: Entity; view: OperationsView; busy: boolean; save: (payload: unknown) => Promise<boolean>; reload: () => void
 }) {
   const { plural, singular, data } = entities[kind]
   const [search, setSearch] = useState('')
@@ -243,6 +339,9 @@ function EntityPane({ kind, view, busy, save }: {
         <div className="operations-actions"><Button className="operations-primary" disabled={busy}>Save {singular}</Button>
           <Button type="button" onClick={close} disabled={busy}>Cancel</Button></div>
       </form>
+      {editable && (kind === 'staff' || kind === 'service') && (
+        <EntityPhotoManager business={businessId} kind={kind} entity={editable as Staff | Service} onChanged={reload} />
+      )}
     </section>}
   </>
 }
@@ -572,7 +671,8 @@ export function Operations({ id }: { id: string }) {
       <SchedulePane view={view} busy={busy} save={save} />
       <AvailabilityPreview key={id} path={path} view={view} />
     </> :
-      <EntityPane key={pane} kind={pane} view={view} busy={busy} save={save} />)}
+      <EntityPane key={pane} businessId={id} kind={pane} view={view} busy={busy} save={save} reload={() => setRevision(v => v + 1)} />)}
+    {view?.mediaQuota && <p className="muted mt-2">Tenant media storage used: {view.mediaQuota.usedBytes} / {view.mediaQuota.limitBytes} bytes ({view.mediaQuota.blobs} unique blobs)</p>}
     {view?.canManage && (pane==='branch'||pane==='service') && <AssistantSettings business={id}
       branches={view.branches.filter(branch=>branch.active)} services={view.services.filter(service=>service.active)} />}
     {view?.canManage && pane==='branch' && <IndustryTemplate business={id} />}

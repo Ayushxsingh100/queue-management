@@ -62,6 +62,9 @@ export class QueueInvalidationRoom extends DurableObject<{ DB: D1Database }> {
       kind: headers.get('X-Queue-Audience'),
       entryId: headers.get('X-Queue-Entry'),
       digest: headers.get('X-Queue-Digest'),
+      authMode: headers.get('X-Queue-Auth-Mode') ?? 'legacy',
+      visitKind: headers.get('X-Queue-Visit-Kind'),
+      visitId: headers.get('X-Queue-Visit-Id'),
       expires: queueSocketExpiry(Date.now()),
     }
   }

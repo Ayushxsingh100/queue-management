@@ -6,18 +6,19 @@ export const permissions = [
   'staff.manage','service.manage','schedule.manage','appointment.read','appointment.create','appointment.reschedule',
   'appointment.cancel','appointment.confirm','appointment.check-in','queue.walk-in','queue.read','queue.call','queue.serve',
   'queue.complete','queue.skip','queue.transfer','queue.reassign','queue.priority','queue.configure','crm.read','crm.edit',
-  'analytics.read','crm.export','financial.access','membership.admin','ownership.admin',
+  'analytics.read','crm.export','financial.access','membership.admin','ownership.admin','guest.recover',
 ] as const
 
 export type OperationalPermission = typeof permissions[number]
 const reception = new Set<OperationalPermission>([
   'appointment.read','appointment.create','appointment.reschedule','appointment.cancel','appointment.confirm',
   'appointment.check-in','queue.walk-in','queue.read','queue.call','queue.serve','queue.complete','queue.skip','queue.transfer',
+  'guest.recover',
 ])
 const employee = new Set<OperationalPermission>(['queue.read','queue.serve','queue.complete'])
 const sensitive = new Set<OperationalPermission>([
   'staff.manage','service.manage','schedule.manage','queue.configure','queue.priority','queue.reassign',
-  'crm.edit','crm.export','financial.access','membership.admin','ownership.admin',
+  'crm.edit','crm.export','financial.access','membership.admin','ownership.admin','guest.recover',
 ])
 
 export function permissionIsSensitive(permission:OperationalPermission) {

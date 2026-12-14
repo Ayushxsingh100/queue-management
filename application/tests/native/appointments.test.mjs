@@ -134,3 +134,81 @@ test('independent SQLite connections order booking versus reschedule and release
   assert.equal(moved.starts_at,results[1].ok ? target : day + 760 * minute)
   assert.equal(moved.version,results[1].ok ? 2 : 1)
 })
+
+function freshFull(t) {
+  const allMigrations = readdirSync(directory).filter(name => /^\d{4}_[a-z0-9_]+\.sql$/.test(name)).sort()
+  const parent = resolve(tmpdir())
+  const path = mkdtempSync(join(parent, 'queue-appts-full-'))
+  const file = join(path, 'test.sqlite')
+  const db = new DatabaseSync(file)
+  db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=10000')
+  t.after(() => { db.close(); rmSync(path, { recursive: true, force: true }) })
+  db.exec('BEGIN; ' + allMigrations.map(name => readFileSync(new URL(name, directory), 'utf8')).join('\n') + '\nCOMMIT;')
+  db.exec(`
+    INSERT INTO businesses VALUES('alpha','alpha-native','active');
+    INSERT INTO business_profiles VALUES('alpha','{}',1,1,0);
+    INSERT INTO branches(business_id,id,display_name) VALUES ('alpha','east','East'),('alpha','west','West');
+    INSERT OR IGNORE INTO operation_branches(business_id,id,time_zone,active) VALUES ('alpha','east','UTC',1),('alpha','west','UTC',1);
+    INSERT INTO operation_staff(business_id,id,name,designation,bio,skills,specialisations,active,daily_booking_limit) VALUES
+      ('alpha','shared','Shared staff','','','[]','[]',1,1),
+      ('alpha','other','Other staff','','','[]','[]',1,NULL);
+    INSERT INTO operation_services (business_id,id,name,description,mode,duration_minutes,before_minutes,after_minutes,
+      price_minor,currency,notice_minutes,advance_minutes,instructions,questions,active) VALUES
+      ('alpha','service','Synthetic service','','hybrid',30,5,5,0,'INR',0,1440,'','[]',1);
+    INSERT INTO operation_staff_branches VALUES ('alpha','shared','east'),('alpha','shared','west'),('alpha','other','east');
+    INSERT INTO operation_service_staff VALUES ('alpha','service','shared'),('alpha','service','other');
+    INSERT INTO operation_service_branches VALUES ('alpha','service','east'),('alpha','service','west');
+  `)
+  return { db, file }
+}
+
+test('M06.020: individual staff daily booking limit is enforced atomically across connections and preserves existing bookings when lowered', { timeout: 30_000 }, async t => {
+  const { db, file } = freshFull(t)
+  // Two concurrent bookings for staff 'shared' (limit = 1) at non-overlapping times on same day -> exactly 1 succeeds
+  const outcomes = await runIndependent(file, [
+    { query: bookingSql, params: appointment('alpha', 'race-1', 'east', 'shared', 600) },
+    { query: bookingSql, params: appointment('alpha', 'race-2', 'west', 'shared', 700) },
+  ])
+  assert.equal(outcomes.filter(r => r.ok).length, 1)
+  assert.match(outcomes.find(r => !r.ok).message, /staff_daily_limit/)
+
+  // Updating notes on the existing booking does NOT self-count against the full day limit
+  const winnerId = outcomes.find(r => r.ok).rows[0].id
+  db.prepare(`UPDATE appointments SET notes='Rescheduled same slot',version=version+1 WHERE business_id='alpha' AND id=?`).run(winnerId)
+
+  // Staff 'other' has NULL (unlimited), so 2 bookings succeed, then lowering limit to 1 preserves both existing bookings and blocks a 3rd
+  db.prepare(bookingSql).get(...appointment('alpha', 'other-1', 'east', 'other', 800))
+  db.prepare(bookingSql).get(...appointment('alpha', 'other-2', 'east', 'other', 900))
+  db.exec("UPDATE operation_staff SET daily_booking_limit=1 WHERE business_id='alpha' AND id='other'")
+  assert.equal(db.prepare("SELECT count(*) AS n FROM appointments WHERE staff_id='other'").get().n, 2)
+  assert.throws(() => db.prepare(bookingSql).get(...appointment('alpha', 'other-3', 'east', 'other', 1000)), /staff_daily_limit/)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+})
+
+test('M18.014: issued platform subscription invoices are financially immutable in SQLite triggers', t => {
+  const { db } = freshFull(t)
+  db.exec(`
+    INSERT INTO users(id,status) VALUES('owner','active');
+    INSERT INTO platform_audit(id,actor_id,business_id,action,reason,at)
+      VALUES('audit-1','owner','alpha','create-subscription-invoice','test audit',1000);
+    INSERT INTO platform_subscription_invoices(
+      id,business_id,invoice_number,period_kind,period_version,status,plan_id,plan_name,
+      period_start,period_end,subtotal_minor,discount_minor,tax_bps,tax_minor,total_minor,currency,
+      snapshot_json,issued_at,created_by,audit_id,created_at
+    ) VALUES(
+      'inv-1','alpha','SYN-SUB-000001','commercial',1,'issued','plan-1','Local Plan',
+      1000,2000,10000,0,0,0,10000,'INR',
+      '{"synthetic":true}',1500,'owner','audit-1',1000
+    );
+  `)
+  assert.throws(
+    () => db.exec("UPDATE platform_subscription_invoices SET total_minor=0 WHERE id='inv-1'"),
+    /platform_invoice_immutable/,
+  )
+  assert.throws(
+    () => db.exec("UPDATE platform_subscription_invoices SET status='draft',issued_at=NULL WHERE id='inv-1'"),
+    /platform_invoice_immutable/,
+  )
+  db.exec("UPDATE platform_subscription_invoices SET status='voided' WHERE id='inv-1'")
+  assert.equal(db.prepare("SELECT status FROM platform_subscription_invoices WHERE id='inv-1'").get().status, 'voided')
+})

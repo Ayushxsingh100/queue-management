@@ -10,7 +10,7 @@ import { VisitFeedback } from './visit-feedback'
 
 interface Named { id: string; name: string; active?: boolean }
 interface Branch extends Named { timeZone?: string }
-interface Staff extends Named { branchIds?: string[]; availability?: string }
+interface Staff extends Named { branchIds?: string[]; availability?: string; availabilityStatus?: string }
 interface Service extends Named { branchIds?: string[]; staffIds?: string[]; mode?: string }
 interface DisplaySettings { enabled: boolean; announcement?: string; instructions?: string; delayMinutes?: number | null }
 type QueueAccess='manager'|'branch-administrator'|'receptionist'|'employee'
@@ -22,17 +22,20 @@ interface Lane extends Named {
 }
 interface Entry {
   id: string; laneId: string; customerName?: string; source: string; status: string; token: number; day: string
+  displayToken?: string | null; originToken?: number | null; position?: number | null
   serviceId: string; staffId?: string; version: number; priority?: number; estimate?: { min: number; max: number } | null
 }
 interface QueueEvent { laneId: string; entryId?: string; version: number; status: string; at: number; reason?: string }
+interface ConsolidationBatch { id: string; sourceLaneId: string; destinationLaneId: string; movedCount: number; createdAt: number }
 interface Catalog { lanes: Lane[]; branches: Branch[]; services: Service[] }
-interface Dashboard extends Catalog { entries: Entry[]; staff: Staff[]; events: QueueEvent[]; appointments?: Appointment[]; access?:QueueAccess }
-interface Pass { id: string; token: number; day: string; status: string }
+interface Dashboard extends Catalog { entries: Entry[]; staff: Staff[]; events: QueueEvent[]; appointments?: Appointment[]; access?:QueueAccess; consolidations?: ConsolidationBatch[] }
+interface Pass { id: string; token: number; day: string; status: string; displayToken?: string | null }
 interface GuestPass extends Pass {
-  branchName?: string; businessName?: string; serviceName?: string; ahead?: number; estimate?: { min: number; max: number } | null
+  branchName?: string; businessName?: string; serviceName?: string; ahead?: number; position?: number | null; totalWaiting?: number
+  estimate?: { min: number; max: number } | null
   appointmentId?: string | null
   appointmentAt?: number | null
-  epoch: string; version: number; laneStatus: string; serving: number[]; canCancel?: boolean; assignedStaffName?: string
+  epoch: string; version: number; laneId?: string; laneStatus: string; serving: number[]; canCancel?: boolean; assignedStaffName?: string
   plannedServiceMinutes?: number; estimatedStart?: { earliest:number; latest:number } | null
 }
 interface WaitingSnapshot {
@@ -272,10 +275,11 @@ function QueueEntry({ entry, lane, data, staffId, busy, submit, access }: {
 
   return <li className="queue-entry">
     <div className="queue-entry-info">
-      <span className="queue-token" aria-label={'Token ' + entry.token}>{entry.token}</span>
+      <span className="queue-token" aria-label={'Token ' + (entry.displayToken ?? entry.token)}>{entry.displayToken ?? entry.token}</span>
       <div><strong>{entry.customerName || 'Visitor'}</strong>
         <p className="muted">{data.services.find(item => item.id === entry.serviceId)?.name}
-          {' · '}{words(entry.source)}{staff && ' · ' + staff.name}</p>
+          {' · '}{words(entry.source)}{staff && ' · ' + staff.name}
+          {entry.position != null && entry.status === 'waiting' && ` · Position #${entry.position}`}</p>
         {entry.status === 'waiting' && entry.estimate !== undefined && <p className="muted">
           {entry.estimate ? 'Estimated wait ' + entry.estimate.min + '–' + entry.estimate.max + ' minutes' : 'Wait estimate unavailable'}
         </p>}
@@ -474,6 +478,95 @@ function LanePanel({ data, lane, path, slug, busy, reload, submit, access }: {
   </div>
 }
 
+function ConsolidationPanel({ path, data, busy, onConsolidated }: {
+  path: string; data: Dashboard; busy: boolean; onConsolidated: () => void
+}) {
+  const [sourceId, setSourceId] = useState('')
+  const [destId, setDestId] = useState('')
+  const [preview, setPreview] = useState<{
+    compatible: boolean; reasons: string[]; movedCount: number; activeClaims: number; skippedCount: number
+    sourceLane: { id: string; name: string; version: number }
+    destinationLane: { id: string; name: string; version: number }
+    entries: { entryId: string; sourceToken: number; destinationToken: number; displayToken: string; customerName: string }[]
+  }>()
+  const [status, setStatus] = useState('')
+  const [working, setWorking] = useState(false)
+  const activeLanes = data.lanes.filter(l => l.status !== 'closed')
+  const sameBranchDest = activeLanes.filter(l => l.id !== sourceId && (!sourceId || l.branchId === activeLanes.find(s => s.id === sourceId)?.branchId))
+
+  async function runPreview() {
+    if (!sourceId || !destId || working || busy) return
+    setWorking(true); setStatus(''); setPreview(undefined)
+    try {
+      const res = await call<NonNullable<typeof preview>>(
+        `${path}/consolidate/preview?source=${encodeURIComponent(sourceId)}&destination=${encodeURIComponent(destId)}`,
+      )
+      setPreview(res)
+    } catch (error) { setStatus(queueError(error)) }
+    finally { setWorking(false) }
+  }
+
+  async function confirmConsolidation() {
+    if (!preview?.compatible || working || busy) return
+    setWorking(true); setStatus('')
+    try {
+      const res = await write<{ movedCount: number }>(path + '/consolidate', {
+        sourceLaneId: preview.sourceLane.id,
+        destinationLaneId: preview.destinationLane.id,
+        sourceVersion: preview.sourceLane.version,
+        destinationVersion: preview.destinationLane.version,
+      }, 'POST', { 'Idempotency-Key': crypto.randomUUID() })
+      setPreview(undefined)
+      setSourceId(''); setDestId('')
+      setStatus(`Consolidated ${res.movedCount} waiting entries and closed source lane.`)
+      onConsolidated()
+    } catch (error) { setStatus(queueError(error)) }
+    finally { setWorking(false) }
+  }
+
+  if (activeLanes.length < 2 && !status && !(data.consolidations?.length)) return null
+  return <details className="queue-display-settings mt-3" open={Boolean(status) || undefined}>
+    <summary>Consolidate compatible lanes</summary>
+    <div className="queue-form mt-3">
+      {activeLanes.length >= 2 && <>
+        <div className="queue-fields">
+          <Field label="Source lane (will close)">
+            <select className="ui-input" value={sourceId} onChange={e => { setSourceId(e.target.value); setPreview(undefined) }}>
+              <option value="">Select source lane</option>
+              {activeLanes.map(l => <option key={l.id} value={l.id}>{l.name} ({l.mode})</option>)}
+            </select>
+          </Field>
+          <Field label="Destination lane">
+            <select className="ui-input" value={destId} onChange={e => { setDestId(e.target.value); setPreview(undefined) }}>
+              <option value="">Select destination lane</option>
+              {sameBranchDest.map(l => <option key={l.id} value={l.id}>{l.name} ({l.mode})</option>)}
+            </select>
+          </Field>
+        </div>
+        <div><Button type="button" disabled={!sourceId || !destId || working || busy} onClick={() => void runPreview()}>
+          Preview consolidation
+        </Button></div>
+      </>}
+      {status && <p role="status">{status}</p>}
+      {preview && <div className="queue-message">
+        <p><strong>{preview.compatible ? 'Compatible for consolidation' : 'Incompatible lanes'}</strong> · {preview.movedCount} waiting to move · {preview.activeClaims} active claims · {preview.skippedCount} skipped</p>
+        {!preview.compatible && <ul className="mt-2">{preview.reasons.map(r => <li key={r}>{words(r)}</li>)}</ul>}
+        {preview.compatible && preview.entries.length > 0 && <ul className="mt-2">
+          {preview.entries.map(e => <li key={e.entryId}>
+            {e.customerName}: original #{e.sourceToken} → {e.displayToken} (dest #{e.destinationToken})
+          </li>)}
+        </ul>}
+        {preview.compatible && <div className="mt-2">
+          <Button type="button" disabled={working || busy} onClick={() => void confirmConsolidation()}>Confirm lane consolidation</Button>
+        </div>}
+      </div>}
+      {Boolean(data.consolidations?.length) && <ul className="queue-events mt-2">
+        {data.consolidations!.map(c => <li key={c.id}>Consolidated {c.movedCount} entries ({c.sourceLaneId} → {c.destinationLaneId})</li>)}
+      </ul>}
+    </div>
+  </details>
+}
+
 export function QueueDashboard({ id, slug, businessName, access='manager' }: { id: string; slug?: string; businessName?: string;access?:QueueAccess }) {
   const path = '/workspaces/' + encodeURIComponent(id) + '/queue'
   const heading = useId()
@@ -535,6 +628,7 @@ export function QueueDashboard({ id, slug, businessName, access='manager' }: { i
         {data.lanes.map(item => <option key={item.id} value={item.id}>{data.branches.find(branch => branch.id === item.branchId)?.name} · {item.name}</option>)}
       </select></Field>
       <LanePanel key={lane.id} data={data} lane={lane} path={path} slug={slug} busy={busy} reload={reload} submit={submit} access={data.access??access} />
+      {access === 'manager' && <ConsolidationPanel path={path} data={data} busy={busy} onConsolidated={reload} />}
     </div>}
   </section>
     {slug && businessName && data && <QueueQr slug={slug} businessName={businessName}
@@ -601,11 +695,12 @@ export function QueuePass({ id }: { id: string }) {
     {(feedback || Boolean(error)) && <p role="alert" className="queue-message mt-3">{feedback || queueError(error)}</p>}
     {detail && key && <div className="queue-form mt-3">
       <p>{[detail.businessName, detail.branchName, detail.serviceName].filter(Boolean).join(' · ')}</p>
-      <div className="queue-lane-title" aria-live="polite"><p>Token <strong>{detail.token}</strong> · {detail.day}</p>
+      <div className="queue-lane-title" aria-live="polite"><p>Token <strong>{detail.displayToken ?? detail.token}</strong> · {detail.day}</p>
         <span className="queue-state">{words(detail.status)}</span>
       </div>
       {detail.laneStatus && detail.laneStatus !== 'open' && <p className="queue-message">This queue is {words(detail.laneStatus)}.</p>}
       {detail.status === 'called' && <p className="queue-message" role="status">Your token has been called.</p>}
+      {detail.position != null && detail.status === 'waiting' && <p>Queue position <strong>#{detail.position}</strong>{detail.totalWaiting ? ` of ${detail.totalWaiting}` : ''}</p>}
       {detail.ahead !== undefined && detail.ahead !== null && detail.status === 'waiting' && <p>People ahead <strong>{detail.ahead}</strong></p>}
       {detail.status === 'waiting' && (detail.estimate ? <p>Estimated wait <strong>{detail.estimate.min}–{detail.estimate.max} minutes</strong></p> :
         <p className="muted">Wait estimate unavailable.</p>)}

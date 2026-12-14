@@ -3,8 +3,11 @@ import { Button,Input } from './components'
 import { call,describeError } from './identity-client'
 import { inr,useFinanceWrite } from './payment'
 
+type InvoiceRow = { id: string; invoiceNumber: string; periodVersion: number; status: string; planName: string; totalMinor: number; currency: string; issuedAt: number | null }
+type PaymentRow = { id: string; invoiceId: string | null; periodVersion: number; amountMinor: number; currency: string; method: string; reference: string; status: string; recordedAt: number }
 type Catalogue={ plans:{plan_id:string;version:number;name:string;price_minor:number;interval:string}[];
-  requests:{id:string;plan_id:string;state:string}[];effective?:{plan_id:string;effective_state:string} }
+  requests:{id:string;plan_id:string;state:string}[];effective?:{plan_id:string;effective_state:string};
+  invoices?: InvoiceRow[]; payments?: PaymentRow[] }
 
 export function CommercialPlans({business}:{business:string}) {
   const path='/workspaces/'+business+'/commercial-plans'
@@ -45,6 +48,14 @@ export function CommercialPlans({business}:{business:string}) {
         <Button disabled={busy}>Request platform plan</Button>
       </form>)}
       {catalogue.requests.map(item=><p key={item.id}>{item.plan_id} · {item.state}</p>)}
+      {catalogue.invoices && catalogue.invoices.length > 0 && <div className="mt-3">
+        <h4>Synthetic platform subscription invoices (read-only)</h4>
+        <ul>{catalogue.invoices.map(inv => <li key={inv.id}>{inv.invoiceNumber} · {inv.planName} · {inv.status} · {inr(inv.totalMinor)}</li>)}</ul>
+      </div>}
+      {catalogue.payments && catalogue.payments.length > 0 && <div className="mt-3">
+        <h4>Recorded platform subscription settlements</h4>
+        <ul>{catalogue.payments.map(pay => <li key={pay.id}>{pay.reference} · {pay.method} · {pay.status} · {inr(pay.amountMinor)}</li>)}</ul>
+      </div>}
     </>}
   </section>
 }

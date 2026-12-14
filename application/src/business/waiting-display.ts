@@ -1,5 +1,6 @@
 import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
 import { Rejected } from '../identity/protocol'
+import { rankWaitingCandidates, type QueueCandidate, type QueuePolicy } from '../domain/queue'
 import { query, type Query, type Store } from '../persistence/d1/store'
 import { bookingDay } from './availability'
 import { flag, id, integer, text } from './operations-input'
@@ -42,9 +43,15 @@ export async function publicWaiting(store: Store, business: string, laneId: stri
   const day = bookingDay(zone.timeZone, Date.now())
   const row = await store.first<{
     epoch: string; version: number; businessName: string; branchName: string; laneStatus: string
-    serving: string; upcoming: string; announcement: string; instructions: string; delayMinutes: number | null
+    mode: QueuePolicy['mode']; appointmentStreak: number; earlyMinutes: number; lateMinutes: number
+    fairnessMinutes: number; burstLimit: number
+    serving: string; waiting: string; announcement: string; instructions: string; delayMinutes: number | null
   }>(query(`
-    SELECT l.epoch,l.event_version AS version,
+    SELECT l.epoch,l.event_version AS version,l.mode,l.appointment_streak AS appointmentStreak,
+      coalesce((SELECT lp.early_minutes FROM queue_lane_policies lp WHERE lp.business_id=l.business_id AND lp.lane_id=l.id),10) AS earlyMinutes,
+      coalesce((SELECT lp.late_minutes FROM queue_lane_policies lp WHERE lp.business_id=l.business_id AND lp.lane_id=l.id),15) AS lateMinutes,
+      coalesce((SELECT lp.fairness_minutes FROM queue_lane_policies lp WHERE lp.business_id=l.business_id AND lp.lane_id=l.id),40) AS fairnessMinutes,
+      coalesce((SELECT lp.burst_limit FROM queue_lane_policies lp WHERE lp.business_id=l.business_id AND lp.lane_id=l.id),2) AS burstLimit,
       json_extract(p.profile_json,'$.name') AS businessName,branch.display_name AS branchName,l.status AS laneStatus,
       d.announcement,d.instructions,d.delay_minutes AS delayMinutes,
       (SELECT json_group_array(token) FROM (
@@ -52,17 +59,38 @@ export async function publicWaiting(store: Store, business: string, laneId: stri
         WHERE business_id=l.business_id AND lane_id=l.id AND local_day=? AND status IN ('called','serving')
         ORDER BY token LIMIT 12
       )) AS serving,
-      (SELECT json_group_array(token) FROM (
-        SELECT token FROM queue_entries
+      (SELECT json_group_array(json_object(
+        'id',e.id,'laneId',e.lane_id,'serviceId',e.service_id,'source',e.source,'token',e.token,
+        'joinedAt',e.joined_at,'manualPriority',e.priority,'servicePriority',s.queue_priority,
+        'durationMinutes',s.duration_minutes+s.before_minutes+s.after_minutes,
+        'assignedStaffId',e.staff_id,'appointmentAt',a.starts_at
+      )) FROM (
+        SELECT * FROM queue_entries
         WHERE business_id=l.business_id AND lane_id=l.id AND local_day=? AND status='waiting'
-        ORDER BY token LIMIT 8
-      )) AS upcoming
+        ORDER BY joined_at,id LIMIT 64
+      ) e JOIN operation_services s ON s.business_id=e.business_id AND s.id=e.service_id
+        LEFT JOIN appointments a ON a.business_id=e.business_id AND a.id=e.appointment_id) AS waiting
     ${publicDisplay} AND o.time_zone=?
   `,day,day,business,lane,zone.timeZone))
   if (!row) throw unavailable()
-  const { delayMinutes, serving, upcoming, ...safe } = row
+  const { delayMinutes, serving, waiting, mode, appointmentStreak, earlyMinutes, lateMinutes, fairnessMinutes, burstLimit, ...safe } = row
+  const now = Date.now()
+  const parsedWaiting = JSON.parse(waiting) as (QueueCandidate & { token: number })[]
+  const tokenById = new Map(parsedWaiting.map(item => [item.id, item.token]))
+  const ranked = rankWaitingCandidates(
+    parsedWaiting.map(item => ({
+      ...item,
+      eligibleAt: item.appointmentAt == null ? item.joinedAt : Math.max(item.joinedAt, item.appointmentAt - earlyMinutes * 60_000),
+      appointmentAt: item.appointmentAt ?? undefined,
+      assignedStaffId: item.assignedStaffId ?? undefined,
+    })),
+    now,
+    { mode, maxWalkInWaitMinutes: fairnessMinutes, appointmentGraceMinutes: lateMinutes, appointmentBurstLimit: burstLimit },
+    appointmentStreak,
+  )
+  const upcoming = ranked.slice(0, 8).map(item => tokenById.get(item.id)!).filter((t): t is number => t != null)
   // A fresh branch-local day starts a new board, without relabelling a prior day's tokens.
-  return { ...safe, day, serving: JSON.parse(serving) as number[], upcoming: JSON.parse(upcoming) as number[],
+  return { ...safe, day, serving: JSON.parse(serving) as number[], upcoming,
     ...(delayMinutes === null ? {} : { delayMinutes }) }
 }
 

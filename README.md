@@ -6,12 +6,12 @@ Queue Management combines scheduled appointments and walk-in visits in one queue
 
 ## Features
 
-- Appointment availability by branch, service and staff, with booking, rescheduling, cancellation and waitlist recovery.
-- Hybrid queues with sequential tokens, check-in, staff dispatch, transfers and private wait estimates.
-- Branded booking pages, QR links and public waiting displays that show token numbers.
-- Passkey-based business accounts, branch-scoped staff permissions and separate platform administration.
-- A booking assistant with typed English, Hindi and Hinglish input. It checks availability and asks the customer to confirm.
-- Local reporting, customer and visit history, in-app notifications and a synthetic payment ledger.
+- Appointment availability by branch, service and staff, including bounded multi-session recurrence, conflict preview, individual staff daily booking limits, rescheduling, cancellation and waitlist recovery.
+- Hybrid queues with sequential tokens, check-in, staff dispatch, transfers, compatible lane consolidation preserving original tokens, service priorities and bounded private wait estimates.
+- Branded booking pages, bounded staff and service photos (respecting public/private visibility), QR links and public waiting displays that show token numbers.
+- Passkey-based business accounts, branch-scoped staff permissions, separate platform administration (including synthetic platform subscription invoicing and tenant integration policy oversight) and staff-assisted guest credential recovery.
+- A deterministic booking assistant with typed English, Hindi and Hinglish input, category/description recommendations (non-medical), detail capture with pre-confirmation editing and explicit customer confirmation.
+- Local reporting (with `.csv`, native `.xlsx` and printable exports), customer preferences and timeline history, configurable in-app/synthetic notification and email templates, opt-in follow-ups, upcoming-turn alerts, local synthetic payment status notifications and a bounded unattended local scheduler.
 
 ## Architecture
 
@@ -62,11 +62,11 @@ npm run test:integration
 npm run test:browser
 ```
 
-To verify packaging locally, run `npm run build:worker` followed by `npm run check:artifacts`. The Worker build command uses Wrangler dry-run. The last acceptance checkpoint recorded 135 passing tests, including one complete 23-case identity run.
+To verify packaging locally, run `npm run build:worker` followed by `npm run check:artifacts`. The Worker build command uses Wrangler dry-run. The verified schema v41 checkpoint recorded 140 passing application test cases (`50` unit, `50` native SQLite including `SIGKILL` scheduler crash recovery and tenant shard portability, `4` Worker integration, `7` browser, and `29` isolated identity Playwright cases) plus `12` passing `phase0-poc` cases (`8` unit, `4` end-to-end) and staged D1 migration verification (`0001`–`0041`).
 
 ## Current limitations
 
-Production identity remains disabled in the shipping Worker. The isolated HTTPS candidate includes guest credential exchange and a linked queue snapshot. Recovery after losing both credentials and live socket handoff remain open. Unattended execution currently covers locally authorised appointment no-show processing. Compatible queue consolidation and expanded recurrence remain incomplete. Payments, provider messaging and integration delivery use local synthetic workflows or disabled adapters. Hosted capacity and comprehensive accessibility acceptance remain unverified.
+Production identity, external payments, real customer messaging/email delivery, custom business subdomains and external CRM connectors remain disabled or deferred pending hosted review. The isolated HTTPS candidate supports atomic guest credential exchange/device handoff, staff-assisted guest recovery (requiring staff verification rather than self-asserted contact lookups) and cookie-authorised appointment-to-queue WebSocket reconnection while keeping the shipping production entry disabled. Local unattended scheduling runs on synthetic businesses via explicit opt-in grants and bounded leases without hosted cron triggers. Hosted capacity and formal third-party accessibility certification remain unverified; role-based local accessibility checks cover synthetic workspace and customer workflows.
 
 Public waiting estimates use bounded simulation and report unavailable when the lane lacks a usable aggregate range. Staff can set service priority in hybrid scheduling modes while appointment precedence and aging rules still apply. See the [architecture overview](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md) and [release limitations](docs/LIMITATIONS.md).
 

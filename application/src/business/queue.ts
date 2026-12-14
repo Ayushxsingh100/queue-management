@@ -6,7 +6,7 @@ import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identi
 import { digest, Rejected, validSecret } from '../identity/protocol'
 import { isConstraint } from '../identity/passkeys'
 import { query, type Query, type Store } from '../persistence/d1/store'
-import { chooseQueueDispatch, estimateQueue, type QueueCandidate, type QueuePolicy, type QueueStaff } from '../domain/queue'
+import { chooseQueueDispatch, estimateQueue, rankWaitingCandidates, type QueueCandidate, type QueuePolicy, type QueueStaff } from '../domain/queue'
 import { findAvailability, type Calendar, type InstantRange, type WeeklyWindow } from '../domain/availability'
 import { displayPreferences, publicWaitingTarget } from './waiting-display'
 import { appointmentGuard, operationalGuard, permissionIsSensitive, type OperationalPermission } from './operational-permissions'
@@ -23,7 +23,8 @@ type Lane={id:string;branchId:string;serviceId:string|null;staffId:string|null;n
   arrivalMinutes:number;earlyMinutes:number;lateMinutes:number;fairnessMinutes:number;burstLimit:number;weeklyHours:string|null}
 type Entry={id:string;laneId:string;branchId:string;serviceId:string;staffId:string|null;appointmentId:string|null;
   source:QueueCandidate['source'];status:string;token:number;day:string;joinedAt:number;priority:number;version:number;
-  startedAt:number|null;durationMinutes:number;bufferMinutes:number;appointmentAt:number|null;customerName:string;servicePriority:number}
+  startedAt:number|null;durationMinutes:number;bufferMinutes:number;appointmentAt:number|null;customerName:string;servicePriority:number;
+  originLaneId:string|null;originToken:number|null;displayToken:string|null}
 
 const laneSelect=`SELECT q.id,q.branch_id AS branchId,q.service_id AS serviceId,q.staff_id AS staffId,q.name,q.status,q.mode,
   q.daily_limit AS dailyLimit,q.epoch,q.event_version AS eventVersion,q.version,q.appointment_streak AS appointmentStreak,
@@ -35,6 +36,7 @@ const laneSelect=`SELECT q.id,q.branch_id AS branchId,q.service_id AS serviceId,
 const entrySelect=`SELECT e.id,e.lane_id AS laneId,e.branch_id AS branchId,e.service_id AS serviceId,e.staff_id AS staffId,
   e.appointment_id AS appointmentId,e.source,e.status,e.token,e.local_day AS day,e.joined_at AS joinedAt,e.started_at AS startedAt,e.priority,
   e.version,e.customer_name AS customerName,s.queue_priority AS servicePriority,
+  e.origin_lane_id AS originLaneId,e.origin_token AS originToken,e.display_token AS displayToken,
   s.duration_minutes+s.before_minutes+s.after_minutes AS durationMinutes,s.before_minutes+s.after_minutes AS bufferMinutes,a.starts_at AS appointmentAt
   FROM queue_entries e JOIN operation_services s ON s.business_id=e.business_id AND s.id=e.service_id
   LEFT JOIN appointments a ON a.business_id=e.business_id AND a.id=e.appointment_id`
@@ -167,19 +169,54 @@ export function publicWaitRange(ranges: readonly (ReturnType<typeof waitRange>)[
     max:Math.ceil(Math.max(...known.map(range=>range.max))/5)*5}
 }
 
+type CachedEstimate = { expiresAt: number; value: { min: number; max: number } | null }
+const estimateCache = new Map<string, CachedEstimate>()
+const estimateInflight = new Map<string, Promise<{ min: number; max: number } | null>>()
+const ESTIMATE_TTL_MS = 15_000
+const ESTIMATE_CACHE_MAX = 128
+
+export function clearPublicEstimateCache() {
+  estimateCache.clear()
+  estimateInflight.clear()
+}
+
 export async function publicQueueEstimate(store:Store,business:string,laneId:string,snapshot:{epoch:string;version:number;day:string}) {
   const scope=publicAuthority(business)
   const lane=await laneById(store,business,laneId,scope)
   if(lane.status!=='open' || lane.epoch!==snapshot.epoch || lane.eventVersion!==snapshot.version) return null
-  const entries=await laneEntries(store,business,laneId,scope)
-  const waiting=entries.filter(entry=>entry.day===snapshot.day && entry.status==='waiting')
-  if(entries.length>=65 || waiting.length<2) return null
   const now=Date.now()
   if(bookingDay(lane.timeZone,now)!==snapshot.day) return null
-  const estimates=new Map((await queueEstimates(store,business,lane,scope,now,entries)).map(result=>[result.entryId,result]))
-  const target=await publicWaitingTarget(store,business,laneId)
-  if(target.epoch!==snapshot.epoch || target.eventVersion!==snapshot.version) return null
-  return publicWaitRange(waiting.map(entry=>waitRange(estimates.get(entry.id),now)))
+  const scheduleRow=await store.first<{version:number}>(query('SELECT version FROM business_schedule_revision WHERE business_id=?',business))
+  const scheduleRevision=scheduleRow?.version ?? 0
+  const cacheKey=[business,laneId,snapshot.day,snapshot.epoch,snapshot.version,scheduleRevision].join(':')
+  const cached=estimateCache.get(cacheKey)
+  if(cached && cached.expiresAt>now) return cached.value
+  const pending=estimateInflight.get(cacheKey)
+  if(pending) return pending
+
+  const compute = (async () => {
+    const entries=await laneEntries(store,business,laneId,scope)
+    const waiting=entries.filter(entry=>entry.day===snapshot.day && entry.status==='waiting')
+    if(entries.length>=65 || waiting.length<2) return null
+    const estimates=new Map((await queueEstimates(store,business,lane,scope,now,entries)).map(result=>[result.entryId,result]))
+    const [target, latestRevision]=await Promise.all([
+      publicWaitingTarget(store,business,laneId),
+      store.first<{version:number}>(query('SELECT version FROM business_schedule_revision WHERE business_id=?',business)),
+    ])
+    if(target.epoch!==snapshot.epoch || target.eventVersion!==snapshot.version || (latestRevision?.version ?? 0)!==scheduleRevision) {
+      return null
+    }
+    const range=publicWaitRange(waiting.map(entry=>waitRange(estimates.get(entry.id),now)))
+    if(estimateCache.size>=ESTIMATE_CACHE_MAX) {
+      const oldest=estimateCache.keys().next().value
+      if(oldest!==undefined) estimateCache.delete(oldest)
+    }
+    estimateCache.set(cacheKey,{expiresAt:Date.now()+ESTIMATE_TTL_MS,value:range})
+    return range
+  })()
+  estimateInflight.set(cacheKey,compute)
+  try { return await compute }
+  finally { estimateInflight.delete(cacheKey) }
 }
 
 export async function queueSnapshot(store:Store,business:string,session:Session,requested?:string) {
@@ -245,10 +282,16 @@ export async function queueSnapshot(store:Store,business:string,session:Session,
   const now=Date.now()
   const estimates=lane ? await queueEstimates(store,business,lane,scope,now,entries) : []
   const waits=new Map(estimates.map(result=>[result.entryId,waitRange(result,now)]))
+  const ranked=lane ? rankWaitingCandidates(candidates(entries,lane),now,policy(lane),lane.appointmentStreak,estimates) : []
+  const positions=new Map(ranked.map((item,idx)=>[item.id,idx+1]))
   const display=lane ? await displayPreferences(store,business,lane.id,scope) : undefined
+  const consolidations=await store.list(query(
+    `SELECT id,source_lane_id AS sourceLaneId,destination_lane_id AS destinationLaneId,moved_count AS movedCount,created_at AS createdAt
+     FROM queue_consolidation_batches WHERE business_id=? AND ${scope.text} ORDER BY created_at DESC LIMIT 10`,
+    business,...scope.values))
   return {lanes:lanes.map(item=>item.id===lane?.id ? {...item,display} : item),
-    entries:entries.map(entry=>({...entry,estimate:waits.get(entry.id) ?? null})),
-    branches,staff:decode(staff),services:decode(services),events,appointments}
+    entries:entries.map(entry=>({...entry,estimate:waits.get(entry.id) ?? null,position:positions.get(entry.id) ?? null})),
+    branches,staff:decode(staff),services:decode(services),events,appointments,consolidations}
 }
 
 export async function repairQueuePublication(store:Store,business:string,session:Session,laneId:string,notify?:QueueNotifier) {
@@ -644,14 +687,296 @@ async function readQueuePass(store:Store,access:Query,revealName:boolean) {
   const simulation=status==='waiting' ? await queueEstimates(store,businessId,lane,scope,now,entries) : []
   const result=simulation.find(entry=>entry.entryId===id)
   const estimate=waitRange(result,now)
-  const likely=result?.likelyStart
-  const ahead=likely!=null ? simulation.filter(item=>item.likelyStart!=null && item.likelyStart<likely).length : undefined
+  const ranked=status==='waiting' ? rankWaitingCandidates(candidates(entries,lane),now,policy(lane),lane.appointmentStreak,simulation) : []
+  const ordinalIndex=status==='waiting' ? ranked.findIndex(item=>item.id===id) : -1
+  const position=ordinalIndex>=0 ? ordinalIndex+1 : null
+  const ahead=ordinalIndex>=0 ? ordinalIndex : undefined
+  const totalWaiting=ranked.length
   const canCancel=record.source==='walk-in' && ['waiting','skipped'].includes(status)
   if(!await store.first(query('SELECT 1 FROM queue_entries e JOIN queue_lanes q ON q.business_id=e.business_id AND q.id=e.lane_id'+
     ' WHERE q.epoch=? AND q.event_version=? AND '+access.text,lane.epoch,lane.eventVersion,...access.values))) return
-  return {id,token,day,status,branchName,businessName,serviceName,appointmentId,assignedStaffName,canCancel,ahead,estimate,
+  return {id,laneId:record.laneId,token,displayToken:record.displayToken,originToken:record.originToken,originLaneId:record.originLaneId,
+    day,status,branchName,businessName,serviceName,appointmentId,assignedStaffName,canCancel,ahead,position,totalWaiting,estimate,
     ...(revealName ? {customerName:record.customerName} : {}),
     plannedServiceMinutes:record.durationMinutes-record.bufferMinutes,
     estimatedStart:estimate ? {earliest:now+estimate.min*minute,latest:now+estimate.max*minute} : null,
     appointmentAt:record.appointmentAt,serving:numbers,laneStatus:lane.status,epoch:lane.epoch,version:lane.eventVersion}
+}
+
+
+interface ConsolidationEvaluation {
+  compatible: boolean
+  reasons: string[]
+  source: Lane
+  destination: Lane
+  waitingEntries: Entry[]
+  activeClaims: number
+  skippedCount: number
+  destActiveCount: number
+  destLastToken: number
+  destDay: string
+  previewEntries: {
+    entryId: string
+    sourceToken: number
+    destinationToken: number
+    displayToken: string
+    source: string
+    appointmentId: string | null
+    customerName: string
+  }[]
+}
+
+async function evaluateConsolidation(
+  store: Store,
+  business: string,
+  sourceLaneId: string,
+  destinationLaneId: string,
+  scope: Query,
+  stamp: number,
+): Promise<ConsolidationEvaluation> {
+  const source = await laneById(store, business, sourceLaneId, scope)
+  const destination = await laneById(store, business, destinationLaneId, scope)
+  const reasons: string[] = []
+  if (source.id === destination.id) reasons.push('same_lane')
+  if (source.branchId !== destination.branchId) reasons.push('different_branch')
+  if (source.status === 'closed') reasons.push('source_lane_closed')
+  if (destination.status === 'closed') reasons.push('destination_lane_closed')
+  if (source.mode !== destination.mode) reasons.push('incompatible_queue_mode')
+  if (destination.serviceId !== null && destination.serviceId !== source.serviceId) reasons.push('incompatible_lane_service')
+  if (destination.staffId !== null && destination.staffId !== source.staffId) reasons.push('incompatible_lane_staff')
+  if (destination.arrivalMinutes < source.arrivalMinutes || destination.earlyMinutes < source.earlyMinutes ||
+      destination.lateMinutes < source.lateMinutes) {
+    reasons.push('incompatible_lane_policy')
+  }
+  if (destination.weeklyHours !== null && destination.weeklyHours !== source.weeklyHours) {
+    const destCal = laneCalendar(destination)
+    if (destCal && !findAvailability({ from: Math.floor(stamp / minute) * minute, to: Math.floor(stamp / minute) * minute + minute,
+        now: Math.floor(stamp / minute) * minute, durationMinutes: 1, stepMinutes: 1, limit: 1, calendars: [destCal] }).length) {
+      reasons.push('destination_outside_operating_hours')
+    }
+  }
+  const sourceEntries = await store.list<Entry>(query(
+    `${entrySelect} WHERE e.business_id=? AND e.lane_id=? AND e.status IN ('waiting','called','serving','skipped')
+     AND ${scope.text} ORDER BY e.joined_at,e.id LIMIT 65`,
+    business, source.id, ...scope.values))
+  const activeClaims = sourceEntries.filter(item => item.status === 'called' || item.status === 'serving').length
+  const skippedCount = sourceEntries.filter(item => item.status === 'skipped').length
+  const waitingEntries = sourceEntries.filter(item => item.status === 'waiting')
+  if (activeClaims > 0) reasons.push('source_has_active_service_claims')
+  if (skippedCount > 0) reasons.push('source_has_skipped_entries')
+
+  if (waitingEntries.length > 0) {
+    const serviceIds = JSON.stringify([...new Set(waitingEntries.map(item => item.serviceId))])
+    const activeServices = new Set((await store.list<{ service_id: string }>(query(
+      `SELECT service_id FROM queue_active_service_branch WHERE business_id=? AND branch_id=? AND service_id IN (SELECT value FROM json_each(?))`,
+      business, destination.branchId, serviceIds))).map(row => row.service_id))
+    const activeStaffRows = await store.list<{ staff_id: string; service_id: string }>(query(
+      `SELECT sb.staff_id,ss.service_id FROM queue_active_staff_branch sb
+       JOIN operation_service_staff ss ON ss.business_id=sb.business_id AND ss.staff_id=sb.staff_id
+       WHERE sb.business_id=? AND sb.branch_id=?`,
+      business, destination.branchId))
+    const qualifiedPairs = new Set(activeStaffRows.map(row => `${row.staff_id}:${row.service_id}`))
+
+    for (const entry of waitingEntries) {
+      if (destination.serviceId !== null && destination.serviceId !== entry.serviceId) {
+        reasons.push(`entry_service_incompatible:${entry.id}`)
+      }
+      if (!activeServices.has(entry.serviceId)) {
+        reasons.push(`entry_service_inactive:${entry.id}`)
+      }
+      if (destination.staffId !== null && entry.staffId !== null && destination.staffId !== entry.staffId) {
+        reasons.push(entry.appointmentId ? `appointment_staff_constraint:${entry.id}` : `entry_staff_incompatible:${entry.id}`)
+      }
+      const effectiveStaff = destination.staffId ?? entry.staffId
+      if (effectiveStaff !== null && !qualifiedPairs.has(`${effectiveStaff}:${entry.serviceId}`)) {
+        reasons.push(`staff_not_qualified:${entry.id}`)
+      }
+    }
+  }
+
+  const destDay = bookingDay(destination.timeZone, stamp)
+  const [destActiveRow, counterRow] = await Promise.all([
+    store.first<{ count: number }>(query(
+      `SELECT count(*) AS count FROM queue_entries WHERE business_id=? AND lane_id=? AND status IN ('waiting','called','serving','skipped')`,
+      business, destination.id)),
+    store.first<{ last_token: number }>(query(
+      `SELECT last_token FROM queue_counters WHERE business_id=? AND lane_id=? AND local_day=?`,
+      business, destination.id, destDay)),
+  ])
+  const destActiveCount = destActiveRow?.count ?? 0
+  const destLastToken = counterRow?.last_token ?? 0
+  if (destActiveCount + waitingEntries.length > 64) reasons.push('destination_capacity_exceeded')
+  if (destination.dailyLimit !== null && destLastToken + waitingEntries.length > destination.dailyLimit) {
+    reasons.push('destination_daily_limit_exceeded')
+  }
+
+  const uniqueReasons = [...new Set(reasons)]
+  const previewEntries = waitingEntries.map((entry, idx) => {
+    const destinationToken = destLastToken + idx + 1
+    const originToken = entry.originToken ?? entry.token
+    const displayToken = entry.displayToken ??
+      (destinationToken === originToken && destDay === entry.day ? String(originToken) : `${source.name.slice(0, 12)} #${originToken}`)
+    return {
+      entryId: entry.id,
+      sourceToken: originToken,
+      destinationToken,
+      displayToken,
+      source: entry.source,
+      appointmentId: entry.appointmentId,
+      customerName: entry.customerName,
+    }
+  })
+  return {
+    compatible: uniqueReasons.length === 0,
+    reasons: uniqueReasons,
+    source,
+    destination,
+    waitingEntries,
+    activeClaims,
+    skippedCount,
+    destActiveCount,
+    destLastToken,
+    destDay,
+    previewEntries,
+  }
+}
+
+export async function consolidationPreview(
+  store: Store,
+  business: string,
+  session: Session,
+  sourceLaneId: string,
+  destinationLaneId: string,
+) {
+  const scope = workspaceGuard(session, business, 'manager')
+  const evalResult = await evaluateConsolidation(store, business, id(sourceLaneId), id(destinationLaneId), scope, Date.now())
+  return {
+    compatible: evalResult.compatible,
+    reasons: evalResult.reasons,
+    sourceLane: { id: evalResult.source.id, name: evalResult.source.name, mode: evalResult.source.mode, version: evalResult.source.version, status: evalResult.source.status },
+    destinationLane: { id: evalResult.destination.id, name: evalResult.destination.name, mode: evalResult.destination.mode, version: evalResult.destination.version, status: evalResult.destination.status },
+    activeClaims: evalResult.activeClaims,
+    skippedCount: evalResult.skippedCount,
+    movedCount: evalResult.waitingEntries.length,
+    entries: evalResult.previewEntries,
+  }
+}
+
+export async function consolidateLanes(
+  store: Store,
+  business: string,
+  session: Session,
+  input: Record<string, unknown>,
+  requestKey: string,
+  notify?: QueueNotifier,
+) {
+  requireFresh(session)
+  if (!/^[a-zA-Z0-9-]{16,64}$/.test(requestKey)) return invalid()
+  const sourceLaneId = id(input.sourceLaneId)
+  const destinationLaneId = id(input.destinationLaneId)
+  const sourceVersion = integer(input.sourceVersion, 1, Number.MAX_SAFE_INTEGER)
+  const destinationVersion = integer(input.destinationVersion, 1, Number.MAX_SAFE_INTEGER)
+  const scope = workspaceGuard(session, business, 'manager')
+  const fingerprint = await digest(JSON.stringify([sourceLaneId, destinationLaneId, sourceVersion, destinationVersion]))
+
+  const existing = await store.first<{ id: string; fingerprint: string; movedCount: number }>(query(
+    `SELECT id,fingerprint,moved_count AS movedCount FROM queue_consolidation_batches
+     WHERE business_id=? AND request_key=? AND ${scope.text}`,
+    business, requestKey, ...scope.values))
+  if (existing) {
+    if (existing.fingerprint !== fingerprint) throw conflict()
+    const entries = await store.list(query(
+      `SELECT entry_id AS entryId,source_token AS sourceToken,destination_token AS destinationToken,display_token AS displayToken
+       FROM queue_consolidation_entries WHERE business_id=? AND consolidation_id=? ORDER BY destination_token`,
+      business, existing.id))
+    return { consolidationId: existing.id, movedCount: existing.movedCount, entries, replayed: true }
+  }
+
+  const stamp = Date.now()
+  const evaluation = await evaluateConsolidation(store, business, sourceLaneId, destinationLaneId, scope, stamp)
+  if (evaluation.source.version !== sourceVersion || evaluation.destination.version !== destinationVersion) throw conflict()
+  if (!evaluation.compatible) {
+    throw new Rejected(409, evaluation.reasons[0] ?? 'incompatible_lanes')
+  }
+
+  const consolidationId = crypto.randomUUID()
+  const { source, destination, waitingEntries, destDay, previewEntries } = evaluation
+  const batchGate = and(
+    scope,
+    laneAdmission(destination, stamp),
+    query(`NOT EXISTS(SELECT 1 FROM queue_consolidation_batches WHERE business_id=? AND request_key=?)`, business, requestKey),
+    query(`EXISTS(SELECT 1 FROM queue_lanes WHERE business_id=? AND id=? AND version=? AND event_version=? AND status<>'closed')`,
+      business, source.id, sourceVersion, source.eventVersion),
+    query(`EXISTS(SELECT 1 FROM queue_lanes WHERE business_id=? AND id=? AND version=? AND event_version=? AND status<>'closed')`,
+      business, destination.id, destinationVersion, destination.eventVersion),
+    query(`NOT EXISTS(SELECT 1 FROM queue_entries WHERE business_id=? AND lane_id=? AND status IN ('called','serving','skipped'))`,
+      business, source.id),
+    query(`(SELECT count(*) FROM queue_entries WHERE business_id=? AND lane_id=? AND status='waiting')=?`,
+      business, source.id, waitingEntries.length),
+    query(`(SELECT count(*) FROM queue_entries WHERE business_id=? AND lane_id=? AND status IN ('waiting','called','serving','skipped'))+?<=64`,
+      business, destination.id, waitingEntries.length),
+  )
+
+  try {
+    const written = await guardedWrite(
+      store,
+      { type: 'queue.consolidate', actor: session.userId, business },
+      batchGate,
+      approved => [
+        query(`INSERT INTO queue_consolidation_batches
+          SELECT ?,?,?,?,?,?,?,?,?,?,${DB_NOW} WHERE ${approved.text}`,
+        business, consolidationId, requestKey, fingerprint, source.id, destination.id, session.userId,
+        source.epoch, destination.epoch, waitingEntries.length, ...approved.values),
+        ...waitingEntries.flatMap((entry, idx) => {
+          const preview = previewEntries[idx]!
+          const batchCreated = query(`EXISTS(SELECT 1 FROM queue_consolidation_batches WHERE business_id=? AND id=?)`,
+            business, consolidationId)
+          return [
+            query(`UPDATE queue_entries SET lane_id=?,local_day=?,staff_id=?,token=?,
+                origin_lane_id=coalesce(origin_lane_id,?),origin_token=coalesce(origin_token,?),
+                display_token=?,version=version+1
+              WHERE business_id=? AND id=? AND lane_id=? AND version=? AND status='waiting' AND ${batchCreated.text}`,
+            destination.id, destDay, destination.staffId ?? entry.staffId, preview.destinationToken,
+            source.id, entry.token, preview.displayToken,
+            business, entry.id, source.id, entry.version, ...batchCreated.values),
+            query(`INSERT INTO queue_consolidation_entries
+              SELECT ?,?,?,?,?,?,?,?,?,? WHERE ${batchCreated.text} AND EXISTS(
+                SELECT 1 FROM queue_entries WHERE business_id=? AND id=? AND lane_id=? AND token=?)`,
+            business, consolidationId, entry.id, source.id, preview.sourceToken, entry.day,
+            destination.id, preview.destinationToken, destDay, preview.displayToken,
+            ...batchCreated.values, business, entry.id, destination.id, preview.destinationToken),
+          ]
+        }),
+        query(`UPDATE queue_lanes SET status='closed',version=version+1
+          WHERE business_id=? AND id=? AND version=? AND EXISTS(
+            SELECT 1 FROM queue_consolidation_batches WHERE business_id=? AND id=?)`,
+        business, source.id, sourceVersion, business, consolidationId),
+      ],
+    )
+    if (!written) throw conflict()
+  } catch (error) {
+    const replayBatch = await store.first<{ id: string; fingerprint: string; movedCount: number }>(query(
+      `SELECT id,fingerprint,moved_count AS movedCount FROM queue_consolidation_batches
+       WHERE business_id=? AND request_key=? AND ${scope.text}`,
+      business, requestKey, ...scope.values))
+    if (replayBatch) {
+      if (replayBatch.fingerprint !== fingerprint) throw conflict()
+      const entries = await store.list(query(
+        `SELECT entry_id AS entryId,source_token AS sourceToken,destination_token AS destinationToken,display_token AS displayToken
+         FROM queue_consolidation_entries WHERE business_id=? AND consolidation_id=? ORDER BY destination_token`,
+        business, replayBatch.id))
+      return { consolidationId: replayBatch.id, movedCount: replayBatch.movedCount, entries, replayed: true }
+    }
+    queueConstraint(error)
+  }
+
+  notify?.(business, [source.id, destination.id])
+  return {
+    consolidationId,
+    movedCount: waitingEntries.length,
+    entries: previewEntries.map(({ entryId, sourceToken, destinationToken, displayToken }) => ({
+      entryId, sourceToken, destinationToken, displayToken,
+    })),
+    replayed: false,
+  }
 }

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiFailure, call } from './identity-client'
 import { subscriptionEndedCode, subscriptionRefreshCode } from '../contracts/realtime'
 
-interface Cursor { epoch: string; version: number }
+interface Cursor { epoch: string; version: number; laneId?: string }
 type Connection = 'connecting' | 'live' | 'fallback' | 'paused'
 interface View<T> {
   endpoint: string; key?: string; data?: T; error?: unknown; loading: boolean; connection: Connection
@@ -32,7 +32,15 @@ function newer(cursor: Cursor, current?: Cursor) {
   return !current || cursor.epoch !== current.epoch || cursor.version > current.version
 }
 
-export function useQueueLive<T extends Cursor>(endpoint: string, key?: string, enabled = true, publicEstimate = false) {
+export function useQueueLive<T extends Cursor>(
+  endpoint: string,
+  key?: string,
+  enabled = true,
+  publicEstimate = false,
+  liveOptions?: { livePath?: string; cookieAuth?: boolean },
+) {
+  const livePath = liveOptions?.livePath
+  const cookieAuth = liveOptions?.cookieAuth ?? false
   const [view, setView] = useState<View<T>>({ endpoint, key, loading: enabled, connection: 'connecting' })
   const requestRefresh = useRef<() => void>(() => undefined)
   const refresh = useCallback(() => requestRefresh.current(), [])
@@ -99,7 +107,7 @@ export function useQueueLive<T extends Cursor>(endpoint: string, key?: string, e
       try {
         const data = await call<T>(endpoint, options)
         if (!active()) return
-        const changedRoom = Boolean(key && cursor && cursor.epoch !== data.epoch)
+        const changedRoom = Boolean((key || cookieAuth) && cursor && (cursor.epoch !== data.epoch || (data.laneId && cursor.laneId && cursor.laneId !== data.laneId)))
         cursor = data
         update({ data, error: undefined, loading: false })
         if (changedRoom) {
@@ -150,11 +158,11 @@ export function useQueueLive<T extends Cursor>(endpoint: string, key?: string, e
         setCadence()
         return
       }
-      const url = new URL('/api/v2' + endpoint + '/live', location.origin)
+      const url = new URL('/api/v2' + (livePath ?? (endpoint + '/live')), location.origin)
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
       let next: WebSocket
       try {
-        next = new WebSocket(url, key ? ['queue-v1', 'pass.' + key] : ['queue-v1'])
+        next = new WebSocket(url, key && !cookieAuth ? ['queue-v1', 'pass.' + key] : ['queue-v1'])
       } catch {
         degraded()
         return
@@ -255,7 +263,7 @@ export function useQueueLive<T extends Cursor>(endpoint: string, key?: string, e
       window.clearTimeout(reconnect)
       window.clearTimeout(debounce)
     }
-  }, [endpoint, key, enabled, publicEstimate])
+  }, [endpoint, key, enabled, publicEstimate, livePath, cookieAuth])
 
   const current = view.endpoint === endpoint && view.key === key ? view : undefined
   return { data: current?.data, error: current?.error, loading: current?.loading ?? enabled,

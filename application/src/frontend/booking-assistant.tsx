@@ -1,12 +1,15 @@
 import { useState, type FormEvent } from 'react'
-import { businessDate, matchBookingNames, messageLimit, parseBookingRequest, type Preference } from '../domain/booking-assistant'
+import { businessDate, matchBookingNames, messageLimit, parseBookingRequest, recommendServices, type Preference } from '../domain/booking-assistant'
 import { Button } from './components'
 import { AssistantVoice } from './assistant-voice'
 
 export interface AssistantBranch { id:string; name:string; timeZone:string; address?:string; hours?:{weekday:number;startMinute:number;endMinute:number}[] }
-export interface AssistantService { id:string; name:string; branchIds:string[]; durationMinutes:number; priceMinor?:number; currency?:string; aliases?:string[] }
+export interface AssistantService { id:string; name:string; description?:string; categoryName?:string|null; branchIds:string[]; durationMinutes:number; priceMinor?:number; currency?:string; mode?:string; aliases?:string[] }
 export interface AssistantStaff { id:string; name:string; branchIds:string[]; serviceIds:string[] }
-export interface AssistantSelection { branchId:string;serviceId:string;staffId:string;date:string;preference?:Preference }
+export interface AssistantSelection {
+  branchId:string;serviceId:string;staffId:string;date:string;preference?:Preference
+  customerName?:string;contact?:string;notes?:string
+}
 interface Props {
   branches:AssistantBranch[]; services:AssistantService[]; staff:AssistantStaff[]; zone:string
   submit:(selection:AssistantSelection)=>void; busy:boolean; queueLink:string
@@ -21,9 +24,13 @@ export function BookingAssistant({branches,services,staff,zone,submit,busy,queue
   const [service,setService]=useState('')
   const [employee,setEmployee]=useState('')
   const [date,setDate]=useState('')
+  const [customerName,setCustomerName]=useState('')
+  const [contact,setContact]=useState('')
+  const [notes,setNotes]=useState('')
   const [overrideTime,setOverrideTime]=useState(false)
   const [managementLink,setManagementLink]=useState('')
   const [linkError,setLinkError]=useState('')
+  const [recommendations,setRecommendations]=useState<ReturnType<typeof recommendServices>>()
   const selectedBranch=branches.find(item=>item.id===branch)
   const matching=services.filter(item=>!branch || item.branchIds.includes(branch))
   const employees=staff.filter(item=>item.branchIds.includes(branch) && item.serviceIds.includes(service))
@@ -34,7 +41,15 @@ export function BookingAssistant({branches,services,staff,zone,submit,busy,queue
     const result=parseBookingRequest(message,zone)
     setRequest(result);setOverrideTime(false);setLinkError('')
     setBranch('');setService('');setEmployee('');setDate('')
+    setRecommendations(undefined)
     if (!result.intent) return
+    setCustomerName(result.extracted.customerName ?? '')
+    setContact(result.extracted.contact ?? '')
+    setNotes(result.extracted.notes ?? '')
+    if (result.intent==='recommend') {
+      setRecommendations(recommendServices(message,services))
+      return
+    }
     const namedBranches=matchBookingNames(result.message,branches,'branch')
     const matchedServices=matchBookingNames(result.message,
       namedBranches.length===1 ? services.filter(item=>item.branchIds.includes(namedBranches[0]!.id)) : services,'service')
@@ -63,9 +78,9 @@ export function BookingAssistant({branches,services,staff,zone,submit,busy,queue
   return <details className="mt-4" aria-label="Booking assistant">
     <summary>Use the booking assistant</summary>
     <div className="booking-form">
-      <p>Ask about appointments in English, Hindi, or Hinglish. You choose the slot and confirm the booking.</p>
+      <p>Ask about appointments, prices, recommendations or queue status in English, Hindi, or Hinglish. You choose the slot and confirm the booking.</p>
       <div className="phase-actions">
-        {['Book an appointment','Check service price','Opening hours','Walk-in queue'].map(suggestion=>
+        {['Book an appointment','Recommend a service','Check service price','Opening hours','Walk-in queue'].map(suggestion=>
           <Button type="button" key={suggestion} onClick={()=>setMessage(suggestion)}>{suggestion}</Button>)}
       </div>
       <form className="booking-form" onSubmit={interpret}>
@@ -76,7 +91,33 @@ export function BookingAssistant({branches,services,staff,zone,submit,busy,queue
         <Button>Interpret request</Button>
       </form>
       <AssistantVoice onTranscript={value=>setMessage(value.slice(0,messageLimit))} />
-      {request?.issue && <p role="status">Try a booking, availability, price, hours, branch, or queue request using up to {messageLimit} characters.</p>}
+      {request?.issue && <p role="status">Try a booking, recommendation, availability, price, hours, branch, or queue request using up to {messageLimit} characters.</p>}
+      {request?.intent==='recommend' && recommendations && (
+        <div className="booking-notice" role="status">
+          {recommendations.medicalSafetyBlocked ? <p>{recommendations.disclaimer}</p> :
+            recommendations.recommendations.length === 0 ? <p>No published services match those terms or constraints.</p> : (
+              <ul>
+                {recommendations.recommendations.map(rec => (
+                  <li key={rec.service.id} className="mb-2">
+                    <strong>{rec.service.name}</strong> · {rec.service.durationMinutes} min ·{' '}
+                    {typeof rec.service.priceMinor==='number' && rec.service.currency
+                      ? new Intl.NumberFormat('en-IN',{style:'currency',currency:rec.service.currency}).format(rec.service.priceMinor/100)
+                      : 'Price unavailable'}
+                    <p className="muted">{rec.reasons.join(' · ')}</p>
+                    <Button type="button" onClick={() => {
+                      const original = services.find(s => s.id === rec.service.id)
+                      const eligibleBranch = branches.find(b => original?.branchIds.includes(b.id))
+                      setRequest({ intent: 'booking', message: rec.service.name, extracted: {} })
+                      setService(rec.service.id)
+                      setBranch(eligibleBranch?.id ?? '')
+                      setEmployee('any')
+                    }}>Select {rec.service.name}</Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+        </div>
+      )}
       {(request?.intent==='cancel'||request?.intent==='reschedule') && <form className="booking-form" onSubmit={openManagement}>
         <p>Open your private appointment before {request.intent==='cancel'?'cancelling it':'choosing a replacement slot'}.</p>
         <label className="booking-field">Private appointment link<input className="ui-input" value={managementLink}
@@ -99,8 +140,13 @@ export function BookingAssistant({branches,services,staff,zone,submit,busy,queue
         </li>)}</ul>}
       {inBooking && <form className="booking-form" onSubmit={event=>{
         event.preventDefault()
-        if (branch && service && employee && date) submit({branchId:branch,serviceId:service,staffId:employee==='any'?'':employee,
-          date,preference:overrideTime?undefined:request?.preference})
+        if (branch && service && employee && date) submit({
+          branchId:branch,serviceId:service,staffId:employee==='any'?'':employee,
+          date,preference:overrideTime?undefined:request?.preference,
+          customerName:customerName.trim() || undefined,
+          contact:contact.trim() || undefined,
+          notes:notes.trim() || undefined,
+        })
       }}>
         {request?.dateIssue && <p role="status">{request.dateIssue==='ambiguous'?
           '“Kal” can mean yesterday or tomorrow. Select the date you intend.':'Select a valid upcoming date.'}</p>}
@@ -119,6 +165,12 @@ export function BookingAssistant({branches,services,staff,zone,submit,busy,queue
           </select></label>
           <label className="booking-field">Assistant date ({zone})<input className="ui-input" type="date" value={date}
             onChange={event=>setDate(event.target.value)} min={businessDate(Date.now(),zone)} required /></label>
+          <label className="booking-field">Assistant customer name (optional)<input className="ui-input" value={customerName} maxLength={100}
+            onChange={event=>setCustomerName(event.target.value)} /></label>
+          <label className="booking-field">Assistant contact (unverified, optional)<input className="ui-input" value={contact} maxLength={120}
+            onChange={event=>setContact(event.target.value)} /></label>
+          <label className="booking-field booking-wide">Assistant notes (optional)<input className="ui-input" value={notes} maxLength={200}
+            onChange={event=>setNotes(event.target.value)} /></label>
         </div>
         {request?.timeIssue && <p role="status">The requested time is unclear. Choose a time from the actual slots.</p>}
         {request?.preference && <label className="check"><input type="checkbox" checked={overrideTime}

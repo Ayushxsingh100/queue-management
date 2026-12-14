@@ -2,6 +2,7 @@ import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identi
 import { digest, Rejected } from '../identity/protocol'
 import { isConstraint } from '../identity/passkeys'
 import { query, type Query, type Store, type Value } from '../persistence/d1/store'
+import { bookingDay } from './availability'
 import { workspaceGuard, workspaceReadGuard } from './profile'
 import { flag, id, ids, integer, invalid, nullableId, schedule, strings, text, zone } from './operations-input'
 
@@ -26,17 +27,26 @@ export async function management(store: Store, session: Session, business: strin
 export async function listOperations(store: Store, session: Session, business: string) {
   const scope = await management(store,session,business)
   const list = (select: string) => store.list<Record<string, unknown>>(query(select + ` AND ${scope.text} ORDER BY 1 LIMIT 101`,business,...scope.values))
-  const [branches,staff,services,categories,members,rules] = await Promise.all([
+  const defaultBranch = await store.first<{ timeZone: string }>(query(
+    `SELECT o.time_zone AS timeZone FROM operation_defaults d
+     JOIN operation_branches o ON o.business_id=d.business_id AND o.id=d.branch_id
+     WHERE d.business_id=? AND ${scope.text}`, business, ...scope.values))
+  const today = bookingDay(defaultBranch?.timeZone ?? 'UTC', Date.now())
+  const [branches,staff,services,categories,members,rules,mediaUsage] = await Promise.all([
     list(`SELECT b.id,b.display_name AS name,o.address,o.contact,o.time_zone AS timeZone,o.active,b.version,
       coalesce(d.branch_id=b.id,0) AS isDefault FROM operation_branches o JOIN branches b USING(business_id,id)
       LEFT JOIN operation_defaults d ON d.business_id=o.business_id WHERE o.business_id=?`),
-    list(`SELECT s.id,s.name,s.designation,s.bio,s.skills,s.specialisations,s.user_id AS userId,s.active,s.version,
+    store.list<Record<string, unknown>>(query(`SELECT s.id,s.name,s.designation,s.bio,s.skills,s.specialisations,s.user_id AS userId,s.active,s.version,
+      s.daily_booking_limit AS dailyBookingLimit,s.experience_years AS experienceYears,s.availability_status AS availabilityStatus,
+      (SELECT em.visibility FROM entity_media em WHERE em.business_id=s.business_id AND em.kind='staff' AND em.entity_id=s.id) AS photoVisibility,
+      (SELECT count(*) FROM appointments a WHERE a.business_id=s.business_id AND a.staff_id=s.id AND a.local_day=? AND a.status<>'cancelled') AS todayBookings,
       (SELECT json_group_array(branch_id) FROM operation_staff_branches a WHERE a.business_id=s.business_id AND a.staff_id=s.id) AS branchIds
-      FROM operation_staff s WHERE s.business_id=?`),
+      FROM operation_staff s WHERE s.business_id=? AND ${scope.text} ORDER BY 1 LIMIT 101`, today, business, ...scope.values)),
     list(`SELECT s.id,s.name,s.description,s.category_id AS categoryId,s.mode,s.duration_minutes AS durationMinutes,
       s.before_minutes AS beforeMinutes,s.after_minutes AS afterMinutes,s.price_minor AS priceMinor,s.currency,s.daily_limit AS dailyLimit,
       s.notice_minutes AS noticeMinutes,s.advance_minutes AS advanceMinutes,s.instructions,s.questions,s.active,s.version,
       s.queue_priority AS queuePriority,
+      EXISTS(SELECT 1 FROM entity_media em WHERE em.business_id=s.business_id AND em.kind='service' AND em.entity_id=s.id) AS hasPhoto,
       (SELECT json_group_array(branch_id) FROM operation_service_branches a WHERE a.business_id=s.business_id AND a.service_id=s.id) AS branchIds,
       (SELECT json_group_array(staff_id) FROM operation_service_staff a WHERE a.business_id=s.business_id AND a.service_id=s.id) AS staffIds
       FROM operation_services s WHERE s.business_id=?`),
@@ -44,6 +54,11 @@ export async function listOperations(store: Store, session: Session, business: s
     list(`SELECT m.user_id AS userId,p.login_name AS loginName FROM memberships m JOIN users u ON u.id=m.user_id
       JOIN account_profiles p ON p.user_id=m.user_id WHERE m.business_id=? AND m.status='active' AND u.status='active'`),
     list(`SELECT id,scope,coalesce(branch_id,staff_id,'') AS scopeId,week,overrides,blocked,version FROM operation_calendars WHERE business_id=?`),
+    store.first<{ bytes: number; objects: number }>(query(
+      `SELECT coalesce((SELECT sum(length(png)) FROM business_media WHERE business_id=?),0)+
+              coalesce((SELECT sum(byte_size) FROM business_media_blobs WHERE business_id=?),0) AS bytes,
+              (SELECT count(*) FROM business_media_blobs WHERE business_id=?) AS objects
+       WHERE ${scope.text}`, business, business, business, ...scope.values)),
   ])
   const decode = (rows: Record<string, unknown>[], json: string[] = [], flags: string[] = []) => rows.map(row => {
     const output = { ...row }
@@ -54,8 +69,9 @@ export async function listOperations(store: Store, session: Session, business: s
   return {
     canManage: true, branches: decode(branches,[],['active','isDefault']),
     staff: decode(staff,['branchIds','skills','specialisations'],['active']),
-    services: decode(services,['branchIds','staffIds','questions'],['active']),
+    services: decode(services,['branchIds','staffIds','questions'],['active','hasPhoto']),
     categories: decode(categories,[],['active']), members, rules: decode(rules,['week','overrides','blocked']),
+    mediaQuota: { usedBytes: mediaUsage?.bytes ?? 0, limitBytes: 1_048_576, blobs: mediaUsage?.objects ?? 0 },
   }
 }
 
@@ -122,8 +138,18 @@ export async function changeOperations(store: Store, session: Session, business:
       if (user) checks.push(query(`EXISTS(SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id
         WHERE m.business_id=? AND m.user_id=? AND m.status='active' AND u.status='active')`,business,user))
       checks.push(requireActiveList('operation_branches',business,assigned))
+      const dailyBookingLimit = input.dailyBookingLimit === undefined ? undefined :
+        input.dailyBookingLimit === null ? null : integer(input.dailyBookingLimit,1,1000)
+      const experienceYears = input.experienceYears === undefined ? undefined :
+        input.experienceYears === null ? null : integer(input.experienceYears,0,60)
+      const availabilityStatus = input.availabilityStatus === undefined ? undefined :
+        (input.availabilityStatus === 'available' || input.availabilityStatus === 'busy' || input.availabilityStatus === 'away')
+          ? input.availabilityStatus : invalid()
       const fields = {user_id:user,name:text(input.name,80,true),designation:text(input.designation,80),
-        bio:text(input.bio,600),skills:strings(input.skills,16,50),specialisations:strings(input.specialisations,16,50),active:flag(input.active)}
+        bio:text(input.bio,600),skills:strings(input.skills,16,50),specialisations:strings(input.specialisations,16,50),active:flag(input.active),
+        ...(dailyBookingLimit === undefined ? {} : { daily_booking_limit: dailyBookingLimit }),
+        ...(experienceYears === undefined ? {} : { experience_years: experienceYears }),
+        ...(availabilityStatus === undefined ? {} : { availability_status: availabilityStatus })}
       commands = gate => [entity(fields,gate),...associate('operation_staff_branches','staff_id','branch_id',assigned,gate)]
       break
     }
@@ -182,4 +208,35 @@ export async function changeOperations(store: Store, session: Session, business:
     }
     throw error
   }
+}
+
+
+export async function setStaffAvailabilityStatus(
+  store: Store,
+  session: Session,
+  business: string,
+  rawStaffId: string,
+  status: unknown,
+) {
+  requireFresh(session)
+  const staffId = id(rawStaffId)
+  if (status !== 'available' && status !== 'busy' && status !== 'away') return invalid()
+  const scope = and(
+    workspaceReadGuard(session, business, false),
+    query(`EXISTS(SELECT 1 FROM operation_staff st WHERE st.business_id=? AND st.id=? AND st.active=1 AND (
+      st.user_id=? OR EXISTS(SELECT 1 FROM memberships m WHERE m.business_id=st.business_id AND m.user_id=?
+        AND m.status='active' AND m.role_id IN ('owner','administrator'))
+    ))`, business, staffId, session.userId, session.userId),
+  )
+  const done = await guardedWrite(
+    store,
+    { type: 'operations.staff.availability_updated', actor: session.userId, business },
+    scope,
+    gate => [
+      query(`UPDATE operation_staff SET availability_status=?,version=version+1
+        WHERE business_id=? AND id=? AND ${gate.text}`, status, business, staffId, ...gate.values),
+    ],
+  )
+  if (!done) throw new Rejected(404, 'workspace_unavailable')
+  return { staffId, availabilityStatus: status }
 }

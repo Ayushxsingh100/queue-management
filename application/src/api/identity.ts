@@ -6,19 +6,19 @@ import { abuseBudget, readSession, type Session } from '../identity/authority'
 import { Passkeys } from '../identity/passkeys'
 import { LOCAL_COOKIE, Rejected, validSecret, type LocalIdentityConfig } from '../identity/protocol'
 import { acceptInvitation, changeMember, invitation, memberRoster, revokeInvitation } from '../business/membership'
-import { mediaSlot, readMedia, storeMedia } from '../business/media'
+import { entityMediaKind, mediaSlot, readEntityMedia, readMedia, setStaffMediaVisibility, storeEntityMedia, storeMedia } from '../business/media'
 import { onboard, publicSlug, readPublic, readWorkspace, saveProfile, workspaces } from '../business/profile'
-import { authorizedBookingCatalog, authorizedBookingSlots, bookingDetails, bookingPolicy, cancelBookingSeries, catalog, changeBooking, createBooking, guestScope, listBookings, publishedBusiness,
-  publicSlots, recurringBooking, rescheduleBooking, seriesDetails, updateBookingPolicy } from '../business/booking'
+import { authorizedBookingCatalog, authorizedBookingSlots, bookingDetails, bookingPolicy, cancelBookingSeries, catalog, changeBooking, createBooking, guestScope, listBookings, publicRecurringBooking, publishedBusiness,
+  publicSlots, recurringBooking, rescheduleBooking, rescheduleBookingSeries, seriesDetails, updateBookingPolicy } from '../business/booking'
 import { and } from '../identity/authority'
 import { availability } from '../business/availability'
-import { cancelWalkIn, changeQueue, checkIn, publicQueueEstimate, queuePass, queueSnapshot, repairQueuePublication, walkIn, walkInCatalog,
+import { cancelWalkIn, changeQueue, checkIn, consolidateLanes, consolidationPreview, publicQueueEstimate, queuePass, queueSnapshot, repairQueuePublication, walkIn, walkInCatalog,
   type QueueNotifier } from '../business/queue'
 import { publicWaiting, setDisplay } from '../business/waiting-display'
 import { changeCommunicationPreference, communicationNotificationAccess, communicationsDesk, guestCommunications,
-  processLocalCommunications } from '../business/communications'
+  previewNotificationTemplate, processLocalCommunications, saveCommunicationSettings, saveNotificationTemplate, testEmailTemplateDelivery } from '../business/communications'
 import { changeCustomerVisit, customerDetails, listCustomers, saveCustomer, visitCandidates } from '../business/crm'
-import { operationalReport } from '../business/reporting'
+import { exportOperationalReport, operationalReport } from '../business/reporting'
 import { recordVisitFeedback } from '../business/visit-feedback'
 import { changeCustomerMerge } from '../business/customer-merge'
 import { financeDesk, financeNavigation, financeSettings, guestFinance, manageFinance } from '../business/finance'
@@ -32,9 +32,9 @@ import { readAssistantConfiguration, saveAssistantConfiguration } from '../busin
 import { appointmentGuard } from '../business/operational-permissions'
 import { admit, localAdmission, type AdmissionAction, type AdmissionVerifier } from './public-admission'
 import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, waitlistDesk, withdrawWaitlist } from '../business/waitlist'
-import { changeOperations, listOperations } from '../business/operations'
+import { changeOperations, listOperations, setStaffAvailabilityStatus } from '../business/operations'
 import { candidateGuestPass, candidateLinkedQueue, changeCandidateAppointment, consumeCandidateExchange, issueCandidateExchange,
-  revokeCandidateGuest, type GuestVisit } from '../business/candidate-guest-access'
+  issueStaffGuestRecovery, listGuestRecoveryEvents, revokeCandidateGuest, revokeStaffGuestRecovery, type GuestVisit } from '../business/candidate-guest-access'
 import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
 import { identifierKey, isResourceId, securityHeaders } from './security'
@@ -286,8 +286,40 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   })
   app.get('/workspaces/:id/media/:slot', async c =>
     readMedia(store, identifier(c.req.param('id')), mediaSlot(c.req.param('slot')), await requireSession(c)))
+  app.put('/workspaces/:id/media/:kind/:entityId', async c => {
+    const session = await requireSession(c)
+    if (c.req.header('Content-Type') !== 'image/png') throw new Rejected(415, 'png_required')
+    await abuseBudget(store, 'upload', session.userId, 20)
+    return c.json(await storeEntityMedia(
+      store, session, identifier(c.req.param('id')), entityMediaKind(c.req.param('kind')),
+      identifier(c.req.param('entityId')), await c.req.arrayBuffer(), c.req.header('X-Media-Visibility'),
+    ))
+  })
+  app.post('/workspaces/:id/media/staff/:entityId/visibility', async c => {
+    const data = await input(c)
+    return c.json(await setStaffMediaVisibility(
+      store, await requireSession(c), identifier(c.req.param('id')), identifier(c.req.param('entityId')), data.visibility,
+    ))
+  })
+  app.delete('/workspaces/:id/media/:kind/:entityId', async c => {
+    await storeEntityMedia(
+      store, await requireSession(c), identifier(c.req.param('id')), entityMediaKind(c.req.param('kind')),
+      identifier(c.req.param('entityId')), null,
+    )
+    return c.body(null, 204)
+  })
+  app.get('/workspaces/:id/media/:kind/:entityId', async c =>
+    readEntityMedia(store, identifier(c.req.param('id')), entityMediaKind(c.req.param('kind')), identifier(c.req.param('entityId')), await requireSession(c)))
+  app.post('/workspaces/:id/staff/:staffId/availability', async c => {
+    const data = await input(c)
+    return c.json(await setStaffAvailabilityStatus(
+      store, await requireSession(c), identifier(c.req.param('id')), identifier(c.req.param('staffId')), data.status,
+    ))
+  })
   app.get('/public/:slug', async c => c.json(await readPublic(store, publicSlug(c.req.param('slug')))))
   app.get('/public/:slug/media/:slot', async c => readMedia(store, publicSlug(c.req.param('slug')), mediaSlot(c.req.param('slot'))))
+  app.get('/public/:slug/media/:kind/:entityId', async c =>
+    readEntityMedia(store, publicSlug(c.req.param('slug')), entityMediaKind(c.req.param('kind')), identifier(c.req.param('entityId'))))
   app.get('/public/:slug/booking/catalog', async c =>
     c.json(await catalog(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))))))
   app.get('/workspaces/:id/assistant-configuration',async c=>
@@ -307,6 +339,13 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
     await abuseBudget(store,'public-booking',business,80)
     return c.json(await createBooking(store,business,data,key),201)
+  })
+  app.post('/public/:slug/booking/series', async c => {
+    await admitPublic('reserve',c)
+    const key=c.req.header('Idempotency-Key') ?? '',data=await input(c)
+    const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
+    if(data.preview!==true) await abuseBudget(store,'public-booking',business,80)
+    return c.json(await publicRecurringBooking(store,business,data,key),data.preview===true?200:201)
   })
   app.post('/public/:slug/booking/waitlist',async c=>{
     await admitPublic('waitlist',c)
@@ -337,7 +376,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     return c.json(data.operation==='reschedule' ? await rescheduleBooking(store,scope,data) : await changeBooking(store,scope,data.operation))
   })
   app.get('/workspaces/:id/appointments', async c =>
-    c.json(await listBookings(store,identifier(c.req.param('id')),await requireSession(c,true))))
+    c.json(await listBookings(store,identifier(c.req.param('id')),await requireSession(c,true),new URL(c.req.url).searchParams)))
   app.post('/workspaces/:id/appointments', async c =>
     c.json(await createBooking(store,identifier(c.req.param('id')),await input(c),c.req.header('Idempotency-Key') ?? '',await requireSession(c,true)),201))
   app.get('/workspaces/:id/booking/catalog',async c=>c.json(await authorizedBookingCatalog(store,identifier(c.req.param('id')),await requireSession(c,true))))
@@ -358,8 +397,16 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     await requireSession(c,true),await input(c),c.req.header('Idempotency-Key') ?? '')))
   app.get('/workspaces/:id/booking-series/:series',async c=>c.json(await seriesDetails(store,identifier(c.req.param('id')),
     await requireSession(c,true),identifier(c.req.param('series')))))
+  app.patch('/workspaces/:id/booking-series/:series',async c=>c.json(await rescheduleBookingSeries(store,identifier(c.req.param('id')),
+    await requireSession(c,true),identifier(c.req.param('series')),await input(c))))
   app.delete('/workspaces/:id/booking-series/:series',async c=>c.json(await cancelBookingSeries(store,identifier(c.req.param('id')),
     await requireSession(c,true),identifier(c.req.param('series')))))
+  app.get('/workspaces/:id/guest-recovery',async c=>c.json(await listGuestRecoveryEvents(store,await requireSession(c,true),
+    identifier(c.req.param('id')))))
+  app.post('/workspaces/:id/guest-recovery',async c=>c.json(await issueStaffGuestRecovery(store,await requireSession(c,true),
+    identifier(c.req.param('id')),await input(c)),201))
+  app.post('/workspaces/:id/guest-recovery/revoke',async c=>c.json(await revokeStaffGuestRecovery(store,await requireSession(c,true),
+    identifier(c.req.param('id')),await input(c))))
   app.get('/workspaces/:id/waitlist/:appointment',async c=>c.json(await waitlistDesk(store,identifier(c.req.param('id')),
     await requireSession(c,true),identifier(c.req.param('appointment')))))
   app.post('/workspaces/:id/waitlist',async c=>c.json(await offerCancelledSlot(store,identifier(c.req.param('id')),
@@ -373,6 +420,18 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   })
   app.get('/workspaces/:id/queue', async c =>
     c.json(await queueSnapshot(store,identifier(c.req.param('id')),await requireSession(c,true),c.req.query('lane'))))
+  app.get('/workspaces/:id/queue/consolidate/preview', async c => {
+    const params = new URL(c.req.url).searchParams
+    return c.json(await consolidationPreview(
+      store, identifier(c.req.param('id')), await requireSession(c, true),
+      identifier(params.get('source') ?? undefined), identifier(params.get('destination') ?? undefined),
+    ))
+  })
+  app.post('/workspaces/:id/queue/consolidate', async c =>
+    c.json(await consolidateLanes(
+      store, identifier(c.req.param('id')), await requireSession(c, true),
+      await input(c), c.req.header('Idempotency-Key') ?? '', notifyQueue,
+    )))
   app.post('/workspaces/:id/queue', async c => {
     const session=await requireSession(c,true), business=identifier(c.req.param('id')), data=await input(c)
     if(data.operation==='repair-live') return c.json(await repairQueuePublication(store,business,session,
@@ -432,6 +491,14 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     if((await input(c)).operation!=='process-local') throw new Rejected(400,'invalid_operation_details')
     return c.json(await processLocalCommunications(store,identifier(c.req.param('id')),await requireSession(c)))
   })
+  app.put('/workspaces/:id/communications/settings',async c=>
+    c.json(await saveCommunicationSettings(store,identifier(c.req.param('id')),await requireSession(c),await input(c))))
+  app.post('/workspaces/:id/communications/templates',async c=>
+    c.json(await saveNotificationTemplate(store,identifier(c.req.param('id')),await requireSession(c),await input(c))))
+  app.post('/workspaces/:id/communications/templates/preview',async c=>
+    c.json(await previewNotificationTemplate(store,identifier(c.req.param('id')),await requireSession(c),await input(c))))
+  app.post('/workspaces/:id/communications/templates/test-email',async c=>
+    c.json(await testEmailTemplateDelivery(store,identifier(c.req.param('id')),await requireSession(c),await input(c))))
   app.get('/workspaces/:id/customers',async c=>c.json(await listCustomers(store,identifier(c.req.param('id')),
     await requireSession(c),new URL(c.req.url).searchParams)))
   app.post('/workspaces/:id/customers',async c=>c.json(await saveCustomer(store,identifier(c.req.param('id')),
@@ -446,10 +513,22 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     await requireSession(c),identifier(c.req.param('customer')),await input(c))))
   app.get('/workspaces/:id/reports',async c=>c.json(await operationalReport(store,identifier(c.req.param('id')),
     await requireSession(c),new URL(c.req.url).searchParams)))
+  app.get('/workspaces/:id/reports/export',async c=>{
+    const params=new URL(c.req.url).searchParams
+    const format=params.get('format')==='xlsx' ? 'xlsx' : 'csv'
+    const exported=await exportOperationalReport(store,identifier(c.req.param('id')),await requireSession(c,true),params,format)
+    const bodyData = typeof exported.body === 'string'
+      ? exported.body
+      : exported.body.buffer.slice(exported.body.byteOffset, exported.body.byteOffset + exported.body.byteLength) as ArrayBuffer
+    return c.body(bodyData,200,{
+      'Content-Type':exported.contentType,
+      'Content-Disposition':`attachment; filename="${exported.filename}"`,
+    })
+  })
 
   const finance = '/workspaces/:id/finance'
   const keyOf = (c: RequestContext) => c.req.header('Idempotency-Key') ?? ''
-  app.get('/platform',async c=>c.json(await platformDashboard(store,await requireSession(c))))
+  app.get('/platform',async c=>c.json(await platformDashboard(store,await requireSession(c),new URL(c.req.url).searchParams)))
   app.post('/platform',async c=>c.json(await changePlatform(store,await requireSession(c),await input(c))))
   app.get('/workspaces/:id/commercial-plans',async c=>c.json(await tenantPlans(store,await requireSession(c),identifier(c.req.param('id')))))
   app.post('/workspaces/:id/commercial-plans',async c=>c.json(await tenantPlanRequest(store,await requireSession(c),

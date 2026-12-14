@@ -31,6 +31,12 @@ export class QueueInvalidationRoom extends DurableObject<{ DB: D1Database }> {
       pair[1].send(JSON.stringify({ kind: 'ready' }))
       return new Response(null, { status: 101, webSocket: pair[0], headers: { 'Sec-WebSocket-Protocol': 'queue-v1' } })
     }
+    if (path === '/revalidate' && request.method === 'POST') {
+      const sockets = this.activeSockets()
+      if (!sockets.length) return new Response(null, { status: 204, headers: { 'X-Queue-Revalidated': '0' } })
+      const { closed } = await this.revalidateSockets(sockets)
+      return new Response(null, { status: 204, headers: { 'X-Queue-Revalidated': String(closed) } })
+    }
     if (path !== '/publish' || request.method !== 'POST') return new Response(null, { status: 404 })
     const cursor: unknown = await request.json().catch(() => undefined)
     if (!isCursor(cursor)) return new Response(null, { status: 400 })
@@ -38,21 +44,32 @@ export class QueueInvalidationRoom extends DurableObject<{ DB: D1Database }> {
     let recipients = 0
     const sockets = this.activeSockets()
     if (!sockets.length) return new Response(null, { status: 204, headers: { 'X-Queue-Recipients': '0' } })
+    const { active } = await this.revalidateSockets(sockets)
+    for (const socket of active) {
+      try { socket.send(message); recipients++ }
+      catch { socket.close(1011, 'Reconnect') }
+    }
+    return new Response(null, { status: 204,headers:{'X-Queue-Recipients':String(recipients)} })
+  }
+
+  private async revalidateSockets(sockets: ReturnType<QueueInvalidationRoom['activeSockets']>) {
     const target = sockets[0]!.subscription
     const state = await revalidateSubscriptions(new Store(this.env.DB), target, sockets.map(entry => entry.subscription))
     const byIndex = new Map(state.map(row => [row.index, row.state]))
+    const active: WebSocket[] = []
+    let closed = 0
     for (const [index, { socket, subscription }] of sockets.entries()) {
       if (socket.readyState !== WebSocket.OPEN) continue
       const scope = byIndex.get(index)
       if (subscription.expires <= Date.now() || scope !== 'active' ||
           subscription.businessId !== target.businessId || subscription.laneId !== target.laneId) {
         socket.close(scope === 'ended' ? subscriptionEndedCode : subscriptionRefreshCode, 'Refresh subscription')
+        closed++
         continue
       }
-      try { socket.send(message); recipients++ }
-      catch { socket.close(1011, 'Reconnect') }
+      active.push(socket)
     }
-    return new Response(null, { status: 204,headers:{'X-Queue-Recipients':String(recipients)} })
+    return { active, closed }
   }
 
   private connectionHeaders(headers: Headers) {

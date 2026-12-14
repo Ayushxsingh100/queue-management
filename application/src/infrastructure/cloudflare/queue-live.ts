@@ -109,12 +109,13 @@ export async function openQueueLive(request: Request, options: {
 
 export function queueNotifier(db: D1Database, rooms: Rooms | undefined, context: ExecutionContext): QueueNotifier | undefined {
   if (!rooms) return
-  return (businessId, lanes) => {
-    context.waitUntil(Promise.allSettled([...new Set(lanes)].slice(0, 2).map(laneId => publishLane(db, rooms, { businessId, laneId }))))
+  return (businessId, lanes, forceRevalidate = false) => {
+    context.waitUntil(Promise.allSettled([...new Set(lanes)].slice(0, 8).map(laneId =>
+      publishLane(db, rooms, { businessId, laneId }, forceRevalidate))))
   }
 }
 
-async function publishLane(db: D1Database, rooms: Rooms, target: DeliveryTarget) {
+async function publishLane(db: D1Database, rooms: Rooms, target: DeliveryTarget, forceRevalidate = false) {
   const { businessId, laneId } = target
   const store = new Store(db)
   const cursor = await store.first<{ restoreEpoch: string; eventVersion: number }>(query(
@@ -122,7 +123,10 @@ async function publishLane(db: D1Database, rooms: Rooms, target: DeliveryTarget)
     ' LEFT JOIN queue_publication_watermarks w ON w.business_id=q.business_id AND w.lane_id=q.id AND w.epoch=q.epoch' +
     ' WHERE q.business_id=? AND q.id=? AND q.event_version>coalesce(w.sent_version,0)',
     businessId, laneId))
-  if (!cursor) return
+  if (!cursor) {
+    if (forceRevalidate) await stub(rooms, target).fetch('https://queue.internal/revalidate', { method: 'POST' })
+    return
+  }
   const result = await stub(rooms, target).fetch('https://queue.internal/publish', {
     method: 'POST', body: JSON.stringify(cursor),
   })

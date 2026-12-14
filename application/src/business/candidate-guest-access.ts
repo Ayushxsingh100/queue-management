@@ -14,10 +14,145 @@ export type RecoveryMode = 'lost-device' | 'compromised-link'
 const unavailable = () => new Rejected(404, 'guest_access_unavailable')
 const conflict = () => new Rejected(409, 'guest_access_changed')
 
+type VisitTarget = Readonly<{ kind: GuestVisit; visitId: string }>
+type FamilyRow = Readonly<{
+  generation: number
+  securityGeneration: number
+  legacyRevoked: number
+  fullyRevoked: number
+}>
+type VisitFamily = Readonly<{
+  familyKind: GuestVisit
+  familyVisitId: string
+  targets: readonly VisitTarget[]
+  state?: FamilyRow
+}>
+
 function linkedCredentialFilter(alias: 'a' | 'e') {
   return alias === 'a'
     ? `(gs.kind='appointment' AND gs.visit_id=a.id) OR EXISTS(SELECT 1 FROM queue_entries qe WHERE qe.business_id=a.business_id AND qe.appointment_id=a.id AND gs.kind='queue' AND gs.visit_id=qe.id)`
     : `(gs.kind='queue' AND gs.visit_id=e.id) OR (e.appointment_id IS NOT NULL AND gs.kind='appointment' AND gs.visit_id=e.appointment_id)`
+}
+
+function familyJoinSql(alias: 'a' | 'e') {
+  return alias === 'a'
+    ? `gf.business_id=a.business_id AND gf.family_kind='appointment' AND gf.family_visit_id=a.id`
+    : `gf.business_id=e.business_id AND gf.family_kind=CASE WHEN e.appointment_id IS NOT NULL THEN 'appointment' ELSE 'queue' END AND gf.family_visit_id=coalesce(e.appointment_id,e.id)`
+}
+
+async function loadVisitFamily(store: Store, business: string, kind: GuestVisit, visitId: string): Promise<VisitFamily | undefined> {
+  let familyKind: GuestVisit
+  let familyVisitId: string
+  let targets: VisitTarget[]
+  if (kind === 'appointment') {
+    const exists = await store.first<{ id: string }>(query(
+      `SELECT id FROM appointments WHERE business_id=? AND id=?`, business, visitId))
+    if (!exists) return undefined
+    familyKind = 'appointment'
+    familyVisitId = visitId
+    const linked = await store.list<{ id: string }>(query(
+      `SELECT id FROM queue_entries WHERE business_id=? AND appointment_id=? ORDER BY joined_at ASC LIMIT 32`,
+      business, visitId))
+    targets = [{ kind: 'appointment', visitId }, ...linked.map(row => ({ kind: 'queue' as const, visitId: row.id }))]
+  } else {
+    const entry = await store.first<{ appointmentId: string | null }>(query(
+      `SELECT appointment_id AS appointmentId FROM queue_entries WHERE business_id=? AND id=?`,
+      business, visitId))
+    if (!entry) return undefined
+    if (entry.appointmentId) {
+      familyKind = 'appointment'
+      familyVisitId = entry.appointmentId
+      const linked = await store.list<{ id: string }>(query(
+        `SELECT id FROM queue_entries WHERE business_id=? AND appointment_id=? ORDER BY joined_at ASC LIMIT 32`,
+        business, familyVisitId))
+      const queueIds = [...new Set([visitId, ...linked.map(row => row.id)])]
+      targets = [{ kind: 'appointment', visitId: familyVisitId }, ...queueIds.map(qid => ({ kind: 'queue' as const, visitId: qid }))]
+    } else {
+      familyKind = 'queue'
+      familyVisitId = visitId
+      targets = [{ kind: 'queue', visitId }]
+    }
+  }
+  const state = await store.first<FamilyRow>(query(
+    `SELECT generation,security_generation AS securityGeneration,legacy_proof_revoked AS legacyRevoked,fully_revoked AS fullyRevoked
+     FROM guest_credential_families WHERE business_id=? AND family_kind=? AND family_visit_id=?`,
+    business, familyKind, familyVisitId))
+  return { familyKind, familyVisitId, targets, state: state ?? undefined }
+}
+
+function familyCasGuard(business: string, family: VisitFamily | undefined): Query {
+  if (!family) return query('0=1')
+  if (!family.state) {
+    return query(
+      `NOT EXISTS(SELECT 1 FROM guest_credential_families gf WHERE gf.business_id=? AND gf.family_kind=? AND gf.family_visit_id=?)`,
+      business, family.familyKind, family.familyVisitId)
+  }
+  return query(
+    `EXISTS(SELECT 1 FROM guest_credential_families gf WHERE gf.business_id=? AND gf.family_kind=? AND gf.family_visit_id=? AND gf.generation=? AND gf.security_generation=? AND gf.fully_revoked=?)`,
+    business, family.familyKind, family.familyVisitId, family.state.generation, family.state.securityGeneration, family.state.fullyRevoked)
+}
+
+function familySyncStatements(
+  approved: Query,
+  params: {
+    business: string
+    actorId: string
+    family: VisitFamily
+    targetsToSync: readonly VisitTarget[]
+    nextGen: number
+    nextSecGen: number
+    nextLegacyRevoked: number
+    nextFullyRevoked: number
+    recoveryMode: 'lost-device' | 'compromised-link' | 'full-revocation' | 'restored'
+  },
+): Query[] {
+  const { business, actorId, family, targetsToSync, nextGen, nextSecGen, nextLegacyRevoked, nextFullyRevoked, recoveryMode } = params
+  const statements: Query[] = [
+    query(`INSERT INTO guest_credential_families(
+        business_id,family_kind,family_visit_id,generation,security_generation,
+        legacy_proof_revoked,fully_revoked,recovery_mode,updated_by,updated_at
+      )
+      SELECT ?,?,?,?,?,?,?,?, ?,${DB_NOW} WHERE ${approved.text}
+      ON CONFLICT(business_id,family_kind,family_visit_id) DO UPDATE SET
+        generation=excluded.generation,
+        security_generation=excluded.security_generation,
+        legacy_proof_revoked=max(guest_credential_families.legacy_proof_revoked, excluded.legacy_proof_revoked),
+        fully_revoked=excluded.fully_revoked,
+        recovery_mode=excluded.recovery_mode,
+        updated_by=excluded.updated_by,
+        updated_at=excluded.updated_at`,
+    business, family.familyKind, family.familyVisitId, nextGen, nextSecGen,
+    nextLegacyRevoked, nextFullyRevoked, recoveryMode, actorId, ...approved.values),
+  ]
+  for (const target of targetsToSync) {
+    statements.push(
+      query(`INSERT INTO guest_credential_states(
+          business_id,kind,visit_id,generation,legacy_proof_revoked,fully_revoked,recovery_mode,updated_by,updated_at
+        )
+        SELECT ?,?,?,?,?,?,?,?,${DB_NOW} WHERE ${approved.text}
+        ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET
+          generation=max(guest_credential_states.generation+1, excluded.generation),
+          legacy_proof_revoked=max(guest_credential_states.legacy_proof_revoked, excluded.legacy_proof_revoked),
+          fully_revoked=excluded.fully_revoked,
+          recovery_mode=excluded.recovery_mode,
+          updated_by=excluded.updated_by,
+          updated_at=excluded.updated_at`,
+      business, target.kind, target.visitId, nextGen, nextLegacyRevoked, nextFullyRevoked, recoveryMode, actorId, ...approved.values),
+      query(`UPDATE candidate_guest_access SET session_digest=NULL,session_expires=NULL,
+          credential_generation=coalesce((SELECT gs.generation FROM guest_credential_states gs
+            WHERE gs.business_id=candidate_guest_access.business_id AND gs.kind=candidate_guest_access.kind AND gs.visit_id=candidate_guest_access.visit_id),?),
+          family_security_generation=?
+        WHERE business_id=? AND kind=? AND visit_id=? AND ${approved.text}`,
+      nextGen, nextSecGen, business, target.kind, target.visitId, ...approved.values),
+      query(`DELETE FROM candidate_guest_pending_exchanges
+        WHERE business_id=? AND kind=? AND visit_id=? AND ${approved.text}`,
+      business, target.kind, target.visitId, ...approved.values),
+      query(`UPDATE guest_recovery_events SET status='revoked'
+        WHERE business_id=? AND kind=? AND visit_id=? AND status='issued' AND ${approved.text}`,
+      business, target.kind, target.visitId, ...approved.values),
+    )
+  }
+  return statements
 }
 
 async function activeLanesForVisit(store: Store, business: string, kind: GuestVisit, visitId: string): Promise<string[]> {
@@ -55,8 +190,9 @@ export async function issueCandidateExchange(
 ) {
   const table = kind === 'appointment' ? 'appointments a' : 'queue_entries e'
   const row = kind === 'appointment' ? 'a' : 'e'
+  const usingLegacy = validSecret(legacy)
   let access: Query
-  if (validSecret(legacy)) {
+  if (usingLegacy) {
     access = kind === 'appointment' ? await guestScope(visit, legacy) : await guestAccess(visit, legacy)
   } else if (validSecret(sessionToken)) {
     access = await sessionScope(kind, visit, sessionToken)
@@ -66,16 +202,19 @@ export async function issueCandidateExchange(
   const exchange = randomSecret()
   const linkedNotRevoked = `NOT EXISTS(SELECT 1 FROM guest_credential_states gs
     WHERE gs.business_id=${row}.business_id AND gs.fully_revoked=1 AND (${linkedCredentialFilter(row)}))`
+  const familyNotRevoked = `NOT EXISTS(SELECT 1 FROM guest_credential_families gf
+    WHERE ${familyJoinSql(row)} AND (gf.fully_revoked=1${usingLegacy ? ' OR gf.legacy_proof_revoked=1' : ''}))`
   const genExpr = `coalesce((SELECT gs.generation FROM guest_credential_states gs WHERE gs.business_id=${row}.business_id AND gs.kind=? AND gs.visit_id=${row}.id),1)`
+  const secGenExpr = `coalesce((SELECT gf.security_generation FROM guest_credential_families gf WHERE ${familyJoinSql(row)}),1)`
   const result = await store.batch([query(`INSERT INTO candidate_guest_pending_exchanges(
-      business_id,kind,visit_id,exchange_digest,exchange_expires,issued_reason,actor_id,claim_id,claimed_at,created_at,credential_generation
+      business_id,kind,visit_id,exchange_digest,exchange_expires,issued_reason,actor_id,claim_id,claimed_at,created_at,credential_generation,family_security_generation
     )
-    SELECT ${row}.business_id,?,${row}.id,?,${DB_NOW}+300000,'exchange',NULL,NULL,NULL,${DB_NOW},${genExpr}
-    FROM ${table} WHERE ${access.text} AND NOT EXISTS(SELECT 1 FROM restore_quarantine) AND ${linkedNotRevoked}
+    SELECT ${row}.business_id,?,${row}.id,?,${DB_NOW}+300000,'exchange',NULL,NULL,NULL,${DB_NOW},${genExpr},${secGenExpr}
+    FROM ${table} WHERE ${access.text} AND NOT EXISTS(SELECT 1 FROM restore_quarantine) AND ${linkedNotRevoked} AND ${familyNotRevoked}
       AND EXISTS(SELECT 1 FROM operation_branches b WHERE b.business_id=${row}.business_id AND b.id=${row}.branch_id AND b.active=1)
     ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET exchange_digest=excluded.exchange_digest,
       exchange_expires=excluded.exchange_expires,issued_reason='exchange',actor_id=NULL,claim_id=NULL,claimed_at=NULL,
-      created_at=excluded.created_at,credential_generation=excluded.credential_generation`,
+      created_at=excluded.created_at,credential_generation=excluded.credential_generation,family_security_generation=excluded.family_security_generation`,
   kind, await digest(exchange), kind, ...access.values)])
   if (result[0]?.meta.changes !== 1) throw unavailable()
   return exchange
@@ -95,19 +234,23 @@ export async function consumeCandidateExchange(store: Store, kind: GuestVisit, v
         AND ((gs.kind=p.kind AND gs.visit_id=p.visit_id)
           OR (p.kind='appointment' AND gs.kind='queue' AND EXISTS(SELECT 1 FROM queue_entries qe WHERE qe.business_id=p.business_id AND qe.appointment_id=p.visit_id AND qe.id=gs.visit_id))
           OR (p.kind='queue' AND e.appointment_id IS NOT NULL AND gs.kind='appointment' AND gs.visit_id=e.appointment_id))
-        AND (gs.fully_revoked=1 OR (gs.kind=p.kind AND gs.visit_id=p.visit_id AND gs.generation>p.credential_generation))))`
+        AND (gs.fully_revoked=1 OR (gs.kind=p.kind AND gs.visit_id=p.visit_id AND gs.generation>p.credential_generation)))
+      AND NOT EXISTS(SELECT 1 FROM guest_credential_families gf WHERE gf.business_id=p.business_id
+        AND gf.family_kind=CASE WHEN p.kind='appointment' OR (e.id IS NOT NULL AND e.appointment_id IS NOT NULL) THEN 'appointment' ELSE 'queue' END
+        AND gf.family_visit_id=CASE WHEN p.kind='queue' AND e.id IS NOT NULL AND e.appointment_id IS NOT NULL THEN e.appointment_id ELSE p.visit_id END
+        AND (gf.fully_revoked=1 OR gf.security_generation>p.family_security_generation)))`
   const results = await store.batch([
     query(`UPDATE candidate_guest_pending_exchanges AS p SET claim_id=?,claimed_at=${DB_NOW}
       WHERE p.kind=? AND p.visit_id=? AND p.exchange_digest=? AND p.exchange_expires>${DB_NOW} AND p.claim_id IS NULL
       AND NOT EXISTS(SELECT 1 FROM restore_quarantine) AND ${validTenant}`,
     claimId, kind, visit, exchangeDigest, kind, kind),
     query(`INSERT INTO candidate_guest_access(
-        business_id,kind,visit_id,appointment_id,entry_id,exchange_digest,exchange_expires,session_digest,session_expires,credential_generation
+        business_id,kind,visit_id,appointment_id,entry_id,exchange_digest,exchange_expires,session_digest,session_expires,credential_generation,family_security_generation
       )
       SELECT p.business_id,p.kind,p.visit_id,
         CASE WHEN p.kind='appointment' THEN p.visit_id END,
         CASE WHEN p.kind='queue' THEN p.visit_id END,
-        p.exchange_digest,0,?,${DB_NOW}+43200000,p.credential_generation
+        p.exchange_digest,0,?,${DB_NOW}+43200000,p.credential_generation,p.family_security_generation
       FROM candidate_guest_pending_exchanges p
       WHERE p.kind=? AND p.visit_id=? AND p.claim_id=?
       ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET
@@ -115,7 +258,8 @@ export async function consumeCandidateExchange(store: Store, kind: GuestVisit, v
         exchange_expires=0,
         session_digest=excluded.session_digest,
         session_expires=excluded.session_expires,
-        credential_generation=excluded.credential_generation`,
+        credential_generation=excluded.credential_generation,
+        family_security_generation=excluded.family_security_generation`,
     sessionDigest, kind, visit, claimId),
     query(`UPDATE guest_recovery_events SET status='consumed'
       WHERE (business_id,kind,visit_id) IN (
@@ -128,9 +272,18 @@ export async function consumeCandidateExchange(store: Store, kind: GuestVisit, v
   return token
 }
 
-export async function revokeCandidateGuest(store: Store, kind: GuestVisit, visit: string, token: string | undefined) {
+export async function revokeCandidateGuest(
+  store: Store,
+  kind: GuestVisit,
+  visit: string,
+  token: string | undefined,
+  notify?: QueueNotifier,
+) {
   if (!validSecret(token)) return
   const tokenDigest = await digest(token)
+  const existing = await store.first<{ businessId: string }>(query(
+    `SELECT business_id AS businessId FROM candidate_guest_access WHERE kind=? AND visit_id=? AND session_digest=?`,
+    kind, visit, tokenDigest))
   await store.batch([
     query(`UPDATE candidate_guest_access SET session_digest=NULL,session_expires=NULL
       WHERE kind=? AND visit_id=? AND session_digest=?`, kind, visit, tokenDigest),
@@ -139,6 +292,10 @@ export async function revokeCandidateGuest(store: Store, kind: GuestVisit, visit
         AND g.kind=candidate_guest_pending_exchanges.kind AND g.visit_id=candidate_guest_pending_exchanges.visit_id
         AND g.session_digest IS NULL)`, kind, visit),
   ])
+  if (existing && notify) {
+    const lanes = await activeLanesForVisit(store, existing.businessId, kind, visit)
+    if (lanes.length) notify(existing.businessId, lanes, true)
+  }
 }
 
 async function sessionScope(kind: GuestVisit, visit: string, token: string | undefined) {
@@ -151,7 +308,9 @@ async function sessionScope(kind: GuestVisit, visit: string, token: string | und
       AND g.session_digest=? AND g.session_expires>${DB_NOW}
       AND NOT EXISTS(SELECT 1 FROM guest_credential_states gs WHERE gs.business_id=${alias}.business_id
         AND (gs.fully_revoked=1 OR (gs.kind=g.kind AND gs.visit_id=g.visit_id AND gs.generation>g.credential_generation))
-        AND (${linkedCredentialFilter(alias)})))`, visit, kind, await digest(token))
+        AND (${linkedCredentialFilter(alias)}))
+      AND NOT EXISTS(SELECT 1 FROM guest_credential_families gf WHERE ${familyJoinSql(alias)}
+        AND (gf.fully_revoked=1 OR gf.security_generation>g.family_security_generation)))`, visit, kind, await digest(token))
 }
 
 export async function candidateGuestPass(store: Store, kind: GuestVisit, visit: string, token: string | undefined) {
@@ -229,56 +388,73 @@ export async function issueStaffGuestRecovery(
   if (note.length < 5) throw new Rejected(400, 'invalid_recovery_verification')
   const table = kind === 'appointment' ? 'appointments' : 'queue_entries'
   const branchExpr = query(`(SELECT v.branch_id FROM ${table} v WHERE v.business_id=? AND v.id=?)`, business, visitId)
+  const family = await loadVisitFamily(store, business, kind, visitId)
   const guard = and(
     operationalGuard(session, business, 'guest.recover', { branch: branchExpr }, true),
     query(`NOT EXISTS(SELECT 1 FROM restore_quarantine)`),
     query(`EXISTS(SELECT 1 FROM ${table} v WHERE v.business_id=? AND v.id=? AND lower(trim(v.customer_name))<>lower(?))`,
       business, visitId, note),
+    familyCasGuard(business, family),
+    query(`coalesce((SELECT gf.fully_revoked FROM guest_credential_families gf WHERE gf.business_id=? AND gf.family_kind=? AND gf.family_visit_id=?),0)=0`,
+      business, family?.familyKind ?? kind, family?.familyVisitId ?? visitId),
   )
-  const curState = await store.first<{ generation: number; legacyRevoked: number }>(query(
-    `SELECT generation,legacy_proof_revoked AS legacyRevoked FROM guest_credential_states WHERE business_id=? AND kind=? AND visit_id=?`,
-    business, kind, visitId))
-  const nextGen = (curState?.generation ?? 1) + 1
-  const nextLegacyRevoked = recoveryMode === 'compromised-link' ? 1 : (curState?.legacyRevoked ?? 0)
+  const nextGen = (family?.state?.generation ?? 1) + 1
+  const nextSecGen = recoveryMode === 'compromised-link'
+    ? (family?.state?.securityGeneration ?? 1) + 1
+    : (family?.state?.securityGeneration ?? 1)
+  const nextLegacyRevoked = recoveryMode === 'compromised-link' ? 1 : (family?.state?.legacyRevoked ?? 0)
+  const targetsToSync: readonly VisitTarget[] = !family
+    ? [{ kind, visitId }]
+    : recoveryMode === 'compromised-link'
+      ? family.targets
+      : [{ kind, visitId }]
   const exchange = randomSecret()
   const exchangeDigest = await digest(exchange)
   const recoveryId = crypto.randomUUID()
-  const written = await guardedWrite(store, { type: 'guest.recovery.issued', actor: session.userId, business }, guard, approved => [
-    query(`INSERT INTO guest_credential_states(
-        business_id,kind,visit_id,generation,legacy_proof_revoked,fully_revoked,recovery_mode,updated_by,updated_at
-      )
-      SELECT ?,?,?,?,?,0,?,?,${DB_NOW} WHERE ${approved.text}
-      ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET
-        generation=excluded.generation,
-        legacy_proof_revoked=max(guest_credential_states.legacy_proof_revoked, excluded.legacy_proof_revoked),
-        fully_revoked=0,
-        recovery_mode=excluded.recovery_mode,
-        updated_by=excluded.updated_by,
-        updated_at=excluded.updated_at`,
-    business, kind, visitId, nextGen, nextLegacyRevoked, recoveryMode, session.userId, ...approved.values),
-    query(`UPDATE candidate_guest_access SET session_digest=NULL,session_expires=NULL,credential_generation=?
-      WHERE business_id=? AND kind=? AND visit_id=? AND ${approved.text}`, nextGen, business, kind, visitId, ...approved.values),
-    query(`INSERT INTO candidate_guest_pending_exchanges(
-        business_id,kind,visit_id,exchange_digest,exchange_expires,issued_reason,actor_id,claim_id,claimed_at,created_at,credential_generation
-      )
-      SELECT ?,?,?,?,${DB_NOW}+300000,'staff-recovery',?,NULL,NULL,${DB_NOW},?
-      WHERE ${approved.text}
-      ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET exchange_digest=excluded.exchange_digest,
-        exchange_expires=excluded.exchange_expires,issued_reason='staff-recovery',actor_id=excluded.actor_id,
-        claim_id=NULL,claimed_at=NULL,created_at=excluded.created_at,credential_generation=excluded.credential_generation`,
-    business, kind, visitId, exchangeDigest, session.userId, nextGen, ...approved.values),
-    query(`UPDATE guest_recovery_events SET status='revoked'
-      WHERE business_id=? AND kind=? AND visit_id=? AND status='issued' AND ${approved.text}`,
-    business, kind, visitId, ...approved.values),
-    query(`INSERT INTO guest_recovery_events(
-        business_id,id,kind,visit_id,actor_id,verification_method,recovery_mode,verification_note,status,expires_at,created_at
-      )
-      SELECT ?,?,?,?,?,?,?,?,'issued',${DB_NOW}+300000,${DB_NOW} WHERE ${approved.text}`,
-    business, recoveryId, kind, visitId, session.userId, method, recoveryMode, note, ...approved.values),
-  ])
-  if (!written) throw conflict()
-  const lanes = await activeLanesForVisit(store, business, kind, visitId)
-  if (lanes.length) notify?.(business, lanes)
+  const written = family && family.state?.fullyRevoked !== 1 && await guardedWrite(
+    store,
+    { type: 'guest.recovery.issued', actor: session.userId, business },
+    guard,
+    approved => [
+      ...familySyncStatements(approved, {
+        business,
+        actorId: session.userId,
+        family,
+        targetsToSync,
+        nextGen,
+        nextSecGen,
+        nextLegacyRevoked,
+        nextFullyRevoked: 0,
+        recoveryMode,
+      }),
+      query(`INSERT INTO candidate_guest_pending_exchanges(
+          business_id,kind,visit_id,exchange_digest,exchange_expires,issued_reason,actor_id,claim_id,claimed_at,created_at,credential_generation,family_security_generation
+        )
+        SELECT ?,?,?,?,${DB_NOW}+300000,'staff-recovery',?,NULL,NULL,${DB_NOW},
+          coalesce((SELECT gs.generation FROM guest_credential_states gs WHERE gs.business_id=? AND gs.kind=? AND gs.visit_id=?),?),
+          ?
+        WHERE ${approved.text}
+        ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET exchange_digest=excluded.exchange_digest,
+          exchange_expires=excluded.exchange_expires,issued_reason='staff-recovery',actor_id=excluded.actor_id,
+          claim_id=NULL,claimed_at=NULL,created_at=excluded.created_at,
+          credential_generation=excluded.credential_generation,family_security_generation=excluded.family_security_generation`,
+      business, kind, visitId, exchangeDigest, session.userId, business, kind, visitId, nextGen, nextSecGen, ...approved.values),
+      query(`INSERT INTO guest_recovery_events(
+          business_id,id,kind,visit_id,actor_id,verification_method,recovery_mode,verification_note,status,expires_at,created_at
+        )
+        SELECT ?,?,?,?,?,?,?,?,'issued',${DB_NOW}+300000,${DB_NOW} WHERE ${approved.text}`,
+      business, recoveryId, kind, visitId, session.userId, method, recoveryMode, note, ...approved.values),
+    ],
+  )
+  if (!written) {
+    if (!await store.first(query(`SELECT 1 FROM ${table} v WHERE v.business_id=? AND v.id=? AND ${operationalGuard(session, business, 'guest.recover', { branch: branchExpr }, true).text}`,
+      business, visitId, ...operationalGuard(session, business, 'guest.recover', { branch: branchExpr }, true).values))) {
+      throw unavailable()
+    }
+    throw conflict()
+  }
+  const lanes = await activeLanesForVisit(store, business, family.familyKind, family.familyVisitId)
+  if (lanes.length) notify?.(business, lanes, true)
   return {
     recoveryId,
     exchange,
@@ -287,6 +463,7 @@ export async function issueStaffGuestRecovery(
     recoveryMode,
     legacyProofRevoked: Boolean(nextLegacyRevoked),
     generation: nextGen,
+    securityGeneration: nextSecGen,
   }
 }
 
@@ -303,39 +480,37 @@ export async function revokeStaffGuestRecovery(
   const visitId = id(input.visitId)
   const table = kind === 'appointment' ? 'appointments' : 'queue_entries'
   const branchExpr = query(`(SELECT v.branch_id FROM ${table} v WHERE v.business_id=? AND v.id=?)`, business, visitId)
+  const family = await loadVisitFamily(store, business, kind, visitId)
   const guard = and(
     operationalGuard(session, business, 'guest.recover', { branch: branchExpr }, true),
     query(`EXISTS(SELECT 1 FROM ${table} v WHERE v.business_id=? AND v.id=?)`, business, visitId),
+    familyCasGuard(business, family),
   )
-  const curState = await store.first<{ generation: number }>(query(
-    `SELECT generation FROM guest_credential_states WHERE business_id=? AND kind=? AND visit_id=?`,
-    business, kind, visitId))
-  const nextGen = (curState?.generation ?? 1) + 1
-  const written = await guardedWrite(store, { type: 'guest.recovery.revoked', actor: session.userId, business }, guard, approved => [
-    query(`INSERT INTO guest_credential_states(
-        business_id,kind,visit_id,generation,legacy_proof_revoked,fully_revoked,recovery_mode,updated_by,updated_at
-      )
-      SELECT ?,?,?,?,1,1,'full-revocation',?,${DB_NOW} WHERE ${approved.text}
-      ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET
-        generation=excluded.generation,
-        legacy_proof_revoked=1,
-        fully_revoked=1,
-        recovery_mode='full-revocation',
-        updated_by=excluded.updated_by,
-        updated_at=excluded.updated_at`,
-    business, kind, visitId, nextGen, session.userId, ...approved.values),
-    query(`UPDATE candidate_guest_access SET session_digest=NULL,session_expires=NULL,credential_generation=?
-      WHERE business_id=? AND kind=? AND visit_id=? AND ${approved.text}`, nextGen, business, kind, visitId, ...approved.values),
-    query(`DELETE FROM candidate_guest_pending_exchanges
-      WHERE business_id=? AND kind=? AND visit_id=? AND ${approved.text}`, business, kind, visitId, ...approved.values),
-    query(`UPDATE guest_recovery_events SET status='revoked'
-      WHERE business_id=? AND kind=? AND visit_id=? AND status='issued' AND ${approved.text}`,
-    business, kind, visitId, ...approved.values),
-  ])
-  if (!written) throw unavailable()
-  const lanes = await activeLanesForVisit(store, business, kind, visitId)
-  if (lanes.length) notify?.(business, lanes)
-  return { revoked: true, fullyRevoked: true, legacyProofRevoked: true, generation: nextGen }
+  const nextGen = (family?.state?.generation ?? 1) + 1
+  const nextSecGen = (family?.state?.securityGeneration ?? 1) + 1
+  const written = family && await guardedWrite(
+    store,
+    { type: 'guest.recovery.revoked', actor: session.userId, business },
+    guard,
+    approved => familySyncStatements(approved, {
+      business,
+      actorId: session.userId,
+      family,
+      targetsToSync: family.targets,
+      nextGen,
+      nextSecGen,
+      nextLegacyRevoked: 1,
+      nextFullyRevoked: 1,
+      recoveryMode: 'full-revocation',
+    }),
+  )
+  if (!written) {
+    if (!family) throw unavailable()
+    throw conflict()
+  }
+  const lanes = await activeLanesForVisit(store, business, family.familyKind, family.familyVisitId)
+  if (lanes.length) notify?.(business, lanes, true)
+  return { revoked: true, fullyRevoked: true, legacyProofRevoked: true, generation: nextGen, securityGeneration: nextSecGen }
 }
 
 export async function restoreStaffGuestAccess(
@@ -343,6 +518,7 @@ export async function restoreStaffGuestAccess(
   session: Session,
   business: string,
   input: Record<string, unknown>,
+  notify?: QueueNotifier,
 ) {
   requireFresh(session)
   const kind = input.kind
@@ -356,57 +532,72 @@ export async function restoreStaffGuestAccess(
   if (note.length < 5) throw new Rejected(400, 'invalid_recovery_verification')
   const table = kind === 'appointment' ? 'appointments' : 'queue_entries'
   const branchExpr = query(`(SELECT v.branch_id FROM ${table} v WHERE v.business_id=? AND v.id=?)`, business, visitId)
+  const family = await loadVisitFamily(store, business, kind, visitId)
   const guard = and(
     operationalGuard(session, business, 'guest.recover', { branch: branchExpr }, true),
     query(`NOT EXISTS(SELECT 1 FROM restore_quarantine)`),
     query(`EXISTS(SELECT 1 FROM ${table} v WHERE v.business_id=? AND v.id=? AND lower(trim(v.customer_name))<>lower(?))`,
       business, visitId, note),
-    query(`EXISTS(SELECT 1 FROM guest_credential_states gs WHERE gs.business_id=? AND gs.kind=? AND gs.visit_id=?)`,
-      business, kind, visitId),
+    family?.state
+      ? query(`EXISTS(SELECT 1 FROM guest_credential_families gf WHERE gf.business_id=? AND gf.family_kind=? AND gf.family_visit_id=? AND gf.generation=? AND gf.security_generation=? AND gf.fully_revoked=1)`,
+          business, family.familyKind, family.familyVisitId, family.state.generation, family.state.securityGeneration)
+      : query('0=1'),
   )
-  const curState = await store.first<{ generation: number; legacyRevoked: number }>(query(
-    `SELECT generation,legacy_proof_revoked AS legacyRevoked FROM guest_credential_states WHERE business_id=? AND kind=? AND visit_id=?`,
-    business, kind, visitId))
-  if (!curState) throw conflict()
+  const curState = family?.state
+  if (!family || !curState || curState.fullyRevoked !== 1) throw conflict()
   const nextGen = curState.generation + 1
+  const nextSecGen = curState.securityGeneration + 1
   const exchange = randomSecret()
   const exchangeDigest = await digest(exchange)
   const recoveryId = crypto.randomUUID()
-  const written = await guardedWrite(store, { type: 'guest.recovery.restored', actor: session.userId, business }, guard, approved => [
-    query(`UPDATE guest_credential_states
-      SET generation=?,fully_revoked=0,recovery_mode='restored',updated_by=?,updated_at=${DB_NOW}
-      WHERE business_id=? AND kind=? AND visit_id=? AND ${approved.text}`,
-    nextGen, session.userId, business, kind, visitId, ...approved.values),
-    query(`UPDATE candidate_guest_access SET session_digest=NULL,session_expires=NULL,credential_generation=?
-      WHERE business_id=? AND kind=? AND visit_id=? AND ${approved.text}`, nextGen, business, kind, visitId, ...approved.values),
-    query(`INSERT INTO candidate_guest_pending_exchanges(
-        business_id,kind,visit_id,exchange_digest,exchange_expires,issued_reason,actor_id,claim_id,claimed_at,created_at,credential_generation
-      )
-      SELECT ?,?,?,?,${DB_NOW}+300000,'staff-recovery',?,NULL,NULL,${DB_NOW},?
-      WHERE ${approved.text}
-      ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET exchange_digest=excluded.exchange_digest,
-        exchange_expires=excluded.exchange_expires,issued_reason='staff-recovery',actor_id=excluded.actor_id,
-        claim_id=NULL,claimed_at=NULL,created_at=excluded.created_at,credential_generation=excluded.credential_generation`,
-    business, kind, visitId, exchangeDigest, session.userId, nextGen, ...approved.values),
-    query(`UPDATE guest_recovery_events SET status='revoked'
-      WHERE business_id=? AND kind=? AND visit_id=? AND status='issued' AND ${approved.text}`,
-    business, kind, visitId, ...approved.values),
-    query(`INSERT INTO guest_recovery_events(
-        business_id,id,kind,visit_id,actor_id,verification_method,recovery_mode,verification_note,status,expires_at,created_at
-      )
-      SELECT ?,?,?,?,?,?,'restored',?,'issued',${DB_NOW}+300000,${DB_NOW} WHERE ${approved.text}`,
-    business, recoveryId, kind, visitId, session.userId, method, note, ...approved.values),
-  ])
+  const written = await guardedWrite(
+    store,
+    { type: 'guest.recovery.restored', actor: session.userId, business },
+    guard,
+    approved => [
+      ...familySyncStatements(approved, {
+        business,
+        actorId: session.userId,
+        family,
+        targetsToSync: family.targets,
+        nextGen,
+        nextSecGen,
+        nextLegacyRevoked: 1,
+        nextFullyRevoked: 0,
+        recoveryMode: 'restored',
+      }),
+      query(`INSERT INTO candidate_guest_pending_exchanges(
+          business_id,kind,visit_id,exchange_digest,exchange_expires,issued_reason,actor_id,claim_id,claimed_at,created_at,credential_generation,family_security_generation
+        )
+        SELECT ?,?,?,?,${DB_NOW}+300000,'staff-recovery',?,NULL,NULL,${DB_NOW},
+          coalesce((SELECT gs.generation FROM guest_credential_states gs WHERE gs.business_id=? AND gs.kind=? AND gs.visit_id=?),?),
+          ?
+        WHERE ${approved.text}
+        ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET exchange_digest=excluded.exchange_digest,
+          exchange_expires=excluded.exchange_expires,issued_reason='staff-recovery',actor_id=excluded.actor_id,
+          claim_id=NULL,claimed_at=NULL,created_at=excluded.created_at,
+          credential_generation=excluded.credential_generation,family_security_generation=excluded.family_security_generation`,
+      business, kind, visitId, exchangeDigest, session.userId, business, kind, visitId, nextGen, nextSecGen, ...approved.values),
+      query(`INSERT INTO guest_recovery_events(
+          business_id,id,kind,visit_id,actor_id,verification_method,recovery_mode,verification_note,status,expires_at,created_at
+        )
+        SELECT ?,?,?,?,?,?,'restored',?,'issued',${DB_NOW}+300000,${DB_NOW} WHERE ${approved.text}`,
+      business, recoveryId, kind, visitId, session.userId, method, note, ...approved.values),
+    ],
+  )
   if (!written) throw conflict()
+  const lanes = await activeLanesForVisit(store, business, family.familyKind, family.familyVisitId)
+  if (lanes.length) notify?.(business, lanes, true)
   return {
     recoveryId,
     exchange,
     expiresInSeconds: 300,
     verificationMethod: method,
     recoveryMode: 'restored',
-    legacyProofRevoked: Boolean(curState.legacyRevoked),
+    legacyProofRevoked: true,
     fullyRevoked: false,
     generation: nextGen,
+    securityGeneration: nextSecGen,
   }
 }
 
@@ -417,7 +608,7 @@ export async function listGuestRecoveryEvents(store: Store, session: Session, bu
   if (!await store.first(query(`SELECT 1 FROM memberships WHERE business_id=? AND user_id=? AND status='active'`, business, session.userId))) {
     throw unavailable()
   }
-  const [events, states] = await Promise.all([
+  const [events, states, families] = await Promise.all([
     store.list(query(
       `SELECT r.id,r.kind,r.visit_id AS visitId,r.verification_method AS verificationMethod,
         r.recovery_mode AS recoveryMode,r.verification_note AS verificationNote,
@@ -433,6 +624,19 @@ export async function listGuestRecoveryEvents(store: Store, session: Session, bu
         r.fully_revoked AS fullyRevoked,r.recovery_mode AS recoveryMode,r.updated_at AS updatedAt
        FROM guest_credential_states r WHERE r.business_id=? AND ${guard.text}
        ORDER BY r.updated_at DESC LIMIT 30`, business, ...guard.values)),
+    store.list<{
+      familyKind: string; familyVisitId: string; generation: number; securityGeneration: number;
+      legacyProofRevoked: number; fullyRevoked: number; recoveryMode: string; updatedAt: number
+    }>(query(
+      `SELECT gf.family_kind AS familyKind,gf.family_visit_id AS familyVisitId,gf.generation,
+        gf.security_generation AS securityGeneration,gf.legacy_proof_revoked AS legacyProofRevoked,
+        gf.fully_revoked AS fullyRevoked,gf.recovery_mode AS recoveryMode,gf.updated_at AS updatedAt
+       FROM guest_credential_families gf
+       WHERE gf.business_id=? AND EXISTS(
+         SELECT 1 FROM guest_credential_families r WHERE r.business_id=gf.business_id
+           AND r.family_kind=gf.family_kind AND r.family_visit_id=gf.family_visit_id
+           AND ${guard.text.replaceAll('r.kind', 'r.family_kind').replaceAll('r.visit_id', 'r.family_visit_id')})
+       ORDER BY gf.updated_at DESC LIMIT 30`, business, ...guard.values)),
   ])
   return {
     events,
@@ -440,6 +644,11 @@ export async function listGuestRecoveryEvents(store: Store, session: Session, bu
       ...s,
       legacyProofRevoked: Boolean(s.legacyProofRevoked),
       fullyRevoked: Boolean(s.fullyRevoked),
+    })),
+    families: families.map(f => ({
+      ...f,
+      legacyProofRevoked: Boolean(f.legacyProofRevoked),
+      fullyRevoked: Boolean(f.fullyRevoked),
     })),
   }
 }

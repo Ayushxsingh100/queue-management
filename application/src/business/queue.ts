@@ -345,9 +345,9 @@ export async function walkInCatalog(store:Store,business:string) {
 }
 
 type Join={laneId:string;serviceId:string;staffId:string|null;appointmentId:string|null;customerName:string;keyDigest:string}
-export type QueueNotifier = (businessId:string,lanes:readonly string[])=>void
+export type QueueNotifier = (businessId:string,lanes:readonly string[],forceRevalidate?:boolean)=>void
 
-async function join(store:Store,business:string,data:Join,requestKey:string,scope:Query, actors: string|null,notify?:QueueNotifier) {
+async function join(store:Store,business:string,data:Join,requestKey:string,scope:Query, actors: string|null,notify?:QueueNotifier,candidateCheckIn=false) {
   if(!/^[a-zA-Z0-9-]{16,64}$/.test(requestKey)) return invalid()
   const lane=await laneById(store,business,data.laneId,scope)
   const stamp=Date.now(), day=bookingDay(lane.timeZone,stamp)
@@ -364,9 +364,12 @@ async function join(store:Store,business:string,data:Join,requestKey:string,scop
   const source=data.appointmentId?'appointment':'walk-in'
   const gate=and(check,laneAdmission(lane,stamp),data.appointmentId ? query(`EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=? AND a.id=?
     AND a.branch_id=? AND a.service_id=? AND a.staff_id=? AND a.guest_digest=? AND a.customer_name=?
-    AND a.status='confirmed' AND a.starts_at BETWEEN ${DB_NOW}-? AND ${DB_NOW}+?)`,
+    AND a.status='confirmed' AND a.starts_at BETWEEN ${DB_NOW}-? AND ${DB_NOW}+?
+    AND (?=1 OR NOT EXISTS(SELECT 1 FROM guest_credential_families gf WHERE gf.business_id=a.business_id
+      AND gf.family_kind='appointment' AND gf.family_visit_id=a.id
+      AND (gf.fully_revoked=1 OR (?=0 AND gf.legacy_proof_revoked=1)))))`,
     business,data.appointmentId,lane.branchId,data.serviceId,data.staffId,data.keyDigest,data.customerName,
-    lane.arrivalMinutes*minute,lane.arrivalMinutes*minute) : query('1'))
+    lane.arrivalMinutes*minute,lane.arrivalMinutes*minute,actors?1:0,candidateCheckIn?1:0) : query('1'))
   const inserted=query('EXISTS(SELECT 1 FROM queue_entries WHERE business_id=? AND id=?)',business,entry)
   try {
     await store.batch([
@@ -434,7 +437,7 @@ export async function checkIn(store:Store,input:Record<string,unknown>,key:strin
   const laneId=nullableId(input.laneId) ?? lanes[0]?.id
   if(!laneId) throw conflict()
   return join(store,row.businessId,{laneId,serviceId:row.serviceId,staffId:row.staffId,appointmentId,
-    customerName:row.name,keyDigest:row.secret},key,authority,owner?.session.userId ?? null,notify)
+    customerName:row.name,keyDigest:row.secret},key,authority,owner?.session.userId ?? null,notify,Boolean(verifiedScope))
 }
 
 const laneTransitions: Readonly<Record<string, readonly [string,string]>> = {
@@ -710,7 +713,11 @@ export async function guestAccess(entryId:string,key:string|undefined) {
     `NOT EXISTS(SELECT 1 FROM guest_credential_states gs WHERE gs.business_id=e.business_id
       AND (gs.legacy_proof_revoked=1 OR gs.fully_revoked=1)
       AND ((gs.kind='queue' AND gs.visit_id=e.id)
-        OR (e.appointment_id IS NOT NULL AND gs.kind='appointment' AND gs.visit_id=e.appointment_id)))`,
+        OR (e.appointment_id IS NOT NULL AND gs.kind='appointment' AND gs.visit_id=e.appointment_id))) AND `+
+    `NOT EXISTS(SELECT 1 FROM guest_credential_families gf WHERE gf.business_id=e.business_id
+      AND (gf.legacy_proof_revoked=1 OR gf.fully_revoked=1)
+      AND gf.family_kind=CASE WHEN e.appointment_id IS NOT NULL THEN 'appointment' ELSE 'queue' END
+      AND gf.family_visit_id=coalesce(e.appointment_id,e.id))`,
     entryId,await digest(key))
 }
 

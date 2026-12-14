@@ -58,11 +58,19 @@ export async function revalidateSubscriptions(store: Store, target: RoomTarget, 
         WHEN json_extract(request.value,'$.kind')='public' THEN
           CASE WHEN lane.published=1 AND lane.display_enabled=1 THEN 'active' ELSE 'detached' END
         WHEN e.id IS NULL OR e.joined_at<=${DB_NOW}-? THEN 'detached'
-        WHEN coalesce(json_extract(request.value,'$.authMode'),'legacy')='legacy' AND EXISTS(
-          SELECT 1 FROM guest_credential_states gs WHERE gs.business_id=lane.business_id
-            AND (gs.legacy_proof_revoked=1 OR gs.fully_revoked=1)
-            AND ((gs.kind='queue' AND gs.visit_id=e.id)
-              OR (e.appointment_id IS NOT NULL AND gs.kind='appointment' AND gs.visit_id=e.appointment_id))
+        WHEN coalesce(json_extract(request.value,'$.authMode'),'legacy')='legacy' AND (
+          EXISTS(
+            SELECT 1 FROM guest_credential_states gs WHERE gs.business_id=lane.business_id
+              AND (gs.legacy_proof_revoked=1 OR gs.fully_revoked=1)
+              AND ((gs.kind='queue' AND gs.visit_id=e.id)
+                OR (e.appointment_id IS NOT NULL AND gs.kind='appointment' AND gs.visit_id=e.appointment_id))
+          )
+          OR EXISTS(
+            SELECT 1 FROM guest_credential_families gf WHERE gf.business_id=lane.business_id
+              AND (gf.legacy_proof_revoked=1 OR gf.fully_revoked=1)
+              AND gf.family_kind=CASE WHEN e.appointment_id IS NOT NULL THEN 'appointment' ELSE 'queue' END
+              AND gf.family_visit_id=coalesce(e.appointment_id,e.id)
+          )
         ) THEN 'detached'
         WHEN coalesce(json_extract(request.value,'$.authMode'),'legacy')='candidate' AND (
           g.session_digest IS NULL OR g.session_expires IS NULL OR g.session_expires<=${DB_NOW}
@@ -70,7 +78,11 @@ export async function revalidateSubscriptions(store: Store, target: RoomTarget, 
             AND ((gs.kind=g.kind AND gs.visit_id=g.visit_id)
               OR (g.kind='appointment' AND gs.kind='queue' AND gs.visit_id=e.id)
               OR (g.kind='queue' AND e.appointment_id IS NOT NULL AND gs.kind='appointment' AND gs.visit_id=e.appointment_id))
-            AND (gs.fully_revoked=1 OR gs.generation>g.credential_generation))
+            AND (gs.fully_revoked=1 OR (gs.kind=g.kind AND gs.visit_id=g.visit_id AND gs.generation>g.credential_generation)))
+          OR EXISTS(SELECT 1 FROM guest_credential_families gf WHERE gf.business_id=g.business_id
+            AND gf.family_kind=CASE WHEN e.appointment_id IS NOT NULL THEN 'appointment' ELSE 'queue' END
+            AND gf.family_visit_id=coalesce(e.appointment_id,e.id)
+            AND (gf.fully_revoked=1 OR gf.security_generation>g.family_security_generation))
           OR (g.kind='appointment' AND (a.id IS NULL OR a.branch_id<>e.branch_id OR e.appointment_id<>a.id))
         ) THEN 'detached'
         WHEN e.status IN ('cancelled','completed','no-show') THEN 'ended'

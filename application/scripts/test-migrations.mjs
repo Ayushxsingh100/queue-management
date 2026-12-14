@@ -222,6 +222,12 @@ try {
   assert.equal(select('SELECT count(*) AS count FROM service_calendars')[0].count, 0)
   assert.equal(select('SELECT count(*) AS count FROM queue_lane_breaks')[0].count, 0)
   console.log('Local D1 v41 to v43 upgrade preserved records and passed foreign_key_check.')
+  copyFileSync(join('migrations', '0044_credential_family_hardening.sql'), join(migrations, '0044_credential_family_hardening.sql'))
+  console.log(run(['migrations', 'apply', 'DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 44)
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  assert.equal(select('SELECT count(*) AS count FROM guest_credential_families')[0].count, 0)
+  console.log('Local D1 v43 to v44 upgrade preserved records and passed foreign_key_check.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

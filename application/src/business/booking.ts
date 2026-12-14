@@ -230,7 +230,10 @@ export async function guestScope(id: string, token: string | undefined) {
       WHERE gs.business_id=a.business_id AND (gs.legacy_proof_revoked=1 OR gs.fully_revoked=1)
         AND ((gs.kind='appointment' AND gs.visit_id=a.id)
           OR EXISTS(SELECT 1 FROM queue_entries qe WHERE qe.business_id=a.business_id AND qe.appointment_id=a.id
-            AND gs.kind='queue' AND gs.visit_id=qe.id)))`, id, await digest(token))
+            AND gs.kind='queue' AND gs.visit_id=qe.id)))
+    AND NOT EXISTS(SELECT 1 FROM guest_credential_families gf
+      WHERE gf.business_id=a.business_id AND gf.family_kind='appointment' AND gf.family_visit_id=a.id
+        AND (gf.legacy_proof_revoked=1 OR gf.fully_revoked=1))`, id, await digest(token))
 }
 
 export async function bookingDetails(store: Store, scope: Query) {

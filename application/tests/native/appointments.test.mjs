@@ -306,3 +306,106 @@ test('PP-R01: voided platform invoices are terminal, draft identity is locked an
       ('rev-ok','alpha','inv-open',1,6000,'INR','synthetic-upi','REF-OK','reversed','pay-ok','owner','audit-d',1602)
   `)
 })
+
+test('LR-R01: enforces linked visit credential-family revocation, trigger immutability and monotonic concurrency across independent connections', { timeout: 30_000 }, async t => {
+  const { db, file } = freshFull(t)
+  const sessionApptDigest = 'A'.repeat(43)
+  const sessionQueueDigest = 'B'.repeat(43)
+  const exApptDigest = 'C'.repeat(43)
+  const exQueueDigest = 'D'.repeat(43)
+  const future = Date.now() + 3600_000
+
+  db.exec(`
+    INSERT INTO users(id,status) VALUES('staff-lr','active');
+    INSERT INTO roles(business_id,id,name) VALUES('alpha','owner','Owner');
+    INSERT INTO memberships(business_id,user_id,role_id,status) VALUES('alpha','staff-lr','owner','active');
+    INSERT INTO queue_lanes(business_id,id,branch_id,name,status,mode,epoch)
+      VALUES('alpha','lane-1','east','East Lane','open','fcfs','epoch-1');
+  `)
+  db.prepare(bookingSql).get(...appointment('alpha', 'appt-lr', 'east', 'shared', 600))
+  db.prepare(`
+    INSERT INTO queue_entries(business_id,lane_id,id,branch_id,service_id,staff_id,appointment_id,source,status,token,local_day,customer_name,guest_digest,joined_at,version)
+    VALUES('alpha','lane-1','entry-lr','east','service','shared','appt-lr','appointment','waiting',1,'2027-01-04','Synthetic customer',?,?,1)
+  `).run('x'.repeat(43), Date.now())
+  db.prepare(`
+    INSERT INTO candidate_guest_access(business_id,kind,visit_id,appointment_id,entry_id,exchange_digest,exchange_expires,session_digest,session_expires,credential_generation,family_security_generation)
+    VALUES('alpha','appointment','appt-lr','appt-lr',NULL,?,0,?,?,1,1),
+          ('alpha','queue','entry-lr',NULL,'entry-lr',?,0,?,?,1,1)
+  `).run(exApptDigest, sessionApptDigest, future, exQueueDigest, sessionQueueDigest, future)
+
+  const checkSession = (kind, visit, sessionDigest) => {
+    const alias = kind === 'appointment' ? 'a' : 'e'
+    const table = kind === 'appointment' ? 'appointments a' : 'queue_entries e'
+    const familyJoin = kind === 'appointment'
+      ? `gf.business_id=a.business_id AND gf.family_kind='appointment' AND gf.family_visit_id=a.id`
+      : `gf.business_id=e.business_id AND gf.family_kind=CASE WHEN e.appointment_id IS NOT NULL THEN 'appointment' ELSE 'queue' END AND gf.family_visit_id=coalesce(e.appointment_id,e.id)`
+    const linkedFilter = kind === 'appointment'
+      ? `(gs.kind='appointment' AND gs.visit_id=a.id) OR EXISTS(SELECT 1 FROM queue_entries qe WHERE qe.business_id=a.business_id AND qe.appointment_id=a.id AND gs.kind='queue' AND gs.visit_id=qe.id)`
+      : `(gs.kind='queue' AND gs.visit_id=e.id) OR (e.appointment_id IS NOT NULL AND gs.kind='appointment' AND gs.visit_id=e.appointment_id)`
+    return db.prepare(`
+      SELECT ${alias}.id FROM ${table}
+      WHERE ${alias}.id=? AND EXISTS(
+        SELECT 1 FROM candidate_guest_access g JOIN businesses t ON t.id=g.business_id AND t.status='active'
+        JOIN operation_branches b ON b.business_id=g.business_id AND b.id=${alias}.branch_id AND b.active=1
+        WHERE g.business_id=${alias}.business_id AND g.visit_id=${alias}.id AND g.kind=?
+          AND g.session_digest=? AND g.session_expires>?
+          AND NOT EXISTS(SELECT 1 FROM guest_credential_states gs WHERE gs.business_id=${alias}.business_id
+            AND (gs.fully_revoked=1 OR (gs.kind=g.kind AND gs.visit_id=g.visit_id AND gs.generation>g.credential_generation))
+            AND (${linkedFilter}))
+          AND NOT EXISTS(SELECT 1 FROM guest_credential_families gf WHERE ${familyJoin}
+            AND (gf.fully_revoked=1 OR gf.security_generation>g.family_security_generation)))
+    `).get(visit, kind, sessionDigest, Date.now())
+  }
+
+  // Before recovery: both independent sessions are authorized
+  assert.equal(checkSession('appointment', 'appt-lr', sessionApptDigest)?.id, 'appt-lr')
+  assert.equal(checkSession('queue', 'entry-lr', sessionQueueDigest)?.id, 'entry-lr')
+
+  // Simulate compromised-link recovery on the appointment advancing family security_generation 1 -> 2
+  db.exec(`
+    INSERT INTO guest_credential_families VALUES('alpha','appointment','appt-lr',2,2,1,0,'compromised-link','staff-lr',1000);
+    INSERT INTO guest_credential_states VALUES
+      ('alpha','appointment','appt-lr',2,1,0,'compromised-link','staff-lr',1000),
+      ('alpha','queue','entry-lr',2,1,0,'compromised-link','staff-lr',1000);
+    UPDATE candidate_guest_access SET session_digest=NULL,session_expires=NULL,credential_generation=2,family_security_generation=2
+      WHERE business_id='alpha' AND visit_id IN ('appt-lr','entry-lr');
+  `)
+
+  // Exact LR-R01 assertion: both appointment AND independently issued queue sessions are now denied
+  assert.equal(checkSession('appointment', 'appt-lr', sessionApptDigest), undefined)
+  assert.equal(checkSession('queue', 'entry-lr', sessionQueueDigest), undefined)
+
+  // SQLite 0044 trigger invariants forbid generation regression, clearing legacy revocation, bypassing security fence, and stale activation
+  assert.throws(() => db.exec(
+    "UPDATE guest_credential_families SET generation=2,security_generation=1 WHERE business_id='alpha' AND family_visit_id='appt-lr'",
+  ), /guest_family_generation_regression/)
+  assert.throws(() => db.exec(
+    "UPDATE guest_credential_families SET generation=3,security_generation=2,legacy_proof_revoked=0 WHERE business_id='alpha' AND family_visit_id='appt-lr'",
+  ), /guest_legacy_revocation_immutable/)
+  assert.throws(() => db.exec(
+    "UPDATE guest_credential_families SET generation=3,security_generation=2,recovery_mode='compromised-link' WHERE business_id='alpha' AND family_visit_id='appt-lr'",
+  ), /guest_family_security_fence_required/)
+  assert.throws(() => db.prepare(
+    "UPDATE candidate_guest_access SET session_digest=?,session_expires=?,family_security_generation=1 WHERE business_id='alpha' AND visit_id='entry-lr'",
+  ).run('E'.repeat(43), future), /guest_family_revoked_or_stale/)
+
+  // Full revocation is strictly protected against non-restore updates even at DB level
+  db.exec("UPDATE guest_credential_families SET generation=3,security_generation=3,fully_revoked=1,recovery_mode='full-revocation' WHERE business_id='alpha' AND family_visit_id='appt-lr'")
+  assert.throws(() => db.exec(
+    "UPDATE guest_credential_families SET generation=4,fully_revoked=0,recovery_mode='lost-device' WHERE business_id='alpha' AND family_visit_id='appt-lr'",
+  ), /guest_family_requires_restore/)
+
+  // Concurrent independent SQLite connections racing restore vs CAS fence allow at most 1 writer and never regress state
+  const concurrent = await runIndependent(file, [
+    {
+      query: "UPDATE guest_credential_families SET generation=4,security_generation=4,fully_revoked=0,recovery_mode='restored',updated_at=2000 WHERE business_id='alpha' AND family_kind='appointment' AND family_visit_id='appt-lr' AND generation=3 AND security_generation=3 AND fully_revoked=1 RETURNING generation",
+      params: [],
+    },
+    {
+      query: "UPDATE guest_credential_families SET generation=4,security_generation=4,fully_revoked=0,recovery_mode='restored',updated_at=2001 WHERE business_id='alpha' AND family_kind='appointment' AND family_visit_id='appt-lr' AND generation=3 AND security_generation=3 AND fully_revoked=1 RETURNING generation",
+      params: [],
+    },
+  ])
+  assert.equal(concurrent.filter(r => r.ok && r.rows.length === 1).length, 1)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+})

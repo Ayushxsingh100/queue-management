@@ -150,7 +150,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     app.post(pass+'/revoke', async c => {
       const kind = visit(c), id = identifier(c.req.param('id'))
       const name = guestCookie(kind,id)
-      await revokeCandidateGuest(store, kind, id, getCookie(c, name))
+      await revokeCandidateGuest(store, kind, id, getCookie(c, name), notifyQueue)
       deleteCookie(c, name, attrs)
       return c.body(null, 204)
     })
@@ -427,7 +427,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.post('/workspaces/:id/guest-recovery/revoke',async c=>c.json(await revokeStaffGuestRecovery(store,await requireSession(c,true),
     identifier(c.req.param('id')),await input(c),notifyQueue)))
   app.post('/workspaces/:id/guest-recovery/restore',async c=>c.json(await restoreStaffGuestAccess(store,await requireSession(c,true),
-    identifier(c.req.param('id')),await input(c)),201))
+    identifier(c.req.param('id')),await input(c),notifyQueue),201))
   app.get('/workspaces/:id/waitlist/:appointment',async c=>c.json(await waitlistDesk(store,identifier(c.req.param('id')),
     await requireSession(c,true),identifier(c.req.param('appointment')))))
   app.post('/workspaces/:id/waitlist',async c=>c.json(await offerCancelledSlot(store,identifier(c.req.param('id')),

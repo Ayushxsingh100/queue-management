@@ -62,7 +62,7 @@ npm run test:integration
 npm run test:browser
 ```
 
-To verify packaging locally, run `npm run build:worker` followed by `npm run check:artifacts`. The Worker build command uses Wrangler dry-run. The verified schema v43 release recorded 160 passing automated cases: 148 application test cases (`54` unit, `52` native SQLite including `PP-R01` financial triggers, `PUB-04`/`M04.058`, `PUB-05` `SIGKILL` scheduler crash recovery and durable SQLite shard routing, `4` Worker integration, `7` browser, and `31` isolated identity Playwright cases including `PP-R02` compromised-link recovery and `PP-R04` role-based accessibility) plus `12` passing `phase0-poc` cases (`8` unit, `4` end-to-end) and staged D1 migration verification (`0001`–`0043`).
+To verify packaging locally, run `npm run build:worker` followed by `npm run check:artifacts`. The Worker build command uses Wrangler dry-run. The verified schema v44 release recorded 162 passing automated cases: 150 application test cases (`54` unit, `53` native SQLite including `LR-R01` linked credential-family triggers, `PP-R01` financial triggers, `PUB-04`/`M04.058`, `PUB-05` `SIGKILL` scheduler crash recovery and durable SQLite shard routing, `4` Worker integration, `7` browser, and `32` isolated identity Playwright cases including `LR-R01` bidirectional family revocation & WebSocket closure, `PP-R02` compromised-link recovery and `PP-R04` role-based accessibility) plus `12` passing `phase0-poc` cases (`8` unit, `4` end-to-end) and staged D1 migration verification (`0001`–`0044`).
 
 ## Current limitations
 

@@ -1,5 +1,12 @@
 import { browserSupportsWebAuthn, startAuthentication, startRegistration } from '@simplewebauthn/browser'
 import type { PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser'
+import type { AdmissionAction } from '../api/public-admission'
+import {
+  getRuntimeCapabilities,
+  inferAdmissionAction,
+  requestAdmissionToken,
+  resetCapabilitiesCache,
+} from './turnstile-client'
 
 export class ApiFailure extends Error {
   constructor(readonly status: number, readonly code: string) { super(code) }
@@ -15,7 +22,15 @@ export const messages: Readonly<Record<string, string>> = {
   slug_unavailable: 'This public address is already reserved.',
   invalid_slug: 'Use 3–48 letters, digits or single hyphens for the public address.',
   invalid_external_url: 'Use a complete HTTPS address for external links.',
-  attempt_limit: 'Too many attempts. Wait before trying again.',
+  attempt_limit: 'Security verification failed or was already used. Retry with a fresh check.',
+  admission_cancelled: 'Security verification was cancelled before completion.',
+  evaluation_access_required: 'An active invitation-only evaluation session is required before continuing.',
+  evaluation_suspended: 'Hosted synthetic evaluation is currently suspended.',
+  evaluation_synthetic_slug_required: 'Evaluation business addresses must begin with synthetic-.',
+  evaluation_bootstrap_disabled: 'Hosted bootstrap is disabled or has already been removed.',
+  evaluation_bootstrap_expired: 'The temporary bootstrap authorization expired.',
+  evaluation_bootstrap_completed: 'Platform bootstrap was already completed.',
+  evaluation_bootstrap_denied: 'Bootstrap authorization or operator passkey session was rejected.',
   last_active_owner: 'Transfer ownership before removing or deactivating the final owner.',
   last_active_passkey: 'Add another passkey before removing the last one.',
   invitation_unavailable: 'This invitation is unavailable, expired or cannot be used by this account.',
@@ -47,20 +62,47 @@ export function describeError(error: unknown) {
   if (error instanceof Error && (error.name === 'NotAllowedError' || error.message.includes('begin to time out'))) {
     return 'The passkey request was cancelled or timed out.'
   }
+  if (error instanceof Error && error.message.includes('cancelled')) return messages.admission_cancelled!
   return 'The request could not be completed. Try again.'
 }
 
-export async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch('/api/v2' + path, { credentials: 'same-origin', cache: 'no-store', ...init })
-  if (!response.ok) {
-    const body = await response.json().catch(() => null) as { error?: { code?: string } } | null
-    throw new ApiFailure(response.status, body?.error?.code ?? 'request_unavailable')
+export async function call<T>(path: string, init: RequestInit = {}, admissionAction?: AdmissionAction): Promise<T> {
+  const headers = new Headers(init.headers)
+  const method = (init.method ?? 'GET').toUpperCase()
+  const resolvedAction = admissionAction ?? inferAdmissionAction(path, method, headers)
+  if (resolvedAction && !headers.has('X-Admission-Proof')) {
+    const caps = await getRuntimeCapabilities()
+    if (caps.mode === 'evaluation' && caps.turnstileSiteKey) {
+      try {
+        const token = await requestAdmissionToken(resolvedAction, caps.turnstileSiteKey)
+        headers.set('X-Admission-Proof', token)
+      } catch (err) {
+        throw new ApiFailure(499, err instanceof Error && err.message.includes('cancelled') ? 'admission_cancelled' : 'attempt_limit')
+      }
+    }
   }
-  return (response.status === 204 ? undefined : await response.json()) as T
+  try {
+    const response = await fetch('/api/v2' + path, { credentials: 'same-origin', cache: 'no-store', ...init, headers })
+    if (path.startsWith('/evaluation/') || path === '/account/logout') resetCapabilitiesCache()
+    if (!response.ok) {
+      const body = await response.json().catch(() => null) as { error?: { code?: string } } | null
+      throw new ApiFailure(response.status, body?.error?.code ?? 'request_unavailable')
+    }
+    return (response.status === 204 ? undefined : await response.json()) as T
+  } finally {
+    // Always dispose of single-use Turnstile proof after the single HTTP request completes.
+    headers.delete('X-Admission-Proof')
+  }
 }
 
-export function write<T>(path: string, value: unknown = {}, method = 'POST', extra?: Record<string, string>) {
-  return call<T>(path, { method, headers: { 'Content-Type': 'application/json', ...extra }, body: JSON.stringify(value) })
+export function write<T>(
+  path: string,
+  value: unknown = {},
+  method = 'POST',
+  extra?: Record<string, string>,
+  admissionAction?: AdmissionAction,
+) {
+  return call<T>(path, { method, headers: { 'Content-Type': 'application/json', ...extra }, body: JSON.stringify(value) }, admissionAction)
 }
 
 export const supportsPasskeys = () => browserSupportsWebAuthn() && window.isSecureContext

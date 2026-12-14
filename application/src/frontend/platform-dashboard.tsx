@@ -1,6 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Button, Input } from './components'
+import { EvaluationBootstrapPanel, EvaluationInvitationsPanel } from './evaluation-gate'
 import { call, describeError, signInWithPasskey, write } from './identity-client'
+import { getRuntimeCapabilities, type RuntimeCapabilities } from './turnstile-client'
 
 type Business={id:string;slug:string;status:string;approved:number;published:number;plan?:string;subscription?:string;periodVersion?:number;periodEnd?:number;invoicedMinor?:number;settledMinor?:number;unappliedMinor?:number;onboardingProgress?:{stepsDone:number;totalSteps:number}}
 type Plan={plan_id:string;version:number;name:string;state:string;interval:string;price_minor:number}
@@ -30,6 +32,12 @@ export function PlatformDashboard() {
   const [offset,setOffset]=useState(0)
   const [showDraft,setShowDraft]=useState(false)
   const [openIntegration,setOpenIntegration]=useState<string|null>(null)
+  const [caps,setCaps]=useState<RuntimeCapabilities>()
+  useEffect(()=>{
+    let current = true
+    void getRuntimeCapabilities().then(c => { if (current) setCaps(c) })
+    return () => { current = false }
+  }, [revision])
   useEffect(()=>{
     const controller=new AbortController()
     const params=new URLSearchParams({limit:'25',offset:String(offset)})
@@ -61,7 +69,11 @@ export function PlatformDashboard() {
     <h1 className="phase-title">Platform administration</h1>
     {!view && !error && <p role="status">Loading platform records…</p>}
     {error && <section className="panel"><p role="alert">{error}</p><a href="/auth">Sign in with a passkey</a></section>}
+    {caps?.mode==='evaluation' && caps.bootstrapEnabled && !view && (
+      <EvaluationBootstrapPanel onBootstrapped={()=>setRevision(n=>n+1)} />
+    )}
     {notice && <p role="status">{notice}</p>}
+    {view && caps?.mode==='evaluation' && <EvaluationInvitationsPanel />}
     {view && <fieldset disabled={busy} className="finance-fieldset finance-stack">
       <section className="panel">
         <h2>Usage and admission</h2>

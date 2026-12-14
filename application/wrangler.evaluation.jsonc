@@ -1,0 +1,84 @@
+{
+  // Isolated hosted synthetic evaluation template — requires explicit maintainer approval before remote use.
+  // Shipping production configuration (wrangler.jsonc) remains separate and disabled.
+  "name": "queue-management-evaluation",
+  "main": "src/infrastructure/cloudflare/evaluation-worker.ts",
+  "compatibility_date": "2026-12-10",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/",
+      "/about",
+      "/eval-access",
+      "/robots.txt",
+      "/api",
+      "/api/*",
+      "/app",
+      "/app/*",
+      "/auth",
+      "/auth/*",
+      "/workspace",
+      "/workspace/*",
+      "/platform",
+      "/platform/*",
+      "/profile/*",
+      "/book/*",
+      "/embed/*",
+      "/appointment/*",
+      "/queue-pass/*",
+      "/waiting/*",
+      "/waitlist-pass/*",
+      "/guest-access/*"
+    ]
+  },
+  "vars": {
+    "APP_MODE": "evaluation",
+    "EVALUATION_ENABLED": "false",
+    "EVALUATION_SUSPENDED": "false",
+    "EVALUATION_ACCESS_MODE": "closed",
+    "EVALUATION_MAX_BUSINESSES": "1",
+    "EVALUATION_SCHEDULER_ENABLED": "false",
+    "TURNSTILE_SITE_KEY": "EVALUATION_TURNSTILE_SITE_KEY_PLACEHOLDER",
+    "EVALUATION_ALLOWED_HOST": "EVALUATION_HOST_PLACEHOLDER.workers.dev",
+    "APP_ORIGIN": "https://EVALUATION_HOST_PLACEHOLDER.workers.dev",
+    "WEBAUTHN_RP_ID": "EVALUATION_HOST_PLACEHOLDER.workers.dev"
+  },
+  // Required Cloudflare Worker secrets provisioned only after maintainer approval via `wrangler secret put`:
+  // - TURNSTILE_SECRET_KEY (real hosted Turnstile widget secret; test keys are rejected)
+  // - EVALUATION_ACCESS_SECRET (32+ char maintainer closed-evaluation access secret)
+  // - EVALUATION_BOOTSTRAP_DIGEST (optional 43-char base64url SHA-256 digest during initial bootstrap; delete immediately afterward)
+  // - EVALUATION_BOOTSTRAP_EXPIRES_AT (required UTC epoch ms deadline whenever EVALUATION_BOOTSTRAP_DIGEST is set)
+  // Remote Cron Triggers remain intentionally omitted and disabled in Phase 14.1.
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "QUEUE_ROOMS",
+        "class_name": "QueueInvalidationRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "queue-live-v1",
+      "new_sqlite_classes": [
+        "QueueInvalidationRoom"
+      ]
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "queue-management-evaluation-db",
+      "database_id": "00000000-0000-4000-8000-000000000016",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

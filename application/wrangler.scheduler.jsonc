@@ -1,0 +1,12 @@
+{
+  "name": "queue-foundation-local",
+  "compatibility_date": "2026-12-10",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "queue-foundation-local",
+      "database_id": "00000000-0000-4000-8000-000000000011",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

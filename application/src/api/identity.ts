@@ -58,7 +58,7 @@ function identifier(value: string | undefined): string {
 
 export interface CandidateIdentityPolicy {
   admission: AdmissionVerifier
-  cookieName: '__Host-queue_candidate_session'
+  cookieName: '__Host-queue_candidate_session' | '__Host-queue_evaluation_session'
 }
 
 export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | undefined, diagnostic: DiagnosticSink,

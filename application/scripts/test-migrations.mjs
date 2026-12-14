@@ -228,6 +228,13 @@ try {
   assert.deepEqual(select('PRAGMA foreign_key_check'), [])
   assert.equal(select('SELECT count(*) AS count FROM guest_credential_families')[0].count, 0)
   console.log('Local D1 v43 to v44 upgrade preserved records and passed foreign_key_check.')
+  copyFileSync(join('migrations', '0045_evaluation_sessions.sql'), join(migrations, '0045_evaluation_sessions.sql'))
+  console.log(run(['migrations', 'apply', 'DB']).trim())
+  assert.equal(select('SELECT version FROM foundation_config')[0].version, 45)
+  assert.deepEqual(select('PRAGMA foreign_key_check'), [])
+  assert.equal(select('SELECT count(*) AS count FROM evaluation_invitations')[0].count, 0)
+  assert.equal(select('SELECT count(*) AS count FROM evaluation_sessions')[0].count, 0)
+  console.log('Local D1 v44 to v45 upgrade preserved records and passed foreign_key_check.')
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

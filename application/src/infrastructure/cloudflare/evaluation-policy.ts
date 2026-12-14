@@ -1,0 +1,559 @@
+import { approvedChallenge, createTurnstileVerifier, isCloudflareTurnstileTestKey, isCloudflareTurnstileTestSiteKey } from '../../api/hosted-admission'
+import { type AdmissionVerifier } from '../../api/public-admission'
+import { and, DB_NOW, requireFresh, sessionGuard, type Session } from '../../identity/authority'
+import { digest, randomSecret, validSecret } from '../../identity/protocol'
+import { query, Store } from '../../persistence/d1/store'
+import { runLocalScheduler, systemJobCapabilities } from '../../business/local-system-jobs'
+import type { QueueInvalidationRoom } from './queue-room'
+
+export type EvaluationRole = 'operator' | 'tester' | 'customer'
+
+export interface EvaluationBindings {
+  APP_MODE?: string
+  EVALUATION_ENABLED?: string
+  EVALUATION_SUSPENDED?: string
+  EVALUATION_ACCESS_MODE?: string
+  EVALUATION_ALLOWED_HOST?: string
+  APP_ORIGIN?: string
+  WEBAUTHN_RP_ID?: string
+  EVALUATION_MAX_BUSINESSES?: string
+  EVALUATION_SCHEDULER_ENABLED?: string
+  EVALUATION_WS_ROOM_RATE_LIMIT?: string
+  TURNSTILE_SITE_KEY?: string
+  TURNSTILE_SECRET_KEY?: string
+  EVALUATION_ACCESS_SECRET?: string
+  EVALUATION_BOOTSTRAP_DIGEST?: string
+  EVALUATION_BOOTSTRAP_EXPIRES_AT?: string
+  DB: D1Database
+  QUEUE_ROOMS?: DurableObjectNamespace<QueueInvalidationRoom>
+  ASSETS?: Fetcher
+}
+
+export interface EvaluationPolicy {
+  origin: string
+  rpId: string
+  allowedHost: string
+  maxBusinesses: number
+  schedulerEnabled: boolean
+  roomSocketRateLimit?: number
+  turnstileSiteKey: string
+  turnstileSecret: string
+  accessSecret: string
+  bootstrapDigest?: string
+  bootstrapExpiresAt?: number
+}
+
+export interface EvaluationGateSession {
+  sessionId: string
+  role: EvaluationRole
+  label: string
+  expiresAt: number
+}
+
+export class EvaluationPolicyError extends Error {
+  constructor(readonly status: 400 | 401 | 403 | 404 | 409 | 503, readonly code: string) {
+    super(code)
+  }
+}
+
+const PRIVATE_OR_LOOPBACK_HOST =
+  /^(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|\[::1\])$/i
+
+export const DEFAULT_EVALUATION_SESSION_TTL_MS = 12 * 60 * 60 * 1000
+export const MAX_EVALUATION_SESSION_TTL_MS = 12 * 60 * 60 * 1000
+export const EVALUATION_GATE_COOKIE = '__Host-queue_eval_gate'
+export const EVALUATION_SESSION_COOKIE = '__Host-queue_evaluation_session'
+
+export function isDisallowedEvaluationHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase()
+  return !host ||
+    host.includes('placeholder') ||
+    host.endsWith('.local') ||
+    PRIVATE_OR_LOOPBACK_HOST.test(host) ||
+    !host.includes('.')
+}
+
+export function parseEvaluationConfig(env: Partial<EvaluationBindings>): EvaluationPolicy {
+  if (env.APP_MODE !== 'evaluation') throw new EvaluationPolicyError(503, 'evaluation_mode_required')
+  if (env.EVALUATION_SUSPENDED === 'true') throw new EvaluationPolicyError(503, 'evaluation_suspended')
+  if (env.EVALUATION_ENABLED !== 'true') throw new EvaluationPolicyError(503, 'evaluation_disabled')
+  if (env.EVALUATION_ACCESS_MODE !== 'closed') throw new EvaluationPolicyError(503, 'evaluation_closed_mode_required')
+  if (!env.DB || !env.QUEUE_ROOMS) throw new EvaluationPolicyError(503, 'evaluation_bindings_missing')
+
+  const allowedHost = (env.EVALUATION_ALLOWED_HOST ?? '').trim().toLowerCase()
+  if (isDisallowedEvaluationHost(allowedHost)) throw new EvaluationPolicyError(503, 'evaluation_host_invalid')
+
+  if (typeof env.APP_ORIGIN !== 'string' || env.APP_ORIGIN.length > 255) {
+    throw new EvaluationPolicyError(503, 'evaluation_origin_invalid')
+  }
+  let parsedOrigin: URL
+  try {
+    parsedOrigin = new URL(env.APP_ORIGIN)
+  } catch {
+    throw new EvaluationPolicyError(503, 'evaluation_origin_invalid')
+  }
+  if (parsedOrigin.origin !== env.APP_ORIGIN ||
+      parsedOrigin.protocol !== 'https:' ||
+      parsedOrigin.username || parsedOrigin.password ||
+      parsedOrigin.port !== '' ||
+      parsedOrigin.hostname.toLowerCase() !== allowedHost ||
+      isDisallowedEvaluationHost(parsedOrigin.hostname)) {
+    throw new EvaluationPolicyError(503, 'evaluation_origin_invalid')
+  }
+
+  if ((env.WEBAUTHN_RP_ID ?? '').trim().toLowerCase() !== allowedHost) {
+    throw new EvaluationPolicyError(503, 'evaluation_rp_id_mismatch')
+  }
+
+  if (env.EVALUATION_MAX_BUSINESSES !== '1') {
+    throw new EvaluationPolicyError(503, 'evaluation_business_cap_invalid')
+  }
+
+  const turnstileSiteKey = (env.TURNSTILE_SITE_KEY ?? '').trim()
+  if (turnstileSiteKey.length < 12 ||
+      /placeholder/i.test(turnstileSiteKey) ||
+      /[\p{Cc}\p{Cf}\s]/u.test(turnstileSiteKey) ||
+      isCloudflareTurnstileTestSiteKey(turnstileSiteKey)) {
+    throw new EvaluationPolicyError(503, 'evaluation_turnstile_site_key_invalid')
+  }
+
+  const turnstileSecret = (env.TURNSTILE_SECRET_KEY ?? '').trim()
+  if (turnstileSecret.length < 16 ||
+      /placeholder/i.test(turnstileSecret) ||
+      /[\p{Cc}\p{Cf}\s]/u.test(turnstileSecret) ||
+      isCloudflareTurnstileTestKey(turnstileSecret)) {
+    throw new EvaluationPolicyError(503, 'evaluation_turnstile_secret_invalid')
+  }
+
+  const accessSecret = (env.EVALUATION_ACCESS_SECRET ?? '').trim()
+  if (accessSecret.length < 32 || /placeholder/i.test(accessSecret) || /[\p{Cc}\p{Cf}\s]/u.test(accessSecret)) {
+    throw new EvaluationPolicyError(503, 'evaluation_access_secret_invalid')
+  }
+
+  let roomSocketRateLimit: number | undefined
+  if (env.EVALUATION_WS_ROOM_RATE_LIMIT !== undefined && env.EVALUATION_WS_ROOM_RATE_LIMIT !== '') {
+    const parsed = Number(env.EVALUATION_WS_ROOM_RATE_LIMIT)
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1000) {
+      throw new EvaluationPolicyError(503, 'evaluation_ws_rate_limit_invalid')
+    }
+    roomSocketRateLimit = parsed
+  }
+
+  let bootstrapDigest: string | undefined
+  if (env.EVALUATION_BOOTSTRAP_DIGEST !== undefined && env.EVALUATION_BOOTSTRAP_DIGEST !== '') {
+    if (!validSecret(env.EVALUATION_BOOTSTRAP_DIGEST)) {
+      throw new EvaluationPolicyError(503, 'evaluation_bootstrap_digest_invalid')
+    }
+    bootstrapDigest = env.EVALUATION_BOOTSTRAP_DIGEST
+  }
+
+  let bootstrapExpiresAt: number | undefined
+  if (env.EVALUATION_BOOTSTRAP_EXPIRES_AT !== undefined && env.EVALUATION_BOOTSTRAP_EXPIRES_AT !== '') {
+    const parsed = Number(env.EVALUATION_BOOTSTRAP_EXPIRES_AT)
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      throw new EvaluationPolicyError(503, 'evaluation_bootstrap_expiry_invalid')
+    }
+    bootstrapExpiresAt = parsed
+  }
+  if (bootstrapDigest && bootstrapExpiresAt === undefined) {
+    throw new EvaluationPolicyError(503, 'evaluation_bootstrap_expiry_required')
+  }
+
+  return Object.freeze({
+    origin: parsedOrigin.origin,
+    rpId: allowedHost,
+    allowedHost,
+    maxBusinesses: 1,
+    schedulerEnabled: env.EVALUATION_SCHEDULER_ENABLED === 'true',
+    roomSocketRateLimit,
+    turnstileSiteKey,
+    turnstileSecret,
+    accessSecret,
+    bootstrapDigest,
+    bootstrapExpiresAt,
+  })
+}
+
+export function timingSafeEqualAscii(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return diff === 0
+}
+
+export function readCookieValue(header: string | null, name: string): string | undefined {
+  if (!header) return undefined
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx < 0) continue
+    if (part.slice(0, idx).trim() === name) {
+      try { return decodeURIComponent(part.slice(idx + 1).trim()) } catch { return undefined }
+    }
+  }
+  return undefined
+}
+
+export async function verifyMaintainerAccessHeader(request: Request, policy: EvaluationPolicy): Promise<boolean> {
+  const headerSecret = request.headers.get('X-Evaluation-Access')
+  if (typeof headerSecret !== 'string' || headerSecret.length < 32 || headerSecret.length > 256) return false
+  const [expectedDigest, presentedDigest] = await Promise.all([digest(policy.accessSecret), digest(headerSecret)])
+  return timingSafeEqualAscii(expectedDigest, presentedDigest)
+}
+
+export async function readEvaluationGateSession(
+  db: D1Database,
+  policy: EvaluationPolicy,
+  request: Request,
+  clock: () => number = Date.now,
+): Promise<EvaluationGateSession | undefined> {
+  const rawToken = readCookieValue(request.headers.get('Cookie'), EVALUATION_GATE_COOKIE)
+  if (!validSecret(rawToken)) return undefined
+  const [tokenDigest, accessDigest] = await Promise.all([digest(rawToken), digest(policy.accessSecret)])
+  const now = clock()
+  const row = await db.prepare(
+    `SELECT s.session_id AS sessionId, s.role AS role, s.label AS label, s.expires_at AS expiresAt
+     FROM evaluation_sessions s
+     WHERE s.token_digest = ?
+       AND s.revoked_at IS NULL
+       AND s.expires_at > ?
+       AND s.access_secret_digest = ?
+       AND NOT EXISTS(SELECT 1 FROM restore_quarantine WHERE id = 1)`,
+  ).bind(tokenDigest, now, accessDigest).first<EvaluationGateSession>()
+  return row ?? undefined
+}
+
+export async function openEvaluationGateSession(
+  store: Store,
+  policy: EvaluationPolicy,
+  request: Request,
+  body: unknown,
+  clock: () => number = Date.now,
+  sessionTtlMs = DEFAULT_EVALUATION_SESSION_TTL_MS,
+): Promise<EvaluationGateSession & { token: string; maxAgeSeconds: number }> {
+  const now = clock()
+  const ttlMs = Math.max(60_000, Math.min(MAX_EVALUATION_SESSION_TTL_MS, Math.trunc(sessionTtlMs)))
+  const accessDigest = await digest(policy.accessSecret)
+
+  let role: EvaluationRole | undefined
+  let label: string | undefined
+  let invitationId: string | null = null
+
+  if (await verifyMaintainerAccessHeader(request, policy)) {
+    role = 'operator'
+    label = 'Maintainer operator'
+  } else {
+    const bodyCode = typeof body === 'object' && body !== null && 'code' in body && typeof body.code === 'string'
+      ? body.code.trim()
+      : ''
+    const inviteCode = bodyCode || (request.headers.get('X-Evaluation-Invite') ?? '').trim()
+    if (inviteCode.length < 16 || inviteCode.length > 128 || /[\p{Cc}\p{Cf}\s]/u.test(inviteCode)) {
+      throw new EvaluationPolicyError(403, 'evaluation_access_required')
+    }
+    const codeDigest = await digest(inviteCode)
+    const redeemed = await store.batch([
+      query(
+        `UPDATE evaluation_invitations
+         SET uses_count = uses_count + 1
+         WHERE code_digest = ?
+           AND revoked_at IS NULL
+           AND expires_at > ?
+           AND access_secret_digest = ?
+           AND uses_count < max_uses
+           AND NOT EXISTS(SELECT 1 FROM restore_quarantine WHERE id = 1)
+         RETURNING id, audience, label`,
+        codeDigest, now, accessDigest,
+      ),
+    ])
+    const row = redeemed[0]?.results[0] as { id: string; audience: EvaluationRole; label: string } | undefined
+    if (!row) {
+      throw new EvaluationPolicyError(403, 'evaluation_access_required')
+    }
+    role = row.audience
+    label = row.label
+    invitationId = row.id
+  }
+
+  const token = randomSecret(32)
+  const tokenDigest = await digest(token)
+  const sessionId = crypto.randomUUID()
+  const expiresAt = now + ttlMs
+  const outcomes = await store.batch([
+    query(
+      `INSERT INTO evaluation_sessions(
+         token_digest, session_id, invitation_id, role, label, access_secret_digest, created_at, expires_at, revoked_at
+       )
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL
+       WHERE NOT EXISTS(SELECT 1 FROM restore_quarantine WHERE id = 1)`,
+      tokenDigest, sessionId, invitationId, role, label, accessDigest, now, expiresAt,
+    ),
+  ])
+  if (outcomes[0]?.meta.changes !== 1) {
+    throw new EvaluationPolicyError(503, 'restore_quarantined')
+  }
+  return { token, sessionId, role, label, expiresAt, maxAgeSeconds: Math.floor(ttlMs / 1000) }
+}
+
+export async function revokeCurrentEvaluationSession(
+  store: Store,
+  request: Request,
+  clock: () => number = Date.now,
+): Promise<void> {
+  const rawToken = readCookieValue(request.headers.get('Cookie'), EVALUATION_GATE_COOKIE)
+  if (!validSecret(rawToken)) return
+  const tokenDigest = await digest(rawToken)
+  await store.batch([
+    query('UPDATE evaluation_sessions SET revoked_at=? WHERE token_digest=? AND revoked_at IS NULL', clock(), tokenDigest),
+  ])
+}
+
+export async function createEvaluationInvitation(
+  store: Store,
+  policy: EvaluationPolicy,
+  createdBy: string | null,
+  input: unknown,
+  clock: () => number = Date.now,
+) {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new EvaluationPolicyError(400, 'invalid_evaluation_invitation')
+  }
+  const fields = input as Record<string, unknown>
+  const audience = fields.audience
+  if (audience !== 'tester' && audience !== 'customer' && audience !== 'operator') {
+    throw new EvaluationPolicyError(400, 'invalid_evaluation_invitation')
+  }
+  const rawLabel = typeof fields.label === 'string' ? fields.label.trim().normalize('NFC') : ''
+  if (rawLabel.length < 2 || rawLabel.length > 80 || /[\p{Cc}\p{Cf}]/u.test(rawLabel)) {
+    throw new EvaluationPolicyError(400, 'invalid_evaluation_invitation')
+  }
+  const ttlMinutes = typeof fields.ttlMinutes === 'number' ? fields.ttlMinutes : 120
+  const maxUses = typeof fields.maxUses === 'number' ? fields.maxUses : 1
+  if (!Number.isSafeInteger(ttlMinutes) || ttlMinutes < 1 || ttlMinutes > 10_080 ||
+      !Number.isSafeInteger(maxUses) || maxUses < 1 || maxUses > 25) {
+    throw new EvaluationPolicyError(400, 'invalid_evaluation_invitation')
+  }
+  const now = clock()
+  const expiresAt = now + ttlMinutes * 60_000
+  const id = crypto.randomUUID()
+  const code = randomSecret(24)
+  const [codeDigest, accessDigest] = await Promise.all([digest(code), digest(policy.accessSecret)])
+  const inserted = await store.batch([
+    query(
+      `INSERT INTO evaluation_invitations(
+         id, code_digest, audience, label, access_secret_digest, created_by, created_at, expires_at, max_uses, uses_count, revoked_at
+       )
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL
+       WHERE NOT EXISTS(SELECT 1 FROM restore_quarantine WHERE id = 1)`,
+      id, codeDigest, audience, rawLabel, accessDigest, createdBy, now, expiresAt, maxUses,
+    ),
+  ])
+  if (inserted[0]?.meta.changes !== 1) throw new EvaluationPolicyError(503, 'restore_quarantined')
+  return { id, code, audience, label: rawLabel, expiresAt, maxUses }
+}
+
+export async function listEvaluationAccessState(store: Store, policy: EvaluationPolicy) {
+  const accessDigest = await digest(policy.accessSecret)
+  const [invitations, sessions] = await Promise.all([
+    store.list<{
+      id: string; audience: EvaluationRole; label: string; createdAt: number; expiresAt: number
+      maxUses: number; usesCount: number; revokedAt: number | null
+    }>(query(
+      `SELECT id, audience, label, created_at AS createdAt, expires_at AS expiresAt,
+              max_uses AS maxUses, uses_count AS usesCount, revoked_at AS revokedAt
+       FROM evaluation_invitations
+       WHERE access_secret_digest = ?
+       ORDER BY created_at DESC LIMIT 50`,
+      accessDigest,
+    )),
+    store.list<{
+      sessionId: string; invitationId: string | null; role: EvaluationRole; label: string
+      createdAt: number; expiresAt: number; revokedAt: number | null
+    }>(query(
+      `SELECT session_id AS sessionId, invitation_id AS invitationId, role, label,
+              created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt
+       FROM evaluation_sessions
+       WHERE access_secret_digest = ?
+       ORDER BY created_at DESC LIMIT 50`,
+      accessDigest,
+    )),
+  ])
+  return { invitations, sessions }
+}
+
+export async function revokeEvaluationInvitation(store: Store, invitationId: string, clock: () => number = Date.now) {
+  const outcomes = await store.batch([
+    query('UPDATE evaluation_invitations SET revoked_at=? WHERE id=? AND revoked_at IS NULL', clock(), invitationId),
+  ])
+  if (outcomes[0]?.meta.changes !== 1) throw new EvaluationPolicyError(404, 'evaluation_invitation_unavailable')
+  return { id: invitationId, revoked: true }
+}
+
+export async function revokeEvaluationSessionById(store: Store, sessionId: string, clock: () => number = Date.now) {
+  const outcomes = await store.batch([
+    query('UPDATE evaluation_sessions SET revoked_at=? WHERE session_id=? AND revoked_at IS NULL', clock(), sessionId),
+  ])
+  if (outcomes[0]?.meta.changes !== 1) throw new EvaluationPolicyError(404, 'evaluation_session_unavailable')
+  return { sessionId, revoked: true }
+}
+
+export async function revokeAllEvaluationSessions(store: Store, clock: () => number = Date.now) {
+  const now = clock()
+  const outcomes = await store.batch([
+    query('UPDATE evaluation_sessions SET revoked_at=? WHERE revoked_at IS NULL', now),
+    query('UPDATE evaluation_invitations SET revoked_at=? WHERE revoked_at IS NULL AND uses_count < max_uses', now),
+  ])
+  return {
+    revokedSessions: outcomes[0]?.meta.changes ?? 0,
+    revokedInvitations: outcomes[1]?.meta.changes ?? 0,
+  }
+}
+
+export function createEvaluationSocketAdmission(
+  allowedHost: string,
+  clock: () => number = Date.now,
+  maxPerMinute = 35,
+): AdmissionVerifier {
+  let windowUntil = 0
+  let count = 0
+  return {
+    async allows(action, request) {
+      if (action !== 'socket') return false
+      let url: URL
+      try { url = new URL(request.url) } catch { return false }
+      if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== allowedHost) return false
+      const now = clock()
+      if (now >= windowUntil) {
+        windowUntil = now + 60_000
+        count = 1
+        return true
+      }
+      if (count >= maxPerMinute) return false
+      count++
+      return true
+    },
+  }
+}
+
+export function createEvaluationAdmissionVerifier(
+  policy: EvaluationPolicy,
+  fetchFn?: typeof fetch,
+  clock?: () => number,
+): AdmissionVerifier {
+  const siteverify = createTurnstileVerifier({
+    secret: policy.turnstileSecret,
+    hostname: policy.allowedHost,
+    allowTestKeys: false,
+    fetchFn,
+    clock,
+  })
+  return {
+    allows(action, request) {
+      return siteverify.allows(action, request)
+    },
+  }
+}
+
+export { approvedChallenge }
+
+/** Single-query database state invariant enforcement (only executed after gate validation). */
+export async function enforceEvaluationDatabaseState(db: D1Database, maxBusinesses: number) {
+  const row = await db.prepare(`
+    SELECT
+      EXISTS(SELECT 1 FROM restore_quarantine WHERE id=1) AS quarantined,
+      EXISTS(SELECT 1 FROM platform_demo_allowlist) AS demoPresent,
+      EXISTS(SELECT 1 FROM businesses WHERE slug NOT LIKE 'synthetic-%') AS nonSynthetic,
+      (SELECT count(*) FROM businesses WHERE status='active') AS activeBusinesses
+  `).first<{
+    quarantined: number
+    demoPresent: number
+    nonSynthetic: number
+    activeBusinesses: number
+  }>()
+  if (!row) throw new EvaluationPolicyError(503, 'evaluation_database_unavailable')
+  if (row.quarantined) throw new EvaluationPolicyError(503, 'restore_quarantined')
+  if (row.demoPresent) throw new EvaluationPolicyError(503, 'evaluation_demo_disallowed')
+  if (row.nonSynthetic) throw new EvaluationPolicyError(503, 'evaluation_scope_violated')
+  if (row.activeBusinesses > maxBusinesses) throw new EvaluationPolicyError(503, 'evaluation_business_limit_exceeded')
+}
+
+export async function bootstrapEvaluationPlatform(
+  store: Store,
+  policy: EvaluationPolicy,
+  session: Session,
+  authorizationSecret: string | undefined,
+  clock: () => number = Date.now,
+) {
+  if (!policy.bootstrapDigest) throw new EvaluationPolicyError(404, 'evaluation_bootstrap_disabled')
+  if (policy.bootstrapExpiresAt === undefined) {
+    throw new EvaluationPolicyError(503, 'evaluation_bootstrap_expiry_required')
+  }
+  const now = clock()
+  if (now > policy.bootstrapExpiresAt) {
+    throw new EvaluationPolicyError(403, 'evaluation_bootstrap_expired')
+  }
+  if (!authorizationSecret || authorizationSecret.length < 24 || authorizationSecret.length > 256) {
+    throw new EvaluationPolicyError(403, 'evaluation_bootstrap_denied')
+  }
+  const presentedDigest = await digest(authorizationSecret)
+  if (!timingSafeEqualAscii(policy.bootstrapDigest, presentedDigest)) {
+    throw new EvaluationPolicyError(403, 'evaluation_bootstrap_denied')
+  }
+  try {
+    requireFresh(session)
+  } catch {
+    throw new EvaluationPolicyError(403, 'fresh_session_required')
+  }
+
+  const auditId = crypto.randomUUID()
+  const guard = and(
+    sessionGuard(session, true),
+    query(`NOT EXISTS(SELECT 1 FROM restore_quarantine)`),
+    query(`NOT EXISTS(SELECT 1 FROM platform_bootstrap)`),
+    query(`NOT EXISTS(SELECT 1 FROM businesses WHERE slug NOT LIKE 'synthetic-%')`),
+    query(`NOT EXISTS(SELECT 1 FROM account_profiles WHERE login_name NOT LIKE 'synthetic-%')`),
+    query(`EXISTS(SELECT 1 FROM users u JOIN account_profiles p ON p.user_id=u.id
+      WHERE u.id=? AND u.status='active' AND p.login_name LIKE 'synthetic-platform-%'
+        AND EXISTS(SELECT 1 FROM credentials c WHERE c.user_id=u.id AND c.revoked_at IS NULL))`, session.userId),
+  )
+  const applied = query(`EXISTS(SELECT 1 FROM platform_audit WHERE id=?)`, auditId)
+  try {
+    const outcomes = await store.batch([
+      query(`INSERT INTO platform_audit SELECT ?,?,NULL,'platform.bootstrap','Hosted synthetic evaluation bootstrap',${DB_NOW} WHERE ${guard.text}`,
+        auditId, session.userId, ...guard.values),
+      query(`INSERT INTO platform_bootstrap SELECT 1,? WHERE ${applied.text}`, auditId, ...applied.values),
+      query(`INSERT INTO platform_authorities SELECT ?,'operator',${DB_NOW},NULL WHERE ${applied.text}`, session.userId, ...applied.values),
+      query(`INSERT INTO platform_pilot_policy(singleton,open,max_active,audit_id) SELECT 1,0,1,? WHERE ${applied.text}
+        ON CONFLICT(singleton) DO UPDATE SET open=0,max_active=1,audit_id=excluded.audit_id`, auditId, ...applied.values),
+    ])
+    if (outcomes[0]?.meta.changes !== 1) {
+      const done = await store.first<{ singleton: number }>(query(`SELECT singleton FROM platform_bootstrap WHERE singleton=1`))
+      if (done) throw new EvaluationPolicyError(409, 'evaluation_bootstrap_completed')
+      throw new EvaluationPolicyError(403, 'evaluation_bootstrap_ineligible')
+    }
+  } catch (error) {
+    if (error instanceof EvaluationPolicyError) throw error
+    if (error instanceof Error && /constraint|platform_immutable/i.test(error.message)) {
+      throw new EvaluationPolicyError(409, 'evaluation_bootstrap_completed')
+    }
+    throw error
+  }
+  return { bootstrap: 'completed', role: 'operator', reverifyPasskey: true, auditId }
+}
+
+export async function runEvaluationSchedulerTick(
+  env: Partial<EvaluationBindings>,
+  maxCapabilitiesPerTick = 3,
+) {
+  const policy = parseEvaluationConfig(env)
+  if (!policy.schedulerEnabled) {
+    throw new EvaluationPolicyError(503, 'evaluation_scheduler_disabled')
+  }
+  await enforceEvaluationDatabaseState(env.DB!, policy.maxBusinesses)
+  const store = new Store(env.DB!)
+  const limit = Math.max(1, Math.min(3, maxCapabilitiesPerTick))
+  const results = []
+  for (const cap of systemJobCapabilities.slice(0, limit)) {
+    const outcome = await runLocalScheduler(store, cap)
+    results.push({ ...outcome, capability: cap })
+  }
+  return { executed: true, results }
+}

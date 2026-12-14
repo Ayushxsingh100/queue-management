@@ -15,7 +15,7 @@ const env = { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false', WRANGLER_
 
 async function applyAllMigrations(persistDir) {
   const storage = resolve(persistDir, 'v3')
-  const proxy = await getPlatformProxy({ configPath: resolve(root, 'wrangler.local.jsonc'), persist: { path: storage } })
+  const proxy = await getPlatformProxy({ configPath: resolve(root, 'wrangler.scheduler.jsonc'), persist: { path: storage } })
   try {
     await proxy.env.DB.prepare('SELECT 1').first()
   } finally {
@@ -61,7 +61,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
 
   const storage = resolve(persistDir, 'v3')
   {
-    const proxy = await getPlatformProxy({ configPath: resolve(root, 'wrangler.local.jsonc'), persist: { path: storage } })
+    const proxy = await getPlatformProxy({ configPath: resolve(root, 'wrangler.scheduler.jsonc'), persist: { path: storage } })
     try { await seedFixture(proxy) } finally { await proxy.dispose() }
   }
 
@@ -77,7 +77,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
   assert.equal(claimLine.claim.generation, 1)
 
   {
-    const check = await getPlatformProxy({ configPath: resolve(root, 'wrangler.local.jsonc'), persist: { path: storage } })
+    const check = await getPlatformProxy({ configPath: resolve(root, 'wrangler.scheduler.jsonc'), persist: { path: storage } })
     try {
       const a1 = await check.env.DB.prepare("SELECT status FROM appointments WHERE id='overdue-1'").first()
       assert.equal(a1.status, 'confirmed')
@@ -97,7 +97,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
 
   // 3. Expire lease_until in persisted SQLite -> independent child process #3 recovers generation 2
   {
-    const expire = await getPlatformProxy({ configPath: resolve(root, 'wrangler.local.jsonc'), persist: { path: storage } })
+    const expire = await getPlatformProxy({ configPath: resolve(root, 'wrangler.scheduler.jsonc'), persist: { path: storage } })
     try { await expire.env.DB.prepare('UPDATE local_system_job_grants SET lease_until=1').run() } finally { await expire.dispose() }
   }
   const recoveryRun = spawnSync(
@@ -113,7 +113,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
 
   // 4. Verify appointments transitioned, generation = 2, duplicate run makes 0 changes, policy revocation & suspension fence future work, and DB error rolls back cleanly
   {
-    const verify = await getPlatformProxy({ configPath: resolve(root, 'wrangler.local.jsonc'), persist: { path: storage } })
+    const verify = await getPlatformProxy({ configPath: resolve(root, 'wrangler.scheduler.jsonc'), persist: { path: storage } })
     try {
       const rows = await verify.env.DB.prepare('SELECT id,status FROM appointments ORDER BY id').all()
       assert.deepEqual(rows.results, [
@@ -137,7 +137,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
 
   // Policy revocation and business suspension prevent new overdue processing in fresh child processes
   {
-    const mutate = await getPlatformProxy({ configPath: resolve(root, 'wrangler.local.jsonc'), persist: { path: storage } })
+    const mutate = await getPlatformProxy({ configPath: resolve(root, 'wrangler.scheduler.jsonc'), persist: { path: storage } })
     try {
       await mutate.env.DB.batch([
         mutate.env.DB.prepare("INSERT INTO appointments VALUES('crash-biz','overdue-3','main','svc1','st1',2000001,2900001,2000001,2900001,'1970-01-01','confirmed','Crash Victim 3','','','{}',printf('%043d',0),0,1)"),
@@ -155,7 +155,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
   assert.deepEqual(JSON.parse(policyRevokedRun.stdout.trim().split(/\r?\n/).pop()), { claimed: false, completed: false, capability: 'appointment-no-show' })
 
   {
-    const suspend = await getPlatformProxy({ configPath: resolve(root, 'wrangler.local.jsonc'), persist: { path: storage } })
+    const suspend = await getPlatformProxy({ configPath: resolve(root, 'wrangler.scheduler.jsonc'), persist: { path: storage } })
     try {
       await suspend.env.DB.batch([
         suspend.env.DB.prepare("UPDATE appointment_job_policy SET mark_no_show=1 WHERE business_id='crash-biz'"),
@@ -173,7 +173,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
 
   // DB write failure simulation: reactivate business + add failing trigger -> runner fails cleanly without committing partial appointment update
   {
-    const dbFail = await getPlatformProxy({ configPath: resolve(root, 'wrangler.local.jsonc'), persist: { path: storage } })
+    const dbFail = await getPlatformProxy({ configPath: resolve(root, 'wrangler.scheduler.jsonc'), persist: { path: storage } })
     try {
       await dbFail.env.DB.batch([
         dbFail.env.DB.prepare("UPDATE businesses SET status='active' WHERE id='crash-biz'"),
@@ -190,7 +190,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
   assert.equal(dbCrashRun.status, 0, dbCrashRun.stderr)
   assert.deepEqual(JSON.parse(dbCrashRun.stdout.trim().split(/\r?\n/).pop()), { claimed: true, capability: 'appointment-no-show', completed: false })
   {
-    const finalCheck = await getPlatformProxy({ configPath: resolve(root, 'wrangler.local.jsonc'), persist: { path: storage } })
+    const finalCheck = await getPlatformProxy({ configPath: resolve(root, 'wrangler.scheduler.jsonc'), persist: { path: storage } })
     try {
       const a3 = await finalCheck.env.DB.prepare("SELECT status FROM appointments WHERE id='overdue-3'").first()
       assert.equal(a3.status, 'confirmed')

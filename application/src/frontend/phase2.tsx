@@ -12,6 +12,9 @@ import { CustomerScreen, OperationsReport } from './customer-ops'
 import { FinanceDesk } from './finance-desk'
 import { PlatformDashboard } from './platform-dashboard'
 import { BookingWidget } from './booking-widget'
+import { EvaluationGateScreen } from './evaluation-gate'
+import { TurnstileAdmissionHost } from './turnstile-admission'
+import { getRuntimeCapabilities, type RuntimeCapabilities } from './turnstile-client'
 import './finance.css'
 import { ProfileCard, ProfileEditor, ProfileFields, profileValues, isAuthenticationFailure, type ProfileSettings, type PublicProfile } from './workspace-profile'
 import { call, describeError, signInWithPasskey, write } from './identity-client'
@@ -23,19 +26,23 @@ interface WorkspaceDetail {
   delegated?: string[]
 }
 
-function useCapability() {
-  const [available, setAvailable] = useState<boolean>()
+function useCapabilities() {
+  const [caps, setCaps] = useState<RuntimeCapabilities>()
+  const [tick, setTick] = useState(0)
   useEffect(() => {
     let current = true
-    void call<{ identity: boolean }>('/capabilities').then(value => { if (current) setAvailable(value.identity) })
-      .catch(() => { if (current) setAvailable(false) })
+    void getRuntimeCapabilities(tick > 0).then(value => { if (current) setCaps(value) })
+      .catch(() => { if (current) setCaps({ identity: false }) })
     return () => { current = false }
-  }, [])
-  return available
+  }, [tick])
+  return { caps, refreshCaps: () => setTick(n => n + 1) }
 }
 
 export function LocalWorkspaceLink() {
-  return useCapability() ? <a href="/workspace">Workspace</a> : null
+  const { caps } = useCapabilities()
+  if (!caps?.identity) return null
+  if (caps.mode === 'evaluation' && !caps.invited) return <a href="/eval-access">Evaluation access</a>
+  return <a href="/workspace">Workspace</a>
 }
 
 function WorkspaceScreen() {
@@ -223,7 +230,11 @@ export function PhaseTwo({ brand }: { brand: string }) {
   const query = new URLSearchParams(location.search)
   const mode = embedded ? 'booking' : query.get('mode')
   const bookingTarget = { branch: branchPage?.[3] ?? query.get('branch') ?? undefined, service: query.get('service') ?? undefined }
-  const available = useCapability()
+  const { caps, refreshCaps } = useCapabilities()
+  const available = caps?.identity
+  const isEvaluation = caps?.mode === 'evaluation'
+  const evalGateOpen = !isEvaluation || Boolean(caps?.invited)
+  const evalAccessRoute = path === '/eval-access' || path.startsWith('/eval-access/')
   const [profile, setProfile] = useState<PublicProfile>()
   const [error, setError] = useState('')
   useEffect(() => {
@@ -231,19 +242,19 @@ export function PhaseTwo({ brand }: { brand: string }) {
       const saved = localStorage.getItem('queue-theme')
       if (saved === 'dark' || saved === 'light') document.documentElement.dataset.theme = saved
     } catch { /* browser preference can be unavailable */ }
-    if (!slug || available !== true) return
+    if (!slug || available !== true || !evalGateOpen) return
     let current = true
     void call<PublicProfile>('/public/' + encodeURIComponent(slug))
       .then(result => { if (current) { setProfile(result); document.title = result.name } })
       .catch(() => { if (current) setError('This business profile is unavailable.') })
     return () => { current = false }
-  }, [slug, available])
+  }, [slug, available, evalGateOpen])
 
   return (
     <div className="phase-layout">
       <a className="skip" href="#main-content">Skip to content</a>
       {!embedded && <header className="phase-top"><a href="/" className="brand"><span className="brand-icon"><CalendarDays size={22} aria-hidden /></span>{brand}</a>
-        <div className="phase-actions"><Button onClick={() => {
+        <div className="phase-actions">{isEvaluation && <a className="phase-back" href="/eval-access">Evaluation access</a>}<Button onClick={() => {
           const current = document.documentElement.dataset.theme ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
           const next = current === 'dark' ? 'light' : 'dark'
           document.documentElement.dataset.theme = next
@@ -253,7 +264,11 @@ export function PhaseTwo({ brand }: { brand: string }) {
         {available === undefined && <p role="status">Loading…</p>}
         {available === false && <section className="panel"><h1 className="phase-title">Workspace unavailable</h1>
           <p className="muted mt-3">Identity and business profiles are available only at the configured local address.</p></section>}
-        {available && (exchange ? <GuestExchange kind={exchange[1]==='queue'?'queue':'appointment'} id={exchange[2]!} /> :
+        {available && isEvaluation && evalAccessRoute && <EvaluationGateScreen capabilities={caps} onUpdated={refreshCaps} />}
+        {available && isEvaluation && !evalAccessRoute && !evalGateOpen && (
+          <EvaluationGateScreen capabilities={caps} restrictedNotice onUpdated={refreshCaps} />
+        )}
+        {available && (!isEvaluation || (!evalAccessRoute && evalGateOpen)) && (exchange ? <GuestExchange kind={exchange[1]==='queue'?'queue':'appointment'} id={exchange[2]!} /> :
           queueId ? <QueuePass key={queueId} id={queueId} /> : guestId ? <GuestAppointment key={guestId} id={guestId} /> :
           waitlistId ? <WaitlistPass key={waitlistId} id={waitlistId} /> : waiting ? <WaitingDisplay slug={waiting[1]!} laneId={waiting[2]!} /> : slug ? profile ? <>
           {!embedded && <ProfileCard profile={profile} mediaBase={'/api/v2/public/' + slug + '/media/'} />}
@@ -265,6 +280,7 @@ export function PhaseTwo({ brand }: { brand: string }) {
           : <p role="status">{error || 'Loading business profile…'}</p>
           : path.startsWith('/auth') ? <AuthScreen /> : path==='/platform' ? <PlatformDashboard /> : <WorkspaceScreen />)}
       </main>
+      <TurnstileAdmissionHost />
     </div>
   )
 }

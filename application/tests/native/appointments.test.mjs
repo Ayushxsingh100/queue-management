@@ -441,7 +441,8 @@ test('Phase 14: deterministic synthetic evaluation fixture seeds, resets and pas
   const evalDb = new DatabaseSync(sourceFile)
   try {
     const t0 = Date.now()
-    evalDb.exec("INSERT INTO evaluation_activation VALUES(1,1,'sec-dig',0)")
+    evalDb.exec(`INSERT INTO evaluation_activation VALUES(1,1,'sec-dig',0);
+      INSERT INTO evaluation_retired_secrets VALUES('retired-sec-dig')`)
     evalDb.prepare(
       `INSERT INTO evaluation_invitations(id,code_digest,audience,label,access_secret_digest,created_by,created_at,expires_at,max_uses,activation_generation)
        VALUES('inv-restore-1','digest-inv-1','tester','Restore Check','sec-dig','eval-owner',?,?,2,1)`
@@ -470,5 +471,6 @@ test('Phase 14: deterministic synthetic evaluation fixture seeds, resets and pas
     assert.notEqual(checkDb.prepare("SELECT revoked_at FROM evaluation_sessions WHERE session_id='sess-restore-1'").get().revoked_at, null)
     assert.notEqual(checkDb.prepare("SELECT revoked_at FROM evaluation_invitations WHERE id='inv-restore-1'").get().revoked_at, null)
     assert.deepEqual({ ...checkDb.prepare('SELECT generation,suspended FROM evaluation_activation').get() }, { generation: 2, suspended: 1 })
+    assert.equal(checkDb.prepare('SELECT access_secret_digest FROM evaluation_retired_secrets').get().access_secret_digest, 'retired-sec-dig')
   } finally { checkDb.close() }
 })

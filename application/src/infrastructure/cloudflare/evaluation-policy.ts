@@ -480,8 +480,9 @@ export async function resumeEvaluation(store: Store, policy: EvaluationPolicy, e
   const [updated] = await store.batch([query(`UPDATE evaluation_activation
     SET suspended=0,generation=generation+1,access_secret_digest=?
     WHERE singleton=1 AND suspended=1 AND generation=? AND access_secret_digest<>?
+      AND NOT EXISTS(SELECT 1 FROM evaluation_retired_secrets WHERE access_secret_digest=?)
       AND NOT EXISTS(SELECT 1 FROM restore_quarantine)
-    RETURNING generation`, accessDigest, expectedGeneration, accessDigest)])
+    RETURNING generation`, accessDigest, expectedGeneration, accessDigest, accessDigest)])
   const row = updated?.results[0] as { generation: number } | undefined
   if (!row) throw new EvaluationPolicyError(409, 'evaluation_activation_conflict')
   return row

@@ -92,6 +92,7 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
   const evalOrigin = `https://${evalHost}`
   const accessSecret = randomSecret(32)
   const rotatedSecret = randomSecret(32)
+  const recoverySecret = randomSecret(32)
   const turnstileSiteKey = '0x4AAAAAA_SYNTHETIC_SITE_KEY_' + 's'.repeat(12)
   const turnstileSecret = '0x4AAAAAA_SYNTHETIC_HOSTED_SECRET_KEY_' + 'd'.repeat(16)
   const usedTokens = new Set<string>()
@@ -125,12 +126,14 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
         modules: true,
         script: `export default { fetch(req, env) {
           const target = req.headers.get('X-Test-Isolate')
-          return (target === 'B' ? env.WORKER_B : target === 'C' ? env.WORKER_C : env.WORKER_A).fetch(req);
+          return (target === 'B' ? env.WORKER_B : target === 'C' ? env.WORKER_C :
+            target === 'D' ? env.WORKER_D : env.WORKER_A).fetch(req);
         } }`,
         serviceBindings: {
           WORKER_A: 'queue-management-evaluation-test',
           WORKER_B: 'queue-management-evaluation-isolate-b',
           WORKER_C: 'queue-management-evaluation-isolate-c',
+          WORKER_D: 'queue-management-evaluation-isolate-d',
         },
       },
       {
@@ -202,6 +205,17 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
           QUEUE_ROOMS: { className: 'QueueInvalidationRoom', scriptName: 'queue-management-evaluation-test' },
         },
       },
+      {
+        name: 'queue-management-evaluation-isolate-d',
+        compatibilityDate: '2026-12-10',
+        modules: true,
+        scriptPath: resolve('.wrangler/evaluation-fixture/evaluation-worker.js'),
+        bindings: { ...commonBindings, EVALUATION_ACCESS_SECRET: recoverySecret },
+        d1Databases: { DB: 'queue-evaluation-spec-db' },
+        durableObjects: {
+          QUEUE_ROOMS: { className: 'QueueInvalidationRoom', scriptName: 'queue-management-evaluation-test' },
+        },
+      },
     ],
   }))
 
@@ -229,6 +243,7 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
       const headers: Record<string, string> = { ...(init.headers ?? {}) }
       if (workerName === 'queue-management-evaluation-isolate-b') headers['X-Test-Isolate'] = 'B'
       if (workerName === 'queue-management-evaluation-isolate-c') headers['X-Test-Isolate'] = 'C'
+      if (workerName === 'queue-management-evaluation-isolate-d') headers['X-Test-Isolate'] = 'D'
       if (init.body !== undefined && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
         headers['Content-Type'] = 'application/json'
       }
@@ -516,12 +531,26 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
       { headers: { Cookie: rotatedCookie } })
     expect(await rotatedState.json()).toMatchObject({ invited: true, sessionId: rotatedSessionId })
 
-    const fresh = await callWorker('queue-management-evaluation-isolate-c', '/api/v2/evaluation/invitations',
-      { headers: { 'X-Evaluation-Access': rotatedSecret }, body: { audience: 'tester', label: 'Quarantine fixture' } })
+    const secondSuspension = await callWorker('queue-management-evaluation-isolate-c',
+      '/api/v2/evaluation/sessions/revoke-all', { headers: { 'X-Evaluation-Access': rotatedSecret }, body: {} })
+    expect(secondSuspension.status).toBe(200)
+    const secondFence = await secondSuspension.json() as { generation: number }
+    expect((await call('/api/v2/evaluation/sessions/resume', {
+      headers: { 'X-Evaluation-Access': accessSecret }, body: { generation: secondFence.generation },
+    })).status).toBe(409)
+    expect((await resume(secondFence.generation)).status).toBe(409)
+    expect(await db.prepare('SELECT generation,suspended FROM evaluation_activation').first())
+      .toEqual({ generation: secondFence.generation, suspended: 1 })
+    const withRecoverySecret = { 'X-Evaluation-Access': recoverySecret }
+    const recovered = await callWorker('queue-management-evaluation-isolate-d', '/api/v2/evaluation/sessions/resume',
+      { headers: withRecoverySecret, body: { generation: secondFence.generation } })
+    expect(recovered.status).toBe(200)
+    const fresh = await callWorker('queue-management-evaluation-isolate-d', '/api/v2/evaluation/invitations',
+      { headers: withRecoverySecret, body: { audience: 'tester', label: 'Quarantine fixture' } })
     expect(fresh.status).toBe(201)
     const quarantined = await fresh.json() as { code: string; id: string }
     await db.prepare('INSERT INTO restore_quarantine VALUES(1,?,?,?)').bind('test-epoch', 'a'.repeat(64), now).run()
-    expect((await redeem(quarantined.code, 'c')).status).toBe(403)
+    expect((await redeem(quarantined.code, 'd')).status).toBe(403)
     expect(await committed(quarantined.id)).toEqual({ uses: 0, sessions: 0, active: 0 })
   } finally {
     await runtime.dispose()

@@ -8,6 +8,7 @@ import { digest, type LocalIdentityConfig } from '../../identity/protocol'
 import { Store } from '../../persistence/d1/store'
 import { query } from '../../persistence/d1/store'
 import type { QueueInvalidationRoom } from './queue-room'
+import type { EvaluationSocketAuthority } from './queue-subscriptions'
 import { localAdmission, type AdmissionVerifier } from '../../api/public-admission'
 
 type Rooms = DurableObjectNamespace<QueueInvalidationRoom>
@@ -42,6 +43,8 @@ function unavailable(status = 404) {
 
 export async function openQueueLive(request: Request, options: {
   db: D1Database; rooms?: Rooms; config?: LocalIdentityConfig; context: ExecutionContext; admission?: AdmissionVerifier; candidate?: boolean; roomRateLimit?: number
+  evaluation?: EvaluationSocketAuthority
+  evaluationAccessExpiry?: number
 }) {
   const url = new URL(request.url)
   if (!options.config || !options.rooms || request.method !== 'GET' ||
@@ -102,6 +105,13 @@ export async function openQueueLive(request: Request, options: {
     if (typeof options.roomRateLimit === 'number') {
       headers.set('X-Queue-Room-Rate-Limit', String(options.roomRateLimit))
     }
+    if (options.evaluation) {
+      headers.set('X-Queue-Evaluation-Session', options.evaluation.sessionId)
+      headers.set('X-Queue-Evaluation-Generation', String(options.evaluation.generation))
+      if (options.evaluationAccessExpiry !== undefined) {
+        headers.set('X-Queue-External-Access-Expiry', String(options.evaluationAccessExpiry))
+      }
+    }
     const response = await stub(options.rooms, target).fetch('https://queue.internal/connect', {
       headers,
     })
@@ -118,14 +128,16 @@ export function queueNotifier(db: D1Database, rooms: Rooms | undefined, context:
   }
 }
 
-export async function suspendBusinessRooms(db: D1Database, rooms: Rooms | undefined, businessId?: string): Promise<void> {
+export async function revalidateEvaluationRooms(db: D1Database, rooms: Rooms | undefined): Promise<void> {
   if (!rooms || typeof rooms.idFromName !== 'function') return
   const store = new Store(db)
-  const lanes = businessId
-    ? await store.list<{ business_id: string; id: string }>(query('SELECT business_id, id FROM queue_lanes WHERE business_id=? LIMIT 64', businessId))
-    : await store.list<{ business_id: string; id: string }>(query('SELECT business_id, id FROM queue_lanes LIMIT 64'))
+  // Leave headroom under the Workers Free subrequest ceiling. Room expiry and
+  // publish-time validation cover delivery failures and any lanes beyond this cap.
+  const lanes = await store.list<{ business_id: string; id: string }>(
+    query('SELECT business_id, id FROM queue_lanes ORDER BY business_id,id LIMIT 32'),
+  )
   await Promise.allSettled(lanes.map(lane =>
-    stub(rooms, { businessId: lane.business_id, laneId: lane.id }).fetch('https://queue.internal/suspend', { method: 'POST' })))
+    stub(rooms, { businessId: lane.business_id, laneId: lane.id }).fetch('https://queue.internal/revalidate', { method: 'POST' })))
 }
 
 async function publishLane(db: D1Database, rooms: Rooms, target: DeliveryTarget, forceRevalidate = false) {

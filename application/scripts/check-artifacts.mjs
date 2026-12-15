@@ -2,11 +2,14 @@ import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-const forbidden = /fixture-owner|X-Foundation-Test-Actor|_harness\/counts|_phase2-controls|demo\/session|fixture-internal-do-not-expose|synthetic_onboarding_rollback_probe|-----BEGIN [A-Z ]*PRIVATE KEY-----/
+const forbidden = /fixture-owner|X-Foundation-Test-Actor|_harness\/counts|_phase2-controls|demo\/session|fixture-internal-do-not-expose|synthetic_onboarding_rollback_probe|X-Test-Evaluation-Metrics|-----BEGIN [A-Z ]*PRIVATE KEY-----/
 const productionWorkerOnly = /platform_demo_allowlist|enableSyntheticDemoBilling|bootstrapSyntheticPlatform|local_identity_unavailable/
 const productionFolder = '.wrangler/production-dry-run'
 let inspected = 0
-for (const folder of ['dist', productionFolder]) {
+const folders = ['dist', productionFolder, ...(
+  process.argv.includes('--evaluation') ? ['.wrangler/evaluation-dry-run'] : []
+)]
+for (const folder of folders) {
   assert.ok(existsSync(folder), 'Run both build commands before checking artifacts')
   for (const file of readdirSync(folder, { recursive: true, withFileTypes: true })) {
     if (!file.isFile()) continue

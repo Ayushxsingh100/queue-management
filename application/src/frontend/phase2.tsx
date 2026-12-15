@@ -69,7 +69,11 @@ function WorkspaceScreen() {
     return ()=>controller.abort()
   },[active,branch,revision])
 
-  function signOut() { location.assign('/auth') }
+  function signOut() {
+    void getRuntimeCapabilities(true).then(caps => {
+      location.assign(caps.mode === 'evaluation' && !caps.invited ? '/eval-access' : '/auth')
+    }).catch(() => location.assign('/auth'))
+  }
   const refresh = () => setRevision(value => value + 1)
   useEffect(() => {
     let current = true

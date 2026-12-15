@@ -1,8 +1,7 @@
-import { Component, StrictMode, useEffect, useState, type ReactNode } from 'react'
+import { Component, StrictMode, Suspense, lazy, useEffect, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Button } from './components'
+import { Button, SkeletonRows } from './components'
 import { useAppearance } from './design/theme'
-import { PhaseTwo } from './phase2'
 import { registerQueueOffline } from './queue-pwa'
 import { getRuntimeCapabilities, type RuntimeCapabilities } from './turnstile-client'
 import { isWebsiteRoute, WebsiteShell } from './website'
@@ -33,6 +32,8 @@ class ShellBoundary extends Component<{ children: ReactNode }, { failed: boolean
     return this.props.children
   }
 }
+
+const PhaseTwo = lazy(() => import('./phase2').then(module => ({ default: module.PhaseTwo })))
 
 function RootRouter() {
   const { theme, setTheme, appearance, toggleAppearance } = useAppearance()
@@ -68,7 +69,17 @@ function RootRouter() {
     )
   }
 
-  return <PhaseTwo brand={brand} />
+  return (
+    <Suspense
+      fallback={
+        <main id="main-content" className="sv-content">
+          <SkeletonRows rows={5} />
+        </main>
+      }
+    >
+      <PhaseTwo brand={brand} />
+    </Suspense>
+  )
 }
 
 const root = document.getElementById('root')

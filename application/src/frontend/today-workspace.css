@@ -11,12 +11,13 @@
 }
 
 .today-workbench-grid[data-inspected="true"] {
-  grid-template-columns: minmax(0, 1fr) clamp(18rem, 25vw, 23rem);
+  grid-template-columns: minmax(0, 1fr) clamp(288px, 25vw, 368px);
 }
 
 .today-timeline-pane,
 .today-inspector-pane {
   min-width: 0;
+  overflow-x: auto;
 }
 
 .today-metrics {
@@ -174,6 +175,11 @@
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
   font-weight: 560;
+}
+
+.timeline-table {
+  table-layout: auto;
+  max-width: 100%;
 }
 
 .timeline-table tr[data-selected="true"] {
@@ -403,11 +409,17 @@
   }
 }
 
-@media (max-width: 39rem) {
+@media (max-width: 44rem) {
   .timeline-table .desktop-source,
   .timeline-table .token-column,
   .timeline-table .service-column {
     display: none;
+  }
+
+  .timeline-table .visit-time,
+  .timeline-table .duration-column,
+  .timeline-table .visit-status {
+    white-space: normal;
   }
 
   .timeline-table .compact-source,

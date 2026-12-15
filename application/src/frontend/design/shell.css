@@ -2,7 +2,7 @@
 
 .sv-shell {
   display: grid;
-  grid-template-columns: 14.5rem minmax(0, 1fr);
+  grid-template-columns: clamp(196px, 14.5rem, 240px) minmax(0, 1fr);
   min-height: 100dvh;
   background: var(--canvas);
 }

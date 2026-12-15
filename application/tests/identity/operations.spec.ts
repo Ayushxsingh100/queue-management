@@ -23,8 +23,8 @@ test('owner configures local operations and previews availability; a branch memb
     const page = owner.page
     page.setDefaultTimeout(8_000)
     await page.goto('/workspace')
-    await page.getByRole('button', { name: 'Operations', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Business operations' })).toBeVisible()
+    await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('button', { name: 'Services', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Services & Operations' })).toBeVisible()
 
     await page.getByRole('button', { name: 'Add branch', exact: true }).click()
     await page.getByLabel('Branch name', { exact: true }).fill('East location')
@@ -120,7 +120,7 @@ test('owner configures local operations and previews availability; a branch memb
     await member.page.setViewportSize({ width: 390, height: 740 })
     await member.page.goto('/workspace')
     await expect(member.page.getByLabel('Authorised branch').getByRole('option', { name: 'East location' })).toBeAttached()
-    await expect(member.page.getByRole('button', { name: 'Operations', exact: true })).toHaveCount(0)
+    await expect(member.page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('button', { name: 'Services', exact: true })).toHaveCount(0)
     expect(await member.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 
     expect((await put(owner.request,workspace+'/profile',{...profile('Operations workspace',slug),published:true})).status()).toBe(204)

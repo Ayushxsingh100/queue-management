@@ -414,7 +414,8 @@
     border-inline-start: 0;
   }
 
-  .sv-site-actions .sv-desktop-only {
+  .sv-site-actions .sv-desktop-only,
+  .sv-desktop-inline {
     display: none;
   }
 }

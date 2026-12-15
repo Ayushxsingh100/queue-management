@@ -539,7 +539,7 @@ function DisplayForm({ lane, slug, busy, submit }: {
         <label className="queue-toggle"><input type="checkbox" name="enabled" defaultChecked={display?.enabled} /> Enable public display</label>
         <div className="queue-fields">
           <Field label="Display header label (optional)"><input className="ui-input" name="headerLabel" maxLength={80} defaultValue={display?.branding?.headerLabel ?? ''} /></Field>
-          <Field label="Display accent colour"><input className="ui-input" type="color" name="accentColor" defaultValue={display?.branding?.accentColor ?? '#2457d6'} /></Field>
+          <Field label="Display accent colour"><input className="ui-input" type="color" name="accentColor" defaultValue={display?.branding?.accentColor ?? '#0f766e'} /></Field>
         </div>
         <label className="queue-toggle"><input type="checkbox" name="showProgress" defaultChecked={display?.branding?.showProgress ?? true} /> Show live progress meter</label>
         <Field label="Announcement"><textarea className="ui-input" name="announcement" rows={2} maxLength={200} defaultValue={display?.announcement} /></Field>
@@ -1207,12 +1207,12 @@ export function QueuePass({ id }: { id: string }) {
           <dl className="sv-detail-list" style={{ marginInline: 0 }}>
             {detail.position != null && detail.status === 'waiting' && (
               <div>
-                <dt>Queue position</dt>
-                <dd><strong>#{detail.position}</strong>{detail.totalWaiting ? ` of ${detail.totalWaiting}` : ''}</dd>
+                <dt>Position in queue</dt>
+                <dd><strong>Queue position #{detail.position}{detail.totalWaiting ? ` of ${detail.totalWaiting}` : ''}</strong></dd>
               </div>
             )}
             {detail.ahead !== undefined && detail.ahead !== null && detail.status === 'waiting' && (
-              <div><dt>People ahead</dt><dd><strong>{detail.ahead}</strong></dd></div>
+              <div><dt>Waiting ahead</dt><dd>People ahead: <strong>{detail.ahead}</strong></dd></div>
             )}
             {detail.status === 'waiting' && (
               <div>

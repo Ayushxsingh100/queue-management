@@ -115,7 +115,10 @@ function BusinessOnboardingForm({
         <div style={{ display: step === 1 ? 'block' : 'none' }}>
           <ProfileFields create section="identity" />
           <div className="sv-actions mt-4">
-            <Button variant="primary" onClick={() => setStep(2)}>
+            <Button variant="primary" type="submit" disabled={busy}>
+              {busy ? 'Creating business…' : 'Create business'}
+            </Button>
+            <Button variant="secondary" onClick={() => setStep(2)}>
               Continue to appearance <ChevronRight size={16} aria-hidden="true" />
             </Button>
           </div>
@@ -336,7 +339,7 @@ function WorkspaceScreen({
                       setActive(event.target.value)
                       setDetail(undefined)
                       setStatus('')
-                      setTab('today')
+                      setTab(prev => (prev === 'create' || prev === 'accept' ? 'today' : prev))
                     }}
                   >
                     {workspaces.map(workspace => (
@@ -523,13 +526,23 @@ function WorkspaceScreen({
         )}
 
         {tab === 'today' && active && detail && !queueAccess && (
-          <div className="sv-content">
+          <div className="sv-content grid gap-4">
             <div className="sv-page-head" style={{ paddingInline: 0 }}>
               <div><h1>{detail.preview.name}</h1><p>Signed in as {identity.loginName}.</p></div>
             </div>
             <Message tone="info" title="Branch-scoped member">
               Your current role grants access to Settings and Account security. Contact your business owner or administrator for operational queue permissions.
             </Message>
+            {detail.branches.length > 0 && (
+              <section className="sv-panel">
+                <label htmlFor="branch-picker" className="phase-field">Authorised branch
+                  <select id="branch-picker" className="ui-input workspace-picker" value={branch} onChange={event => setBranch(event.target.value)}>
+                    {detail.branches.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
+                  </select>
+                </label>
+              </section>
+            )}
+            <ProfileCard profile={detail.preview} mediaBase={'/api/v2/workspaces/' + encodeURIComponent(active) + '/media'} preview />
           </div>
         )}
 

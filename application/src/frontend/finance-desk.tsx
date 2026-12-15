@@ -199,9 +199,9 @@ function VisitFinance({ view, can, submit, obligation }: { view: Desk; can: (key
             <article className="booking-notice grid gap-3" key={e.id}>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span>
-                  <strong className="sv-mono">{e.reference}</strong> · {inr(e.amountMinor)} · {e.method} · {statusLabel(e.source)}
+                  <strong className="sv-mono">{e.reference}</strong> · {inr(e.amountMinor)} · {e.method}
                 </span>
-                <Status tone={claimTone(e.state)}>{statusLabel(e.state)}</Status>
+                <Status tone={claimTone(e.state)}>{statusLabel(e.source)} · {statusLabel(e.state)}</Status>
               </div>
               {can('payment.reconcile') && Boolean(evidenceTransitions[e.state]?.length) && (
                 <FinanceForm
@@ -265,8 +265,7 @@ function VisitFinance({ view, can, submit, obligation }: { view: Desk; can: (key
           {view.refunds?.map(r => (
             <article className="booking-notice grid gap-3" key={r.id}>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <strong>{inr(r.amountMinor)}</strong>
-                <Status tone={claimTone(r.state)}>{statusLabel(r.state)}</Status>
+                <Status tone={claimTone(r.state)}>{inr(r.amountMinor)} · {statusLabel(r.state)}</Status>
               </div>
               {can('refund.decide') && Boolean(refundTransitions[r.state]?.length) && (
                 <FinanceForm

@@ -116,7 +116,7 @@ export function BookingAssistant({ branches, services, staff, zone, submit, busy
                   {recommendations.recommendations.map(rec => (
                     <li key={rec.service.id} className="grid gap-1">
                       <strong>
-                        {rec.service.name} · {rec.service.durationMinutes} min ·{' '}
+                        {rec.service.name} · {rec.service.durationMinutes} minutes ·{' '}
                         {typeof rec.service.priceMinor === 'number' && rec.service.currency
                           ? new Intl.NumberFormat('en-IN', { style: 'currency', currency: rec.service.currency }).format(rec.service.priceMinor / 100)
                           : 'Price unavailable'}
@@ -162,12 +162,14 @@ export function BookingAssistant({ branches, services, staff, zone, submit, busy
           <ul className="phase-rows">
             {(service ? services.filter(item => item.id === service) : services).map(item => (
               <li key={item.id}>
-                <span>{item.name} · {item.durationMinutes} minutes</span>
-                <strong>
-                  {typeof item.priceMinor === 'number' && item.currency
-                    ? new Intl.NumberFormat('en-IN', { style: 'currency', currency: item.currency }).format(item.priceMinor / 100)
-                    : 'Price unavailable'}
-                </strong>
+                <span>
+                  {item.name} · {item.durationMinutes} minutes ·{' '}
+                  <strong>
+                    {typeof item.priceMinor === 'number' && item.currency
+                      ? new Intl.NumberFormat('en-IN', { style: 'currency', currency: item.currency }).format(item.priceMinor / 100)
+                      : 'Price unavailable'}
+                  </strong>
+                </span>
               </li>
             ))}
           </ul>

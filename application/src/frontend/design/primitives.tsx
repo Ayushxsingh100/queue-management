@@ -233,7 +233,7 @@ export function AppearanceButton({
   onToggle: () => void
   labelled?: boolean
 }) {
-  const nextLabel = appearance === 'dark' ? 'Switch to light appearance' : 'Switch to dark appearance'
+  const nextLabel = appearance === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'
   return (
     <Button
       variant="quiet"

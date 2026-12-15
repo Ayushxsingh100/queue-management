@@ -587,11 +587,11 @@ function exportCalendar(appointment: Appointment) {
   window.setTimeout(() => URL.revokeObjectURL(href), 1000)
 }
 
-function AppointmentDetail({ appointment }: { appointment: Appointment }) {
+function AppointmentDetail({ appointment, hideStatus = false }: { appointment: Appointment; hideStatus?: boolean }) {
   const zone = appointment.timeZone ?? 'UTC'
   return (
     <dl className="booking-detail">
-      <div><dt>Status</dt><dd><Status tone={apptTone(appointment.status)}>{textStatus(appointment.status)}</Status></dd></div>
+      {!hideStatus && <div><dt>Status</dt><dd><Status tone={apptTone(appointment.status)}>{textStatus(appointment.status)}</Status></dd></div>}
       <div><dt>Date and time ({zone})</dt><dd>{formattedDate(appointment.start, zone)} – {formattedDate(appointment.end, zone)}</dd></div>
       {appointment.serviceName && <div><dt>Service</dt><dd>{appointment.serviceName}</dd></div>}
       {appointment.branchName && <div><dt>Branch</dt><dd>{appointment.branchName}</dd></div>}
@@ -757,7 +757,7 @@ export function GuestAppointment({ id }: { id: string }) {
         {feedback && <p role="alert" className="booking-notice">{feedback}</p>}
         {detail && (
           <>
-            <AppointmentDetail appointment={detail} />
+            <AppointmentDetail appointment={detail} hideStatus />
             <div className="booking-actions">
               {detail.status === 'confirmed' && detail.checkInWindow != null && Math.abs(detail.start - Date.now()) <= detail.checkInWindow * 60_000 && (
                 <Button type="button" variant="primary" disabled={busy} onClick={() => void checkIn()}>Check in to queue</Button>

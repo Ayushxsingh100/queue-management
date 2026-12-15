@@ -585,8 +585,8 @@ export function WebsiteShell({
             <AppearanceButton appearance={appearance} onToggle={toggleAppearance} />
             <PreferencesDialog
               trigger={
-                <Button variant="quiet" className="sv-desktop-only">
-                  <Palette size={16} aria-hidden="true" /> Appearance
+                <Button variant="quiet" size="compact" aria-label="Appearance">
+                  <Palette size={16} aria-hidden="true" /> <span className="sv-desktop-inline">Appearance</span>
                 </Button>
               }
             >

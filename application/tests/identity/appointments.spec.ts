@@ -79,7 +79,7 @@ test('published local booking reaches persisted guest management and an authoris
       if(operation && ['confirm','cancel','reschedule'].includes(operation))measure('local appointment '+operation,response)
     })
     await staffPage.goto('/workspace')
-    await staffPage.getByRole('button', { name: 'Appointments', exact: true }).click()
+    await staffPage.getByRole('button', { name: 'Calendar', exact: true }).click()
     await expect(staffPage.getByText('Synthetic booking visitor', { exact: false })).toBeVisible()
     await staffPage.getByRole('button', { name: 'View details' }).click()
     await staffPage.getByRole('button', { name: 'Confirm appointment' }).click()

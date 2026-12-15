@@ -168,7 +168,7 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
             )}
             {visit.start != null && <div><dt>Appointment time</dt><dd>{new Date(visit.start).toLocaleString()}</dd></div>}
             {activeQueue?.position != null && activeQueue.status === 'waiting' && (
-              <div><dt>Queue position</dt><dd><strong>#{activeQueue.position}</strong>{activeQueue.totalWaiting ? ` of ${activeQueue.totalWaiting}` : ''}</dd></div>
+              <div><dt>Position in queue</dt><dd><strong>Queue position #{activeQueue.position}{activeQueue.totalWaiting ? ` of ${activeQueue.totalWaiting}` : ''}</strong></dd></div>
             )}
             {(activeQueue?.estimate ?? visit.estimate) && (
               <div><dt>Estimated wait</dt><dd>{(activeQueue?.estimate ?? visit.estimate)!.min}–{(activeQueue?.estimate ?? visit.estimate)!.max} minutes</dd></div>

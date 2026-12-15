@@ -193,6 +193,7 @@ img {
   color: var(--on-accent);
   background: var(--accent);
   padding-inline: var(--s4);
+  transition: transform var(--motion-control), border-color var(--motion-control);
 }
 
 .sv-button--primary:hover:not(:disabled) {

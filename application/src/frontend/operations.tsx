@@ -360,7 +360,7 @@ function EntityPane({ businessId, kind, view, busy, save, reload }: {
         </div>
         {filtered.length === 0 ? (
           <EmptyState
-            title={entries.length ? 'No records match these filters' : `No ${plural.toLowerCase()} configured`}
+            title={entries.length ? 'No records match these filters.' : `No ${plural.toLowerCase()} configured`}
             description="Create a record or clear the current search filter."
           />
         ) : (

@@ -1,14 +1,54 @@
+/* Samayvo Flow — Finance, Invoices, Commercial Plans & Integrations */
 
-.finance-stack { display: grid; gap: 1rem; }
-.finance-fieldset { border: 0; min-inline-size: 0; padding: 0; }
-.finance-form { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); align-items: end; margin-block: .75rem; }
-.finance-form > button { justify-self: start; }
-.finance-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: .75rem; margin-block: 1rem; }
-.finance-metrics dd { margin: .25rem 0 0; font-weight: 650; font-variant-numeric: tabular-nums; }
-.finance-print { overflow-wrap: anywhere; }
+.finance-stack {
+  display: grid;
+  gap: var(--s4);
+}
+
+.finance-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.finance-form {
+  display: grid;
+  gap: var(--s3);
+}
+
+.finance-form > .sv-button,
+.finance-form > .ui-button {
+  justify-self: start;
+}
+
+.finance-stack ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  border-top: 1px solid var(--separator);
+}
+
+.finance-stack ul > li {
+  padding: var(--s3) 0;
+  border-bottom: 1px solid var(--separator);
+  display: grid;
+  gap: var(--s2);
+  font-size: .875rem;
+}
 
 @media print {
-  body:has(.finance-print) :not(:has(.finance-print, .finance-print *), .finance-print, .finance-print *) { display: none !important; }
-  .finance-print { border: 0; box-shadow: none; padding: 0; color: black; background: white; }
-  .finance-print button, .finance-print form { display: none; }
+  body * {
+    visibility: hidden;
+  }
+  .finance-print,
+  .finance-print * {
+    visibility: visible;
+  }
+  .finance-print {
+    position: fixed;
+    inset: 1rem;
+    border: 0;
+    background: #fff;
+  }
 }

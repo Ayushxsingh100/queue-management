@@ -1,33 +1,235 @@
-.queue-ui { margin-top:1rem; }
-.queue-heading { font-size:clamp(1.3rem,3vw,1.8rem); font-weight:650; letter-spacing:-.02em; }
-.queue-form { display:grid; gap:.8rem; }
-.queue-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.8rem; }
-.queue-field { display:grid; gap:.35rem; align-content:start; min-width:0; font-size:.875rem; font-weight:550; }
-.queue-field .ui-input { width:100%; min-width:0; }
-.queue-actions { display:flex; align-items:center; flex-wrap:wrap; gap:.5rem; }
-.queue-message { padding:.7rem .85rem; background:var(--soft); border-radius:.55rem; overflow-wrap:anywhere; }
-.queue-lane-title, .queue-entry-info { display:flex; align-items:center; gap:.7rem; min-width:0; }
-.queue-lane-title { padding-bottom:.2rem; }
-.queue-entry-info > div { flex:1; min-width:0; overflow-wrap:anywhere; }
-.queue-state { text-transform:capitalize; color:var(--secondary); font-size:.875rem; }
-.queue-token { box-sizing:border-box; display:grid; place-items:center; min-width:2.35rem; min-height:2.35rem; padding:.3rem;
-  border-radius:.4rem; background:var(--soft); color:var(--accent); font-weight:700; font-variant-numeric:tabular-nums; }
-.queue-list { display:grid; gap:.6rem; }
-.queue-entry { display:grid; gap:.6rem; padding:.75rem; border:1px solid var(--border); border-radius:.55rem; }
-.queue-events { padding:.6rem 1rem; list-style:disc; font-size:.875rem; color:var(--secondary); }
-.queue-display-settings { padding:.8rem; border:1px solid var(--border); border-radius:.55rem; }
-.queue-display-settings summary { cursor:pointer; font-weight:600; }
-.queue-toggle { display:flex; align-items:center; gap:.5rem; }
-.queue-toggle input { accent-color:var(--accent); }
-.waiting-heading { display:flex; align-items:center; justify-content:space-between; gap:.85rem; }
-.waiting-state { background:var(--soft); padding:.35rem .65rem; border-radius:.4rem; }
-.waiting-display .queue-heading { font-size:clamp(1.6rem,5vw,3rem); }
-.waiting-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.85rem; }
-.waiting-card { display:grid; align-content:start; gap:.65rem; padding:clamp(.85rem,3vw,1.6rem); border:1px solid var(--border); border-radius:.6rem; }
-.waiting-card h2 { font-size:clamp(1rem,2.5vw,1.45rem); font-weight:650; }
-.waiting-tokens { display:flex; flex-wrap:wrap; gap:.5rem; }
-.waiting-tokens li { min-width:3.3rem; text-align:center; padding:.3rem .65rem; border-radius:.4rem;
-  background:var(--soft); color:var(--accent); font-size:clamp(1.6rem,5vw,3.35rem); font-weight:700; font-variant-numeric:tabular-nums; }
-.waiting-message { display:grid; gap:.4rem; border-left:3px solid var(--accent); background:var(--soft); padding:.85rem; overflow-wrap:anywhere; }
-@media(max-width:620px) { .queue-fields { grid-template-columns:1fr; } }
-@media(max-width:420px) { .waiting-grid { grid-template-columns:1fr; } }
+/* Samayvo Flow — Live Queue, Staff Station, Queue Pass & Waiting Display */
+
+.queue-ui {
+  display: grid;
+  gap: var(--s4);
+}
+
+.queue-lane-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  padding-bottom: var(--s3);
+  border-bottom: 1px solid var(--separator);
+}
+
+.queue-lane-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.queue-state {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  padding: .18rem var(--s2);
+  border-radius: var(--r1);
+  background: var(--secondary);
+  color: var(--secondary-ink);
+  font-size: .75rem;
+  font-weight: 620;
+  text-transform: capitalize;
+}
+
+.queue-entry {
+  display: grid !important;
+  gap: var(--s3);
+  padding-block: var(--s3) !important;
+  align-items: stretch !important;
+}
+
+.queue-entry-info {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--s3);
+}
+
+.queue-token {
+  display: inline-grid;
+  place-items: center;
+  min-width: 3.25rem;
+  min-height: 2.375rem;
+  padding: 0 var(--s2);
+  border-radius: var(--r1);
+  background: var(--secondary);
+  color: var(--ink);
+  font: 640 .9375rem/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Consumer Queue Pass */
+.sv-pass-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s4);
+  padding: var(--s5);
+  border-radius: var(--r2);
+  background: var(--secondary);
+  border: 1px solid var(--line);
+}
+
+.sv-pass-token {
+  font: 680 clamp(2rem, 5vw, 3rem)/1 var(--mono);
+  letter-spacing: -.04em;
+  font-variant-numeric: tabular-nums;
+}
+
+.sv-pass-progress {
+  width: 100%;
+  height: .5rem;
+  border-radius: 999px;
+  overflow: hidden;
+  accent-color: var(--accent);
+}
+
+/* Staff Station Focused Layout */
+.sv-station-active {
+  padding: var(--s5);
+  border-radius: var(--r2);
+  border: 1px solid var(--accent);
+  background: var(--selection);
+  color: var(--ink);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s4);
+}
+
+/* Dedicated High-Contrast Dark Waiting Room Display (1920x1080, 1280x720, Portrait, Mobile) */
+.sv-waiting-kiosk {
+  min-height: 100dvh;
+  background: #191b1c;
+  color: #f5f5f2;
+  padding: clamp(var(--s4), 3vw, var(--s10));
+  display: grid;
+  align-content: start;
+}
+
+.waiting-display {
+  background: #191b1c;
+  color: #f5f5f2;
+  border: 1px solid #393f3c;
+  border-radius: var(--r3);
+  padding: clamp(var(--s5), 4vw, var(--s8));
+  max-width: 96rem;
+  width: 100%;
+  margin-inline: auto;
+}
+
+.waiting-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--s4);
+  padding-bottom: var(--s5);
+  border-bottom: 1px solid #393f3c;
+}
+
+.waiting-heading h1 {
+  font-size: clamp(1.75rem, 3.6vw, 3rem);
+  line-height: 1.08;
+  letter-spacing: -.04em;
+  font-weight: 660;
+  color: #f5f5f2;
+}
+
+.waiting-clock {
+  font: 600 clamp(1.125rem, 2vw, 1.625rem)/1.2 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: #d2dbd6;
+}
+
+.waiting-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(var(--s4), 3vw, var(--s6));
+}
+
+.waiting-card {
+  background: #242728;
+  border: 1px solid #393f3c;
+  border-radius: var(--r2);
+  padding: clamp(var(--s4), 3vw, var(--s6));
+}
+
+.waiting-card h2 {
+  font-size: clamp(1rem, 1.5vw, 1.25rem);
+  font-weight: 620;
+  color: #adbab3;
+  margin-bottom: var(--s4);
+}
+
+.waiting-tokens {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s3);
+}
+
+.waiting-tokens li {
+  min-width: 5.5rem;
+  padding: var(--s3) var(--s4);
+  border-radius: var(--r2);
+  background: #2b3031;
+  border: 1px solid #474e4b;
+  text-align: center;
+  font: 680 clamp(2rem, 4.5vw, 3.5rem)/1.1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: #f5f5f2;
+}
+
+.waiting-card--serving .waiting-tokens li {
+  background: #2b3a60;
+  border-color: #a6bcff;
+  color: #ffffff;
+}
+
+.waiting-message {
+  padding: var(--s4) var(--s5);
+  border-radius: var(--r2);
+  background: #242728;
+  border: 1px solid #474e4b;
+  color: #f5f5f2;
+  font-size: clamp(1rem, 1.5vw, 1.25rem);
+}
+
+.waiting-display .muted {
+  color: #adbab3;
+}
+
+.waiting-display .queue-state {
+  background: #2b3031;
+  color: #f5f5f2;
+  border: 1px solid #474e4b;
+}
+
+.waiting-display .sv-button {
+  background: #242728;
+  color: #f5f5f2;
+  border-color: #6b7671;
+}
+
+@media (max-width: 48rem) {
+  .queue-entry-info {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .queue-entry-info .sv-status,
+  .queue-entry-info .queue-state {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+  .waiting-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

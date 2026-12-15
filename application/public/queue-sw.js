@@ -1,4 +1,4 @@
-const offline = '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Queue workspace offline</title><main><h1>You’re offline</h1><p>Booking, check-in and queue status require a connection. Reload this page when you’re back online.</p></main></html>'
+const offline = '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Samayvo Flow offline</title><main><h1>You’re offline</h1><p>Booking, check-in and queue status require a connection. Reload this page when you’re back online.</p></main></html>'
 
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()))
 

@@ -179,7 +179,9 @@ test('A/B/E/F: photos, staff limits, queue consolidation, notifications, assista
     expect(crossPhoto.status()).toBe(404)
 
     // 2. M06.020: Booking limit enforcement & M11.008 catalog verification
-    const start = Math.ceil((Date.now() + 86_400_000) / 3_600_000) * 3_600_000
+    // Keep both test appointments within the same local Asia/Kolkata calendar day regardless of wall-clock UTC hour
+    const nowUtc = new Date()
+    const start = Date.UTC(nowUtc.getUTCFullYear(), nowUtc.getUTCMonth(), nowUtc.getUTCDate() + 1, 6, 0, 0)
     const firstAppt = await body<{ id: string }>(await post(owner.request, '/public/' + slug + '/booking/appointments', {
       branchId: 'main', serviceId: svc.id, staffId: staff.id, start, customerName: 'Synthetic First', guestKey: secret(), answers: [],
     }, key()), 201)
@@ -205,7 +207,7 @@ test('A/B/E/F: photos, staff limits, queue consolidation, notifications, assista
     await page.keyboard.press('Tab')
     expect(await page.evaluate(() => document.activeElement?.tagName)).toBeTruthy()
 
-    await page.getByRole('button', { name: 'Queue', exact: true }).click()
+    await page.getByRole('button', { name: 'Live queue', exact: true }).click()
     await page.getByText('Consolidate compatible lanes').click()
     await page.getByLabel('Source lane (will close)').selectOption(laneB.id)
     await page.getByLabel('Destination lane').selectOption(laneA.id)
@@ -247,7 +249,7 @@ test('A/B/E/F: photos, staff limits, queue consolidation, notifications, assista
     expect(xlsxBytes[1]).toBe(0x4b)
 
     // 6. Staff-assisted recovery (PUB-02) UI workflow
-    await page.getByRole('button', { name: 'Appointments', exact: true }).click()
+    await page.getByRole('button', { name: 'Calendar', exact: true }).click()
     await page.getByText('Staff-assisted guest credential recovery').click()
     await page.getByLabel('Visit ID').fill(firstAppt.id)
     await page.getByLabel('Verification note').fill('Verified photo ID at branch reception desk')
@@ -413,7 +415,7 @@ test('F: role-based accessibility workflow sweep across owner, administrator, re
     await administrator.page.goto('/workspace')
     await expect(administrator.page.getByRole('heading', { level: 1 }).first()).toBeVisible()
     await runAccessibilityChecks(administrator.page, 'Administrator workspace')
-    await administrator.page.getByRole('button', { name: 'Operations', exact: true }).click()
+    await administrator.page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('button', { name: 'Services', exact: true }).click()
     await runAccessibilityChecks(administrator.page, 'Administrator operations')
     await administrator.page.getByRole('button', { name: 'Finance', exact: true }).click()
     await runAccessibilityChecks(administrator.page, 'Administrator financial operator desk')
@@ -422,9 +424,9 @@ test('F: role-based accessibility workflow sweep across owner, administrator, re
     await receptionist.page.goto('/workspace')
     await expect(receptionist.page.getByRole('heading', { level: 1 }).first()).toBeVisible()
     await runAccessibilityChecks(receptionist.page, 'Receptionist workspace')
-    await receptionist.page.getByRole('button', { name: 'Appointments', exact: true }).click()
+    await receptionist.page.getByRole('button', { name: 'Calendar', exact: true }).click()
     await runAccessibilityChecks(receptionist.page, 'Receptionist appointments')
-    await receptionist.page.getByRole('button', { name: 'Queue', exact: true }).click()
+    await receptionist.page.getByRole('button', { name: 'Live queue', exact: true }).click()
     await runAccessibilityChecks(receptionist.page, 'Receptionist queue')
 
     // Staff member view

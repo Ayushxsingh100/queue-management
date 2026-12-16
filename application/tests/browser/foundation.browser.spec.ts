@@ -5,7 +5,7 @@ test('serves static HTML and hashed assets separately from API and protected SPA
   expect(landing?.status()).toBe(200)
   expect(landing?.headers()['x-content-type-options']).toBe('nosniff')
   expect(landing?.headers()['content-security-policy']).toContain("frame-ancestors 'none'")
-  await expect(page.getByRole('heading', { name: 'Workspace overview' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Good service begins with time.' })).toBeVisible()
   await expect(page.getByRole('status')).toHaveText('API reachable')
   const script = await page.locator('script[type=module]').first().getAttribute('src')
   expect(script).toMatch(/^\/assets\//)
@@ -18,7 +18,7 @@ test('serves static HTML and hashed assets separately from API and protected SPA
   expect(protectedPage?.status()).toBe(401)
   expect(protectedPage?.headers()['cache-control']).toContain('no-store')
   await page.goto('/about')
-  await expect(page.getByRole('heading', { name: 'About this workspace' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'About Samayvo', exact: true })).toBeVisible()
 })
 
 test('shipping Worker rejects synthetic fixture headers, cookie, and fixture-only routes', async ({ request }) => {
@@ -43,7 +43,7 @@ test('mobile shell stays within viewport, navigates by keyboard and applies them
   await page.keyboard.press('Enter')
   const dialog = page.getByRole('dialog', { name: 'Display preferences' })
   await expect(dialog).toBeVisible()
-  await expect(dialog.getByLabel('Workspace name')).toHaveValue('Queue workspace')
+  await expect(dialog.getByLabel('Workspace name')).toHaveValue('Samayvo Flow')
   await dialog.getByRole('radio', { name: 'Dark' }).check()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
   await page.keyboard.press('Escape')

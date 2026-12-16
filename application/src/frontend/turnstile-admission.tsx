@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Button } from './components'
+import { ShieldCheck } from 'lucide-react'
+import { Button, Message } from './components'
 import {
   cancelActiveChallenge,
   completeActiveChallenge,
@@ -148,21 +149,24 @@ export function TurnstileAdmissionHost() {
         handleCancel()
       }}
     >
-      <h2 id="turnstile-dialog-title" className="text-lg font-semibold">Security verification</h2>
-      <p id="turnstile-dialog-description" className="muted mt-2">
+      <div className="flex items-center gap-2">
+        <ShieldCheck size={20} aria-hidden="true" />
+        <h2 id="turnstile-dialog-title" className="text-lg font-semibold">Security verification</h2>
+      </div>
+      <p id="turnstile-dialog-description" className="muted mt-2 text-sm">
         {challenge ? `${actionDescriptions[challenge.action] ?? 'Action verification'} (${challenge.action}). Each verification check is single-use.` : ''}
       </p>
       <div className="mt-4">
-        {status === 'loading' && <p role="status">{detail}</p>}
-        {status === 'ready' && <p role="status" className="muted">{detail}</p>}
+        {status === 'loading' && <p role="status" className="text-sm">{detail}</p>}
+        {status === 'ready' && <p role="status" className="muted text-sm">{detail}</p>}
         {(status === 'expired' || status === 'error' || status === 'network-error') && (
-          <p role="alert" className="phase-feedback">{detail}</p>
+          <Message tone="danger">{detail}</Message>
         )}
         <div ref={containerRef} className="mt-4" data-turnstile-container={challenge?.action ?? ''} />
       </div>
-      <div className="phase-actions mt-5">
+      <div className="dialog-actions mt-5">
         {(status === 'expired' || status === 'error' || status === 'network-error') && (
-          <Button type="button" onClick={handleRetry}>Retry verification</Button>
+          <Button type="button" variant="primary" onClick={handleRetry}>Retry verification</Button>
         )}
         <Button type="button" onClick={handleCancel}>Cancel verification</Button>
       </div>

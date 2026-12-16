@@ -1,4 +1,4 @@
-# Queue platform engineering instructions
+# Samayvo Flow engineering instructions
 
 - Build and test on loopback using synthetic data and disposable databases.
 - Preserve tenant and branch isolation. Derive authority from current grants and recheck it at sensitive writes.

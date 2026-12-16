@@ -1,40 +1,55 @@
-# Queue Management
+# Samayvo Flow
 
-Queue Management combines scheduled appointments and walk-in visits in one queue for service businesses. It gives staff a workspace to manage daily operations and lets customers book, check in and follow their visit in a browser.
+A thoughtfully designed appointment scheduling, hybrid queue management and customer waiting experience platform.
 
-**Release status: hosted preparation baseline, evaluation disabled.** Local synthetic evaluation is available. The Phase 15A activation safeguards are pending independent review. Hosted evaluation, production deployment and regulated use require separate approval.
+**Company brand:** Samayvo (*Make time matter.*) · **Product:** Samayvo Flow (*Less waiting. Better service.*) · **Design philosophy:** Quiet Control · **Repository identifier:** `Ayushxsingh100/queue-management` (retained unchanged for existing schema, worker and package contracts).
 
-## Features
+**Release status: Accepted local release candidate — redesigned Samayvo Flow frontend, hosted evaluation disabled.**
 
-- Appointment availability by branch, service and staff, including bounded multi-session recurrence, conflict preview, individual staff daily booking limits, service calendars, staff leave approvals, delayed appointment notices, rescheduling, cancellation and waitlist recovery.
-- Hybrid queues with sequential tokens, check-in status, staff dispatch balancing, transfers, manual ordinal reordering, compatible staff reassignment, lane break windows, department grouping, configurable late rules, compatible lane consolidation preserving original tokens, service priorities and bounded private wait estimates.
-- Branded booking and branch-scoped `/book/:slug/b/:branch` pages, isolated `/embed/:slug` iframe widget, bounded staff and service photos (respecting public/private visibility), branded QR links and configurable public waiting displays.
-- Passkey-based business accounts, branch-scoped staff permissions, separate platform administration (search/pagination, onboarding progress, support resolution, announcement expiry, synthetic platform subscription invoicing and tenant integration policy oversight) and staff-assisted guest credential recovery with compromised-link revocation and restoration.
-- A deterministic booking assistant with typed English, Hindi and Hinglish input, category/description recommendations (non-medical), policy/contact Q&A, detail capture with pre-confirmation editing and explicit customer confirmation.
-- Local reporting (with `.csv`, native `.xlsx`, downloadable `.pdf`, cross-period retention and combined peak hours), customer preferences/alias spend reconciliation and timeline history, configurable in-app/synthetic notification and email templates, opt-in follow-ups, upcoming-turn alerts, local synthetic payment status notifications and a bounded unattended local scheduler.
+- Application remains **undeployed**. Hosted evaluation (`EVALUATION_ENABLED="false"` by default) requires separate maintainer approval.
+- Actual Cloudflare Access compatibility, genuine hosted Turnstile and WebAuthn behaviour, and hosted CPU/quota consumption remain to be verified under approved hosted testing.
+- Native desktop screen-reader testing (NVDA / Narrator / VoiceOver) remains outstanding; no formal accessibility certification is claimed.
+- Live payment processing, external SMS/WhatsApp/email delivery, statutory GST billing and unrestricted customer onboarding remain disabled.
+- Formal company incorporation and trademark clearance for Samayvo / Samayvo Flow remain pending.
+
+## Implemented Capabilities
+
+- **Official website & progressive workspace (`Quiet Control`):** Six-page editorial product site (`/`, `/product`, `/solutions`, `/about`, `/security`, `/get-started`) alongside a role-aware operational workspace (`Today` timeline with integrated desktop inspector and mobile bottom sheet, `Live queue`, `Calendar`, `Customers`, `Team`, `Services`, `Insights`, `Finance` and `Settings`), supporting Light and Dark appearances.
+- **Appointment availability & calendar (`v46`):** Branch-, service- and staff-scoped booking with progressive consumer steps (`Service & date` → `Time slot` → `Customer details` → `Review` → `Confirmed` / `Pending approval`), bounded recurrence, conflict preview, staff daily limits, leave handling, calendar Day/Week/List views and waitlist recovery.
+- **Hybrid queue dispatch & staff station:** Sequential tokens, check-in flows, fair hybrid dispatch balancing, transfers, compatible lane consolidation, manual reordering/reassignment, focused staff service-station view with next-eligible customer preview, configurable QR codes and full-screen dark waiting-room displays (token numbers only, zero customer PII).
+- **Identity, tenancy & synthetic evaluation safeguards:** WebAuthn passkeys, branch-scoped RBAC, isolated `/platform` administration (`PlatformDashboard` lazy split), staff-assisted guest credential recovery with compromised-link revocation/restoration (`LR-R01`), and dormant `wrangler.evaluation.jsonc` Turnstile/Cloudflare Access/activation-generation fencing.
+- **Deterministic booking assistant:** Typed English, Hindi and Hinglish booking support with non-medical service discovery, hours/price answers, pre-confirmation editing and explicit customer confirmation.
+- **Reporting & local synthetic finance:** CSV, native `.xlsx` and printable `.pdf` reports, CRM timelines, in-app/synthetic notification templates, immutable synthetic obligation/receipt/refund/invoice workflows and a bounded local job runner (`run-local-jobs.mjs`).
 
 ## Architecture
 
-The React and TypeScript interface is built with Vite. A Hono API on Cloudflare Workers uses D1-compatible SQLite migrations for transactional data. A Durable Object per queue lane sends WebSocket invalidations so clients can refresh authorised snapshots. Playwright exercises browser workflows using isolated local Workers and databases. The original feasibility prototype is in [`phase0-poc`](phase0-poc/README.md).
+- **Frontend:** React + TypeScript + Vite (`src/frontend/design/` tokens & primitives) with route-level code splitting:
+  - Official website entry chunk (`index-*.js`): `306.69 kB` (`95.75 kB` gzip)
+  - Lazy business workspace & customer portal chunk (`phase2-*.js`): `393.87 kB` (`97.43 kB` gzip)
+  - Lazy platform administration chunk (`platform-dashboard-*.js`): `24.92 kB` (`5.62 kB` gzip)
+  - Combined redesigned JS: **`198.80 kB` gzip** (compared against `167.76 kB` gzip for the prior single application bundle before adding the 6-page website, icon suite and redesigned screens — reducing initial website load bytes while expanding total multi-surface UI payload). Measured local Chromium load metrics do not represent hosted production performance.
+- **API, Data & Realtime:** Hono on Cloudflare Workers backed by 46 ordered D1/SQLite migrations (`application/migrations/`) and per-lane Durable Objects publishing signed cursor WebSocket invalidations. The original feasibility prototype lives in [`phase0-poc`](phase0-poc/README.md).
 
 | Path | Purpose |
 | --- | --- |
-| [`application/src`](application/src/) | Frontend, API, business workflows and Worker bindings |
-| [`application/migrations`](application/migrations/) | Ordered SQLite schema and constraints |
-| [`application/tests`](application/tests/) | Unit, native SQLite, integration and browser tests |
-| [`PRODUCT_REQUIREMENTS_ORIGINAL.md`](PRODUCT_REQUIREMENTS_ORIGINAL.md) | Authoritative product requirements |
+| [`application/src`](application/src/) | Frontend design system, website, workspace UI, Hono API, domain logic & Worker bindings |
+| [`application/migrations`](application/migrations/) | Ordered SQLite/D1 schema migrations (`0001`–`0046`) |
+| [`application/tests`](application/tests/) | Unit, native SQLite, migration, integration, browser, identity & UX regression suites |
+| [`PRODUCT_REQUIREMENTS_ORIGINAL.md`](PRODUCT_REQUIREMENTS_ORIGINAL.md) | Preserved 19-module product specification (`443` requirements) |
 
-## Screenshots
+## Preview Screenshots (Synthetic Data)
 
-Both views use synthetic data.
+Both views display synthetic local records only.
 
-![Waiting room display showing the token being served and the empty waiting list](docs/screenshots/waiting-display.png)
+![Samayvo Flow Today workspace with chronological timeline and integrated visit inspector](docs/screenshots/today-workspace.png)
 
-[View the mobile booking assistant](docs/screenshots/booking-assistant.png)
+![High-contrast dark waiting-room display showing token numbers without personal information](docs/screenshots/waiting-display.png)
 
-## Run locally
+[View synthetic mobile booking assistant preview](docs/screenshots/booking-assistant.png)
 
-Use Node.js 24.14.0 or a later 24.x release, npm, and a browser with passkey support. From the repository root, run:
+## Local Setup
+
+Requires **Node.js 24.14.0** (pinned in `.github/workflows/ci.yml` and `package.json`), npm and a Chromium/passkey-capable browser:
 
 ```sh
 cd application
@@ -42,34 +57,46 @@ npm ci
 node scripts/start-local.mjs
 ```
 
-Open [http://localhost:8791](http://localhost:8791). The script builds the UI, applies migrations to local SQLite state and starts the loopback server. Use a synthetic workspace and sample visits. Stop the server with `Ctrl+C` before running the standalone browser suite on the same port.
+Open [http://localhost:8791](http://localhost:8791). Stop the local dev server (`Ctrl+C`) before running isolated Playwright suites.
 
-## Testing
+## Verification & Testing
 
-Run these commands from `application`:
+From `application/`:
 
 ```sh
 npm ci
 npx playwright install chromium
 npm run typecheck
 npm run lint
+npm run build
+npm run build:worker
+npm run check:artifacts
 npm test
 npm run test:sqlite
 npm run test:migrations
-npm run build
-npm run test:identity
+npm run test:concurrency
 npm run test:integration
 npm run test:browser
+npm run test:identity
 ```
 
-To verify packaging locally, run `npm run build:worker` followed by `npm run check:artifacts`. The Worker build command uses Wrangler dry-run. The verified schema `v45` baseline (with Phase 14.1 invitation-only hosted evaluation hardening) recorded `169` passing automated cases: `157` application test cases (`58` unit including `HE-01`–`HE-06` invitation-only access, server-expiring gate sessions, Turnstile `siteverify`, bootstrap expiry and hosted-RP WebAuthn checks, `54` native SQLite including `LR-R01` linked credential-family triggers, `PP-R01` financial triggers, `PUB-04`/`M04.058`, `PUB-05` `SIGKILL` scheduler crash recovery, durable SQLite shard routing and quarantined `v45` evaluation restore, `4` Worker integration, `7` browser, and `34` isolated identity/evaluation Playwright cases including Workerd multi-isolate DO WebSocket limits, real Chromium explicit Turnstile widget/CSP flows, `LR-R01` bidirectional family revocation & WebSocket closure, `PP-R02` compromised-link recovery and `PP-R04` role-based accessibility) plus `12` passing `phase0-poc` cases (`8` unit, `4` end-to-end) and staged D1 migration verification (`0001`–`0045`).
+And from `phase0-poc/`:
 
-## Current limitations
+```sh
+npm ci
+npm test
+npm run build
+npm run test:e2e
+```
 
-Production identity, external payments, real customer messaging/email delivery, custom business subdomains and external CRM connectors remain disabled or deferred pending hosted review. The isolated evaluation template (`wrangler.evaluation.jsonc`) defaults to disabled (`EVALUATION_ENABLED="false"`, placeholder host/keys) and enforces invitation-only access, Turnstile verification, scoped document CSP (`evaluationSecurityHeaders`), single-business cap and `revoke-all` session/socket controls without claiming guaranteed global propagation timings (`<= 5s`) or global edge WAF rate-limiting without Cloudflare dashboard rules. Local unattended scheduling runs on synthetic businesses via explicit opt-in grants and bounded leases without hosted cron triggers. Hosted capacity and formal third-party accessibility certification remain unverified; role-based local accessibility checks cover synthetic workspace and customer workflows.
+Verified on local schema `v46` using Node.js `24.14.0`: **173 distinct documented suite cases** (`59` Vitest unit, `54` native SQLite, `4` Worker integration, `9` application browser, `35` isolated identity/evaluation Playwright cases including `samayvo-ux.spec.ts`, `8` Phase 0 unit and `4` Phase 0 browser cases), plus `4` additional repeated concurrency runs (`test:concurrency`, totaling `177` documented case executions) and staged migrations (`0001`–`0046`). Note that passing checks verify local synthetic behaviour and do not establish production security certification or hosted throughput.
 
-Public waiting estimates use bounded simulation and report unavailable when the lane lacks a usable aggregate range. Staff can set service priority in hybrid scheduling modes while appointment precedence and aging rules still apply. See the [architecture overview](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md) and [release limitations](docs/LIMITATIONS.md).
+## Security Boundaries & Limitations
 
-## Contributing and security
+Production identity, external payments, real SMS/WhatsApp/email delivery, statutory GST invoicing, unrestricted signup and automatic deployment remain intentionally disabled. Public wait estimates use bounded simulation, report unavailable when data is insufficient, and make no waiting-time guarantee. See [architecture overview](docs/ARCHITECTURE.md), [testing guide](docs/TESTING.md) and [release limitations](docs/LIMITATIONS.md).
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for local development and [SECURITY.md](SECURITY.md) for private reporting. This project's source uses the [MIT License](LICENSE). Third-party dependencies retain their own license terms.
+## Licence, Brand Rights & Contributing
+
+- Source code is licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 Ayush Kumar Singh`). Third-party packages retain their own licences.
+- Approved Samayvo / Samayvo Flow brand assets bundled for runtime use (`application/src/frontend/design/assets/` and `application/public/`) remain separate from third-party trademark registrations (clearance pending) and are included with maintainer authorisation solely for repository build and presentation.
+- See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for development conventions and private vulnerability reporting.

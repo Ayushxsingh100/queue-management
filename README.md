@@ -24,10 +24,10 @@ A thoughtfully designed appointment scheduling, hybrid queue management and cust
 ## Architecture
 
 - **Frontend:** React + TypeScript + Vite (`src/frontend/design/` tokens & primitives) with route-level code splitting:
-  - Official website entry chunk (`index-*.js`): `306.69 kB` (`95.75 kB` gzip)
+  - Official website entry chunk (`index-*.js`): `306.71 kB` (`95.77 kB` gzip)
   - Lazy business workspace & customer portal chunk (`phase2-*.js`): `393.87 kB` (`97.43 kB` gzip)
-  - Lazy platform administration chunk (`platform-dashboard-*.js`): `24.92 kB` (`5.62 kB` gzip)
-  - Combined redesigned JS: **`198.80 kB` gzip** (compared against `167.76 kB` gzip for the prior single application bundle before adding the 6-page website, icon suite and redesigned screens — reducing initial website load bytes while expanding total multi-surface UI payload). Measured local Chromium load metrics do not represent hosted production performance.
+  - Lazy platform administration chunk (`platform-dashboard-*.js`): `24.92 kB` (`5.63 kB` gzip)
+  - Combined redesigned JS: **`198.83 kB` gzip** (compared against `167.76 kB` gzip for the prior single application bundle before adding the 6-page website, icon suite and redesigned screens — reducing initial website load bytes while expanding total multi-surface UI payload). Measured local Chromium load metrics do not represent hosted production performance.
 - **API, Data & Realtime:** Hono on Cloudflare Workers backed by 46 ordered D1/SQLite migrations (`application/migrations/`) and per-lane Durable Objects publishing signed cursor WebSocket invalidations. The original feasibility prototype lives in [`phase0-poc`](phase0-poc/README.md).
 
 | Path | Purpose |

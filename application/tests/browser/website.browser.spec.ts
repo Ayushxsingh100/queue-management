@@ -27,8 +27,7 @@ test('renders all six Samayvo website pages with editorial hierarchy, loaded scr
 
   await page.getByRole('button', { name: /Switch to dark theme/i }).click()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
-  const darkSrc = await preview.getAttribute('src')
-  expect(darkSrc).not.toBe(lightSrc)
+  await expect(preview).not.toHaveAttribute('src', lightSrc ?? '')
 })
 
 test('website satisfies desktop, tablet, mobile and 320px reflow without overflow or inaccessible controls', async ({ page }) => {

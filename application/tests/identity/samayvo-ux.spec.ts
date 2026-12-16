@@ -24,10 +24,18 @@ test('Samayvo Flow UX: C1 shell, Today workspace, desktop inspector, mobile shee
       theme: 'classic',
     })).status()).toBe(204)
 
+    // Invite staff member & link staff profile BEFORE lane assignment
+    const invite = await body<{ code: string }>(await post(owner.request, base + '/invitations', { role: 'staff', branchId: 'main' }, { 'Idempotency-Key': crypto.randomUUID() }), 201)
+    expect((await post(staff.request, '/invitations/accept', { code: invite.code, confirmed: true })).status()).toBe(200)
+    const roster = await body<{ members: { userId: string; loginName: string }[] }>(await get(owner.request, base + '/roster'))
+    const staffUserRow = roster.members.find(m => m.loginName === staff.handle)
+    if (!staffUserRow) throw new Error('Staff member missing')
+
     const staffMember = await body<{ id: string }>(await post(owner.request, ops, {
-      kind: 'staff', name: 'Meera Kapoor', userId: null, active: true, designation: 'Lead Stylist',
+      kind: 'staff', name: 'Meera Kapoor', userId: staffUserRow.userId, active: true, designation: 'Lead Stylist',
       bio: '', skills: ['Cutting'], specialisations: ['Styling'], branchIds: ['main'],
     }))
+    await signin(staff)
     const service = await body<{ id: string }>(await post(owner.request, ops, {
       kind: 'service', name: 'Studio Haircut', description: 'Tailored cut', categoryId: null,
       mode: 'hybrid', durationMinutes: 30, beforeMinutes: 0, afterMinutes: 0, dailyLimit: null,
@@ -45,18 +53,6 @@ test('Samayvo Flow UX: C1 shell, Today workspace, desktop inspector, mobile shee
       operation: 'display', laneId: lane.id, version: 1, enabled: true,
       announcement: 'Welcome to Studio Desk', instructions: 'Please keep your token pass handy.',
     })).status()).toBe(200)
-
-    // Invite staff member & verify role-scoped workspace (no finance/settings admin tabs)
-    const invite = await body<{ code: string }>(await post(owner.request, base + '/invitations', { role: 'staff', branchId: 'main' }, { 'Idempotency-Key': crypto.randomUUID() }), 201)
-    expect((await post(staff.request, '/invitations/accept', { code: invite.code, confirmed: true })).status()).toBe(200)
-    const roster = await body<{ members: { userId: string; loginName: string }[] }>(await get(owner.request, base + '/roster'))
-    const staffUserRow = roster.members.find(m => m.loginName === staff.handle)
-    if (!staffUserRow) throw new Error('Staff member missing')
-    expect((await post(owner.request, ops, {
-      kind: 'staff', name: 'Meera Account Linked', userId: staffUserRow.userId, active: true,
-      designation: 'Stylist', bio: '', skills: [], specialisations: [], branchIds: ['main'],
-    })).status()).toBe(200)
-    await signin(staff)
 
     // Seed a walk-in visitor & upcoming appointment via API
     await post(owner.request, queue, {
@@ -114,13 +110,34 @@ test('Samayvo Flow UX: C1 shell, Today workspace, desktop inspector, mobile shee
     await nav.getByRole('button', { name: 'Calendar', exact: true }).click()
     await expect(page.getByRole('heading', { level: 1, name: 'Calendar' })).toBeVisible()
     await page.getByLabel('Appointment view').selectOption('day')
+    await expect(page.getByRole('region', { name: 'Calendar navigation' })).toBeVisible()
+    await expect(page.getByLabel('Daily schedule by time block')).toBeVisible()
     await expect(page.getByText('Neha Verma').first()).toBeVisible()
     await page.getByLabel('Appointment view').selectOption('week')
     await expect(page.getByLabel('Start date (seven days)')).toBeVisible()
-    await page.getByLabel('Appointment view').selectOption('list')
+    await expect(page.getByLabel('Weekly appointment grid')).toBeVisible()
+    await page.getByRole('button', { name: 'Accessible list view' }).click()
+    await expect(page.getByLabel('Appointment view')).toHaveValue('list')
+
+    // Measure separate local website vs authenticated workspace performance timings (UX-R06)
+    const sitePerfPage = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+    await sitePerfPage.goto('http://localhost:8793/')
+    await expect(sitePerfPage.getByRole('heading', { name: 'Good service begins with time.' })).toBeVisible()
+    const siteNavTiming = await sitePerfPage.evaluate(() => {
+      const navEntry = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
+      return navEntry ? { dcl: Math.round(navEntry.domContentLoadedEventEnd), load: Math.round(navEntry.loadEventEnd) } : null
+    })
+    expect(siteNavTiming).not.toBeNull()
+    await sitePerfPage.close()
 
     // 3. Appearance Light/Dark + 8 requested viewports + 320px reflow + 200% text scaling on Today
     await nav.getByRole('button', { name: 'Today', exact: true }).click()
+    const wsNavTiming = await page.evaluate(() => {
+      const navEntry = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
+      return navEntry ? { dcl: Math.round(navEntry.domContentLoadedEventEnd), load: Math.round(navEntry.loadEventEnd) } : null
+    })
+    expect(wsNavTiming).not.toBeNull()
+    console.log('UX-R06 timings (ms): ' + JSON.stringify({ siteNavTiming, wsNavTiming }))
     const viewports = [
       { width: 1920, height: 1080 },
       { width: 1440, height: 900 },
@@ -161,7 +178,7 @@ test('Samayvo Flow UX: C1 shell, Today workspace, desktop inspector, mobile shee
     await page.getByRole('button', { name: /Switch to light theme/i }).click()
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
 
-    // 4. Staff role workspace: restricted navigation + Staff station
+    // 4. Staff role workspace: restricted navigation + Staff station + Next eligible waiting visit
     await staff.page.goto('/workspace')
     const staffNav = staff.page.getByRole('navigation', { name: 'Workspace navigation' })
     await expect(staffNav.getByRole('button', { name: 'Live queue', exact: true })).toBeVisible()
@@ -169,12 +186,57 @@ test('Samayvo Flow UX: C1 shell, Today workspace, desktop inspector, mobile shee
     await expect(staffNav.getByRole('button', { name: 'Services', exact: true })).toHaveCount(0)
     await staffNav.getByRole('button', { name: 'Live queue', exact: true }).click()
     await expect(staff.page.getByRole('heading', { level: 1, name: 'Staff station' })).toBeVisible()
+    await expect(staff.page.getByText('Next eligible waiting visit')).toBeVisible()
 
-    // 5. Public waiting-room dark board hides PII
+    // 5. Progressive Disclosure Consumer Booking, Review Back-Nav Retention & Walk-In / QueuePass (no artificial progress bar)
+    const guestPage = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+    await guestPage.goto('http://localhost:8793/profile/' + slug)
+    const bookRegion = guestPage.getByRole('region', { name: 'Book an appointment' })
+    await bookRegion.getByLabel('Booking branch').selectOption('main')
+    await bookRegion.getByLabel('Booking service').selectOption(service.id)
+    const targetDay = new Date(chosen.start).toISOString().slice(0, 10)
+    await bookRegion.getByLabel(/Appointment date/).fill(targetDay)
+    await bookRegion.getByRole('button', { name: 'Show available times' }).click()
+    // Step 1 collapsed, Step 2 open, Step 3 customer details not yet disclosed
+    await expect(bookRegion.getByRole('button', { name: 'Change service or date' })).toBeVisible()
+    await expect(bookRegion.getByLabel('Customer name')).toHaveCount(0)
+    await bookRegion.locator('input[name="booking-time"]').last().check()
+    await expect(bookRegion.getByLabel('Customer name')).toBeVisible()
+    await bookRegion.getByLabel('Customer name').fill('Sanya Kulkarni')
+    await bookRegion.getByLabel('Booking notes (optional)').fill('Afternoon check')
+    await bookRegion.getByRole('button', { name: 'Review booking' }).click()
+    await expect(bookRegion.getByRole('heading', { name: 'Review appointment details' })).toBeVisible()
+    await expect(bookRegion.getByText('Sanya Kulkarni')).toBeVisible()
+    // Back to details preserves entered values
+    await bookRegion.getByRole('button', { name: 'Back to details' }).click()
+    await expect(bookRegion.getByLabel('Customer name')).toHaveValue('Sanya Kulkarni')
+    await expect(bookRegion.getByLabel('Booking notes (optional)')).toHaveValue('Afternoon check')
+    await bookRegion.getByRole('button', { name: 'Confirm booking' }).click()
+    await expect(bookRegion.getByText('Pending business approval')).toBeVisible()
+    await expect(bookRegion.getByRole('link', { name: 'Manage appointment' })).toBeVisible()
+
+    // Walk-in & QueuePass without fabricated % progress bar
+    const walkInRegion = guestPage.getByRole('region', { name: 'Join a walk-in queue' })
+    await walkInRegion.getByLabel('Walk-in service').selectOption(service.id)
+    await walkInRegion.getByLabel('Visitor name').fill('Devika Rao')
+    await walkInRegion.getByRole('button', { name: 'Join walk-in queue' }).click()
+    const passHref = await walkInRegion.getByRole('link', { name: 'Open private queue pass' }).getAttribute('href')
+    expect(passHref).toBeTruthy()
+    await guestPage.goto('http://localhost:8793' + passHref!)
+    await expect(guestPage.getByRole('region', { name: 'Your queue pass' })).toBeVisible()
+    await expect(guestPage.locator('progress')).toHaveCount(0)
+    await expect(guestPage.getByText('Last updated')).toBeVisible()
+    await guestPage.close()
+
+    // 6. Public waiting-room dark board hides PII across landscape and portrait
     const boardPage = await browser.newPage({ viewport: { width: 1920, height: 1080 } })
     await boardPage.goto('http://localhost:8793/waiting/' + slug + '/' + lane.id)
     await expect(boardPage.getByText('Welcome to Studio Desk')).toBeVisible()
     await expect(boardPage.getByText('Aarav Patel')).toHaveCount(0)
+    await expect(boardPage.locator('.waiting-display')).toBeVisible()
+    await boardPage.setViewportSize({ width: 1080, height: 1920 })
+    const portraitOverflow = await boardPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)
+    expect(portraitOverflow).toBe(false)
     await boardPage.close()
   } finally {
     await Promise.allSettled([owner.context.close(), staff.context.close()])

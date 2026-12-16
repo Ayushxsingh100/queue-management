@@ -116,8 +116,24 @@ function JoinForm({ path, lane, services, internal, onJoined, initialService }: 
   const [busy, setBusy] = useState(false)
   const [confirmation, setConfirmation] = useState<{ pass: Pass; guestKey: string }>()
   const attempt = useRef<{ input: string; guestKey: string; requestKey: string } | undefined>(undefined)
+  const confirmRef = useRef<HTMLDivElement>(null)
+  const feedbackRef = useRef<HTMLParagraphElement>(null)
   const offerings = offeringsForLane(services, lane)
   const selected = offerings.find(service => service.id === serviceId) ?? (offerings.length === 1 ? offerings[0] : undefined)
+
+  useEffect(() => {
+    if (confirmation) {
+      confirmRef.current?.focus({ preventScroll: true })
+      confirmRef.current?.scrollIntoView({ behavior: 'auto', block: 'center' })
+    }
+  }, [confirmation])
+
+  useEffect(() => {
+    if (feedback) {
+      feedbackRef.current?.focus({ preventScroll: true })
+      feedbackRef.current?.scrollIntoView({ behavior: 'auto', block: 'center' })
+    }
+  }, [feedback])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -139,7 +155,7 @@ function JoinForm({ path, lane, services, internal, onJoined, initialService }: 
   if (confirmation) {
     const { pass, guestKey } = confirmation
     return (
-      <div className="sv-message mt-3" data-tone="success" role="status">
+      <div ref={confirmRef} tabIndex={-1} className="sv-message mt-3" data-tone="success" role="status">
         <strong>Queue token issued</strong>
         <div>
           <p className="mt-1">
@@ -189,7 +205,7 @@ function JoinForm({ path, lane, services, internal, onJoined, initialService }: 
       {!internal && (
         <p className="muted text-sm">Joining the live queue issues a token number. Wait estimates update dynamically and are not guaranteed.</p>
       )}
-      {feedback && <p role="alert" className="queue-message">{feedback}</p>}
+      {feedback && <p ref={feedbackRef} tabIndex={-1} role="alert" className="queue-message">{feedback}</p>}
       <div>
         <Button variant="primary" type="submit" disabled={busy || !selected || !customerName.trim()}>
           {busy ? 'Registering…' : 'Join walk-in queue'}
@@ -691,41 +707,87 @@ function StaffStationHero({
   busy: boolean
   submit: (command: Command) => Promise<boolean>
 }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 15_000)
+    return () => window.clearInterval(timer)
+  }, [])
+
   const serving = entries.find(e => e.status === 'serving')
   const called = entries.find(e => e.status === 'called')
+  const nextWaiting = entries.find(e => e.status === 'waiting')
   const current = serving ?? called
+  const currentService = current ? data.services.find(s => s.id === current.serviceId)?.name ?? 'Service' : ''
+  const nextService = nextWaiting ? data.services.find(s => s.id === nextWaiting.serviceId)?.name ?? 'Service' : ''
+  const servedAt = serving?.servedAt ?? (serving ? data.events.find(ev => ev.entryId === serving.id && ev.status === 'serving')?.at : undefined)
 
   return (
-    <div className="sv-station-active" role="region" aria-label="Service station">
-      <div>
-        <Status tone={serving ? 'success' : called ? 'info' : 'neutral'}>
-          {serving ? 'In service' : called ? 'Called to station' : 'Ready for next assigned visit'}
-        </Status>
-        <h3 className="mt-2 text-lg font-semibold">
-          {current
-            ? `Token ${current.displayToken ?? current.token} · ${data.services.find(s => s.id === current.serviceId)?.name ?? 'Service'}`
-            : `No active visit on ${lane.name}`}
-        </h3>
-        {serving?.servedAt && (
-          <p className="muted text-sm mt-1">
-            Started at {new Date(serving.servedAt).toLocaleTimeString()} · {Math.max(1, Math.round((Date.now() - serving.servedAt) / 60_000))} min elapsed
-          </p>
-        )}
-      </div>
-      {current && lane.status === 'open' && (
-        <div className="queue-actions">
-          {current.status === 'called' && (
-            <Button variant="primary" disabled={busy} onClick={() => void submit({ operation: 'serve', laneId: lane.id, entryId: current.id, version: current.version })}>
-              Start service <ArrowRight size={16} aria-hidden="true" />
-            </Button>
+    <div className="sv-station-shell">
+      <div className="sv-station-active" role="region" aria-label="Service station">
+        <div className="grid gap-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <Status tone={serving ? 'success' : called ? 'info' : lane.status === 'open' ? 'neutral' : 'warning'}>
+              {serving ? 'In service' : called ? 'Called to station' : lane.status === 'open' ? 'Ready for next assigned visit' : `Station ${words(lane.status)}`}
+            </Status>
+            <span className="muted text-xs">{lane.name}</span>
+          </div>
+          <h3 className="text-xl font-semibold tracking-tight">
+            {current
+              ? `Token ${current.displayToken ?? current.token} · ${currentService}`
+              : `No active visit on ${lane.name}`}
+          </h3>
+          {serving && (
+            <p className="muted text-sm">
+              {servedAt ? (
+                <>
+                  Started at {new Date(servedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ·{' '}
+                  <strong>{Math.max(1, Math.round((now - servedAt) / 60_000))} min elapsed</strong>
+                </>
+              ) : (
+                'Active service session in progress at station.'
+              )}
+            </p>
           )}
-          {current.status === 'serving' && (
-            <Button variant="primary" disabled={busy} onClick={() => void submit({ operation: 'complete', laneId: lane.id, entryId: current.id, version: current.version })}>
-              Complete <ArrowRight size={16} aria-hidden="true" />
-            </Button>
+          {called && !serving && (
+            <p className="muted text-sm">
+              Visitor called to station · Start service when visitor arrives at the counter.
+            </p>
           )}
         </div>
-      )}
+        {current && lane.status === 'open' && (
+          <div className="queue-actions">
+            {current.status === 'called' && (
+              <Button variant="primary" disabled={busy} onClick={() => void submit({ operation: 'serve', laneId: lane.id, entryId: current.id, version: current.version })}>
+                Start service <ArrowRight size={16} aria-hidden="true" />
+              </Button>
+            )}
+            {current.status === 'serving' && (
+              <Button variant="primary" disabled={busy} onClick={() => void submit({ operation: 'complete', laneId: lane.id, entryId: current.id, version: current.version })}>
+                Complete <ArrowRight size={16} aria-hidden="true" />
+              </Button>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="sv-station-next" aria-label="Next eligible customer">
+        <div>
+          <p className="muted text-xs">Next eligible waiting visit</p>
+          {nextWaiting ? (
+            <p className="text-sm font-medium mt-0.5">
+              Token <span className="token-label">{nextWaiting.displayToken ?? nextWaiting.token}</span> · {nextService}
+              {nextWaiting.source === 'appointment' ? ' · Appointment check-in' : ' · Walk-in'}
+            </p>
+          ) : (
+            <p className="muted text-sm mt-0.5">No waiting visitors ahead on this lane.</p>
+          )}
+        </div>
+        {nextWaiting && !current && lane.status === 'open' && (
+          <Button type="button" size="compact" disabled={busy} onClick={() => void submit({ operation: 'call', laneId: lane.id, entryId: nextWaiting.id, version: nextWaiting.version })}>
+            Call Token {nextWaiting.displayToken ?? nextWaiting.token}
+          </Button>
+        )}
+      </div>
     </div>
   )
 }
@@ -1130,8 +1192,13 @@ export function QueuePass({ id }: { id: string }) {
   const [feedback, setFeedback] = useState('')
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number>()
   const path = '/guest/queue/' + encodeURIComponent(id)
   const { data: detail, error, loading, connection, refresh } = useQueueLive<GuestPass>(path, key, Boolean(key))
+
+  useEffect(() => {
+    if (detail) setLastUpdatedAt(Date.now())
+  }, [detail])
 
   useEffect(() => {
     function updateKey() {
@@ -1155,6 +1222,19 @@ export function QueuePass({ id }: { id: string }) {
     finally { setBusy(false) }
   }
 
+  const isRevoked = error instanceof ApiFailure && [401, 403, 404].includes(error.status)
+  const isStale = Boolean(!isRevoked && (error || connection === 'paused'))
+  const connTone: Tone = isRevoked ? 'danger' : isStale || connection === 'fallback' ? 'warning' : connection === 'live' ? 'success' : 'neutral'
+  const connLabel = isRevoked
+    ? 'Access revoked or expired'
+    : isStale
+      ? 'Stale snapshot'
+      : connection === 'live'
+        ? 'Live updates'
+        : connection === 'fallback'
+          ? 'Reconnecting'
+          : 'Connecting'
+
   return (
     <section className="panel queue-ui" aria-labelledby="queue-pass-heading">
       <div className="sv-section-head" style={{ marginBottom: 0 }}>
@@ -1162,11 +1242,7 @@ export function QueuePass({ id }: { id: string }) {
           <h1 id="queue-pass-heading" className="phase-title">Your queue pass</h1>
           {detail && <p className="muted mt-1">{[detail.businessName, detail.branchName, detail.serviceName].filter(Boolean).join(' · ')}</p>}
         </div>
-        {key && (
-          <Status tone={connection === 'live' ? 'success' : connection === 'fallback' ? 'warning' : 'neutral'}>
-            {connection === 'live' ? 'Live updates' : connection === 'fallback' ? 'Reconnecting' : connection}
-          </Status>
-        )}
+        {key && <Status tone={connTone}>{connLabel}</Status>}
       </div>
 
       {!key && <Message tone="warning">Open the complete private link from your queue confirmation.</Message>}
@@ -1189,19 +1265,10 @@ export function QueuePass({ id }: { id: string }) {
             <Message tone="warning">This queue is {words(detail.laneStatus)}.</Message>
           )}
           {detail.status === 'called' && (
-            <Message tone="info" title="Your turn">Your token has been called.</Message>
+            <Message tone="info" title="Your turn">Your token has been called. Please proceed to the counter.</Message>
           )}
           {detail.status === 'waiting' && detail.ahead != null && detail.ahead <= 1 && !['closed', 'paused'].includes(detail.laneStatus ?? '') && (
             <p role="status" className="sv-message" data-tone="info">Your turn is approaching.</p>
-          )}
-
-          {detail.totalWaiting != null && detail.position != null && detail.status === 'waiting' && (
-            <progress
-              className="sv-pass-progress"
-              value={Math.max(1, detail.totalWaiting - detail.position + 1)}
-              max={Math.max(1, detail.totalWaiting)}
-              aria-label="Queue progress"
-            />
           )}
 
           <dl className="sv-detail-list" style={{ marginInline: 0 }}>
@@ -1252,13 +1319,27 @@ export function QueuePass({ id }: { id: string }) {
                 </dd>
               </div>
             )}
+            {lastUpdatedAt != null && (
+              <div>
+                <dt>Last updated</dt>
+                <dd>{new Date(lastUpdatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</dd>
+              </div>
+            )}
           </dl>
 
           {detail.lateArrival && (
             <p role="status" className="queue-message">Checked in after appointment grace window; lane late-arrival rules apply.</p>
           )}
           {connection === 'fallback' && (
-            <p className="muted text-sm">Live connection interrupted. Queue status refreshes periodically.</p>
+            <Message tone="warning">Live connection interrupted. Queue status is refreshing periodically and may lag behind live calls.</Message>
+          )}
+          {connection === 'paused' && !isRevoked && (
+            <Message tone="warning">Automatic updates are paused while this tab is inactive or disconnected. Tap Refresh queue pass to sync.</Message>
+          )}
+          {detail.status === 'waiting' && (
+            <p className="muted text-xs">
+              Wait estimates depend on active service times and check-ins and are not a fixed countdown or guarantee.
+            </p>
           )}
 
           <div className="sv-actions">
@@ -1312,16 +1393,22 @@ function DisplayTokens({ title, tokens, empty, serving = false }: {
   title: string; tokens: number[]; empty: string; serving?: boolean
 }) {
   return (
-    <div className={`waiting-card${serving ? ' waiting-card--serving' : ''}`}>
-      <h2>{title}</h2>
+    <section
+      className={`waiting-stage ${serving ? 'waiting-stage--serving' : 'waiting-stage--upcoming'}`}
+      aria-label={title}
+    >
+      <div className="waiting-stage-head">
+        <h2>{title}</h2>
+        <span className="waiting-stage-count">{tokens.length} {tokens.length === 1 ? 'token' : 'tokens'}</span>
+      </div>
       {tokens.length > 0 ? (
         <ul className="waiting-tokens" aria-label={title}>
           {tokens.map(token => <li key={token}>{token}</li>)}
         </ul>
       ) : (
-        <p className="muted">{empty}</p>
+        <p className="waiting-empty">{empty}</p>
       )}
-    </div>
+    </section>
   )
 }
 
@@ -1337,55 +1424,79 @@ export function WaitingDisplay({ slug, laneId }: { slug: string; laneId: string 
     return () => window.clearInterval(timer)
   }, [])
 
+  const accentStyle = data?.branding?.accentColor ? { borderTop: `5px solid ${data.branding.accentColor}` } : undefined
+  const disconnected = Boolean(error) || connection === 'paused'
+
   return (
     <section
       className="queue-ui waiting-display"
       aria-labelledby="waiting-heading"
-      style={data?.branding?.accentColor ? { borderTop: `5px solid ${data.branding.accentColor}` } : undefined}
+      data-disconnected={disconnected ? 'true' : 'false'}
+      style={accentStyle}
     >
       <header className="waiting-heading">
         <div>
+          <p className="waiting-kicker">{data?.branchName || 'Waiting display'}</p>
           <h1 id="waiting-heading">{data?.branding?.headerLabel || data?.businessName || 'Waiting room'}</h1>
-          {data?.branchName && <p className="muted mt-1">{data.branchName}</p>}
         </div>
-        <div className="flex items-center gap-3">
+        <div className="waiting-meta">
           <span className="waiting-clock" aria-label="Current time">
-            <Clock3 size={18} style={{ display: 'inline', verticalAlign: 'text-bottom', marginRight: '.35rem' }} aria-hidden="true" />
+            <Clock3 size={20} style={{ display: 'inline', verticalAlign: 'text-bottom', marginRight: '.4rem' }} aria-hidden="true" />
             {clockText}
           </span>
           {data?.laneStatus && <p className="queue-state waiting-state">{words(data.laneStatus)}</p>}
         </div>
       </header>
 
-      {loading && <p role="status" className="muted mt-3">Loading waiting room…</p>}
-      {Boolean(error) && <p role="alert" className="queue-message mt-3">{queueError(error)}</p>}
-
-      {data && (
-        <div className="queue-form mt-4">
-          <p aria-live="polite" className="text-base">
-            {data.estimate && !error && connection === 'live'
-              ? `Estimated wait across current waiting visits: ${data.estimate.min}–${data.estimate.max} minutes.`
-              : 'An estimated wait range is currently unavailable.'}
+      <div className="waiting-body">
+        {loading && <p role="status" className="waiting-banner">Loading waiting room…</p>}
+        {Boolean(error) && (
+          <p role="alert" className="waiting-banner waiting-banner--error">
+            Display disconnected: {queueError(error)}
           </p>
-          <div className="waiting-grid" aria-live="polite">
-            <DisplayTokens title="Now serving" tokens={data.serving} empty="No token is being served." serving />
-            <DisplayTokens title="Waiting tokens" tokens={data.upcoming} empty="No tokens are waiting." />
-          </div>
-          {(data.announcement || data.instructions || data.delayMinutes != null) && (
-            <div className="waiting-message">
-              {data.announcement && <p><strong>{data.announcement}</strong></p>}
-              {data.delayMinutes != null && <p>Reported delay <strong>{data.delayMinutes} minutes</strong></p>}
-              {data.instructions && <p className="muted mt-1">{data.instructions}</p>}
-            </div>
-          )}
-        </div>
-      )}
+        )}
 
-      <div className="queue-actions mt-4">
-        <Button type="button" disabled={loading} onClick={refresh}>Refresh waiting display</Button>
-        {connection === 'fallback' && !error && <p className="muted">Reconnecting to live updates…</p>}
-        {connection === 'live' && !error && <p className="muted text-sm">Live display connected</p>}
+        {data && (
+          <div className="waiting-main">
+            <div className="waiting-grid" aria-live="polite">
+              <DisplayTokens title="Now serving" tokens={data.serving} empty="No token is being served." serving />
+              <DisplayTokens title="Waiting tokens" tokens={data.upcoming} empty="No tokens are waiting." />
+            </div>
+
+            {(data.announcement || data.instructions || data.delayMinutes != null || data.estimate) && (
+              <div className="waiting-footer-strip">
+                <p aria-live="polite" className="waiting-estimate">
+                  {data.estimate && !error && connection === 'live'
+                    ? `Estimated wait across current waiting visits: ${data.estimate.min}–${data.estimate.max} minutes.`
+                    : 'An estimated wait range is currently unavailable.'}
+                </p>
+                {(data.announcement || data.instructions || data.delayMinutes != null) && (
+                  <div className="waiting-message">
+                    {data.announcement && <p><strong>{data.announcement}</strong></p>}
+                    {data.delayMinutes != null && <p>Reported delay <strong>{data.delayMinutes} minutes</strong></p>}
+                    {data.instructions && <p className="muted mt-1">{data.instructions}</p>}
+                  </div>
+                )}
+              </div>
+            )}
+            {!data.announcement && !data.instructions && data.delayMinutes == null && !data.estimate && (
+              <p aria-live="polite" className="waiting-estimate muted">
+                An estimated wait range is currently unavailable.
+              </p>
+            )}
+          </div>
+        )}
       </div>
+
+      <footer className="waiting-footer">
+        <div className="queue-actions">
+          <Button type="button" disabled={loading} onClick={refresh}>Refresh waiting display</Button>
+          {connection === 'fallback' && !error && <p className="muted">Reconnecting to live updates…</p>}
+          {connection === 'paused' && !error && <p className="muted">Display paused — tap Refresh waiting display to resume</p>}
+          {connection === 'live' && !error && <p className="muted text-sm">Live display connected</p>}
+        </div>
+        <p className="waiting-privacy muted text-xs">Token numbers only · Please approach the service counter when your token appears</p>
+      </footer>
     </section>
   )
 }

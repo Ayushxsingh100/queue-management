@@ -19,11 +19,11 @@ import {
   Wallet,
   X,
 } from 'lucide-react'
-import { useEffect, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react'
 import { Appointments, BookingForm, GuestAppointment, WaitlistPass } from './appointment'
 import { BookingWidget } from './booking-widget'
 import { CommunicationsDesk } from './communications'
-import { AppearanceButton, Button, Input, Message, ProductMark } from './components'
+import { AppearanceButton, Button, Input, Message, ProductMark, SkeletonRows } from './components'
 import { CustomerScreen, OperationsReport } from './customer-ops'
 import { useAppearance } from './design/theme'
 import { EvaluationGateScreen } from './evaluation-gate'
@@ -32,8 +32,9 @@ import './finance.css'
 import { GuestExchange } from './guest-exchange'
 import { call, describeError, signInWithPasskey, write } from './identity-client'
 import { Operations } from './operations'
-import { PlatformDashboard } from './platform-dashboard'
 import { QueueDashboard, QueuePass, WaitingDisplay, WalkIn } from './queue-ui'
+
+const PlatformDashboard = lazy(() => import('./platform-dashboard').then(m => ({ default: m.PlatformDashboard })))
 import { TodayWorkspace } from './today-workspace'
 import { TurnstileAdmissionHost } from './turnstile-admission'
 import { getRuntimeCapabilities, type RuntimeCapabilities } from './turnstile-client'
@@ -849,7 +850,11 @@ export function PhaseTwo({ brand }: { brand: string }) {
               </Message>
             )
           ) : path.startsWith('/auth') ? <AuthScreen /> :
-            path === '/platform' ? <PlatformDashboard /> : null
+            path === '/platform' ? (
+              <Suspense fallback={<SkeletonRows rows={5} />}>
+                <PlatformDashboard />
+              </Suspense>
+            ) : null
         )}
       </main>
 

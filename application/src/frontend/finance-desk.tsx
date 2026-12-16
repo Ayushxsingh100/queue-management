@@ -448,10 +448,15 @@ export function FinanceDesk({ business, branch, capabilities }: { business: stri
                     {view.obligations.map(o => (
                       <li key={o.id}>
                         <div>
-                          <strong>{o.customerName}</strong> · {o.description}
+                          <strong>{o.customerName}</strong>
+                          <p className="muted text-sm">{o.description} · Original {inr(o.originalMinor)} · Settled {inr(o.settledMinor)}</p>
                         </div>
-                        <Button size="compact" onClick={() => { setView(undefined); setVisit(o.id) }}>
-                          {o.customerName} · {o.description} · {inr(o.outstandingMinor)} outstanding
+                        <Button
+                          size="compact"
+                          aria-label={`Inspect obligation for ${o.customerName} (${o.description})`}
+                          onClick={() => { setView(undefined); setVisit(o.id) }}
+                        >
+                          {inr(o.outstandingMinor)} outstanding · Inspect
                         </Button>
                       </li>
                     ))}

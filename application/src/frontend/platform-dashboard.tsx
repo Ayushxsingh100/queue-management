@@ -121,10 +121,22 @@ export function PlatformDashboard() {
       {view && caps?.mode === 'evaluation' && <EvaluationInvitationsPanel />}
 
       {view && (
-        <fieldset disabled={busy} className="finance-fieldset finance-stack">
-          <section className="panel grid gap-4">
-            <div className="sv-section-head" style={{ marginBottom: 0 }}>
-              <h2 className="phase-section-heading">Usage and admission</h2>
+        <>
+          <nav aria-label="Platform administration sections" className="sv-segments">
+            <a className="sv-button sv-button--compact sv-button--secondary" href="#platform-usage">Usage &amp; admission</a>
+            <a className="sv-button sv-button--compact sv-button--secondary" href="#platform-businesses">Businesses</a>
+            <a className="sv-button sv-button--compact sv-button--secondary" href="#platform-plans">Commercial plans</a>
+            <a className="sv-button sv-button--compact sv-button--secondary" href="#platform-requests">Plan requests</a>
+            <a className="sv-button sv-button--compact sv-button--secondary" href="#platform-invoices">Billing &amp; invoices</a>
+            {view.messagingUsage && <a className="sv-button sv-button--compact sv-button--secondary" href="#platform-messaging">Messaging</a>}
+            {view.integrations && <a className="sv-button sv-button--compact sv-button--secondary" href="#platform-integrations">Integrations</a>}
+            <a className="sv-button sv-button--compact sv-button--secondary" href="#platform-announcements">Announcements &amp; support</a>
+            <a className="sv-button sv-button--compact sv-button--secondary" href="#platform-audit">Audit log</a>
+          </nav>
+          <fieldset disabled={busy} className="finance-fieldset finance-stack">
+            <section id="platform-usage" className="panel grid gap-4">
+              <div className="sv-section-head" style={{ marginBottom: 0 }}>
+                <h2 className="phase-section-heading">Usage and admission</h2>
               <Status tone={view.policy?.open === 1 ? 'success' : 'warning'}>
                 {view.policy?.open === 1 ? 'Onboarding open' : 'Onboarding paused'}
               </Status>
@@ -150,7 +162,7 @@ export function PlatformDashboard() {
             </form>
           </section>
 
-          <section className="panel grid gap-4">
+          <section id="platform-businesses" className="panel grid gap-4">
             <div className="sv-section-head" style={{ marginBottom: 0 }}>
               <div>
                 <h2 className="phase-section-heading">Registered businesses</h2>
@@ -216,7 +228,7 @@ export function PlatformDashboard() {
             </div>
           </section>
 
-          <section className="panel grid gap-4">
+          <section id="platform-plans" className="panel grid gap-4">
             <h2 className="phase-section-heading">Commercial plan administration</h2>
             <details>
               <summary>Create a local draft plan</summary>
@@ -260,7 +272,7 @@ export function PlatformDashboard() {
             ))}
           </section>
 
-          <section className="panel grid gap-4">
+          <section id="platform-requests" className="panel grid gap-4">
             <h2 className="phase-section-heading">Business plan requests</h2>
             {!view.requests.length && <p className="muted">No plan requests.</p>}
             {view.requests.map(request => (
@@ -297,7 +309,7 @@ export function PlatformDashboard() {
             ))}
           </section>
 
-          <section className="panel grid gap-4">
+          <section id="platform-invoices" className="panel grid gap-4">
             <div className="sv-section-head" style={{ marginBottom: 0 }}>
               <div>
                 <h2 className="phase-section-heading">Platform subscription invoices and payments (synthetic)</h2>
@@ -425,7 +437,7 @@ export function PlatformDashboard() {
           </section>
 
           {view.messagingUsage && (
-            <section className="panel grid gap-2">
+            <section id="platform-messaging" className="panel grid gap-2">
               <h2 className="phase-section-heading">Messaging usage monitoring</h2>
               <p className="text-sm">
                 Local events: {view.messagingUsage.localEventsTotal} · pending {view.messagingUsage.pending} · recorded in-app {view.messagingUsage.recorded} · suppressed {view.messagingUsage.suppressed} · stale {view.messagingUsage.stale} · failed {view.messagingUsage.failed} · retries {view.messagingUsage.retriedAttempts} · fanout pending {view.messagingUsage.fanoutPending}
@@ -435,7 +447,7 @@ export function PlatformDashboard() {
           )}
 
           {view.integrations && (
-            <section className="panel grid gap-3">
+            <section id="platform-integrations" className="panel grid gap-3">
               <h2 className="phase-section-heading">Tenant integration configuration oversight</h2>
               {view.integrations.map(row => (
                 <article key={row.businessId} className="finance-stack">
@@ -468,7 +480,7 @@ export function PlatformDashboard() {
             </section>
           )}
 
-          <section className="panel grid gap-4">
+          <section id="platform-announcements" className="panel grid gap-4">
             <h2 className="phase-section-heading">Announcements and support</h2>
             <form className="finance-form" onSubmit={event => form(event, f => ({ action: 'announce', message: f.get('message'), reason: f.get('reason') }))}>
               <div className="sv-form-grid">
@@ -478,7 +490,7 @@ export function PlatformDashboard() {
               <Button type="submit" variant="primary">Save announcement</Button>
             </form>
             {view.notices.length > 0 && (
-              <ul>
+              <ul className="phase-rows">
                 {view.notices.map(item => (
                   <li key={item.id}>
                     <span>{item.message}</span>
@@ -492,10 +504,13 @@ export function PlatformDashboard() {
               </ul>
             )}
             {view.support.length > 0 && (
-              <ul>
+              <ul className="phase-rows">
                 {view.support.map(item => (
                   <li key={item.id}>
-                    <span>{item.business_id} · {item.category} · {item.status}{item.resolutionNote ? ` (${item.resolutionNote})` : ''}</span>
+                    <div>
+                      <strong>{item.category}</strong> · <Status tone={item.status === 'open' ? 'warning' : 'neutral'}>{item.status}</Status>
+                      <p className="muted text-xs mt-1">{item.business_id}{item.resolutionNote ? ` · ${item.resolutionNote}` : ''}</p>
+                    </div>
                     {item.status === 'open' && (
                       <form className="finance-form" onSubmit={event => form(event, f => ({ action: 'close-support', business: item.business_id, ticket: item.id, reason: f.get('reason') }))}>
                         <Input id={'close-sup-' + item.id} name="reason" label="Support resolution note" required minLength={3} />
@@ -508,15 +523,26 @@ export function PlatformDashboard() {
             )}
           </section>
 
-          <section className="panel grid gap-3">
+          <section id="platform-audit" className="panel grid gap-3">
             <h2 className="phase-section-heading">Platform audit</h2>
-            <ul>
-              {view.audit.map(item => (
-                <li key={item.id}>{new Date(item.at).toLocaleString()} · <strong>{item.action}</strong> · {item.reason}</li>
-              ))}
-            </ul>
+            {view.audit.length === 0 ? (
+              <p className="muted text-sm">No platform audit entries recorded yet.</p>
+            ) : (
+              <ul className="phase-rows">
+                {view.audit.map(item => (
+                  <li key={item.id}>
+                    <div>
+                      <strong>{item.action}</strong>
+                      <p className="muted text-sm">{item.reason}</p>
+                    </div>
+                    <time className="muted text-xs" dateTime={new Date(item.at).toISOString()}>{new Date(item.at).toLocaleString()}</time>
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
         </fieldset>
+        </>
       )}
     </div>
   )

@@ -132,8 +132,18 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
   const [seriesId, setSeriesId] = useState('')
   const [waitlistLink, setWaitlistLink] = useState('')
   const [repeatMode, setRepeatMode] = useState('')
-  const [assistantDetails, setAssistantDetails] = useState<{ customerName?: string; contact?: string; notes?: string }>({})
+  const [repeatCount, setRepeatCount] = useState('2')
+  const [customDates, setCustomDates] = useState('')
+  const [confirmSeries, setConfirmSeries] = useState(false)
+  const [customerName, setCustomerName] = useState('')
+  const [contact, setContact] = useState('')
+  const [notes, setNotes] = useState('')
+  const [answers, setAnswers] = useState<string[]>([])
+  const [editingStep1, setEditingStep1] = useState(false)
+  const [reviewing, setReviewing] = useState(false)
   const pending = useRef<{ fingerprint: string; key: string; guestKey?: string }>(undefined)
+  const confirmationRef = useRef<HTMLDivElement>(null)
+  const statusRef = useRef<HTMLParagraphElement>(null)
   const branch = catalog?.branches.find(item => item.id === branchId)
   const services = catalog?.services.filter(item => item.branchIds.includes(branchId)) ?? []
   const service = services.find(item => item.id === serviceId)
@@ -164,8 +174,23 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
     return () => controller.abort()
   }, [endpoint, guest, initialBranch, initialService])
 
+  useEffect(() => {
+    if (confirmation) {
+      confirmationRef.current?.focus({ preventScroll: true })
+      confirmationRef.current?.scrollIntoView({ behavior: 'auto', block: 'center' })
+    }
+  }, [confirmation])
+
+  useEffect(() => {
+    if (status) {
+      statusRef.current?.focus({ preventScroll: true })
+      statusRef.current?.scrollIntoView({ behavior: 'auto', block: 'center' })
+    }
+  }, [status])
+
   function resetSlots() {
     setSlots(undefined); setSelected(''); setStatus('')
+    setEditingStep1(false); setReviewing(false)
   }
 
   async function check(event: FormEvent<HTMLFormElement>) {
@@ -180,11 +205,9 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
     const parsed = Date.parse(selection.date + 'T00:00:00Z')
     if (!Number.isFinite(parsed)) return
     setBranch(selection.branchId); setService(selection.serviceId); setStaff(selection.staffId); setDate(selection.date)
-    setAssistantDetails({
-      customerName: selection.customerName,
-      contact: selection.contact,
-      notes: selection.notes,
-    })
+    if (selection.customerName) setCustomerName(selection.customerName)
+    if (selection.contact) setContact(selection.contact)
+    if (selection.notes) setNotes(selection.notes)
     setBusy(true); resetSlots(); setConfirmation(undefined)
     const query = new URLSearchParams({
       branchId: selection.branchId, serviceId: selection.serviceId, from: String(localDayBoundary(selection.date, b.timeZone)),
@@ -200,6 +223,8 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
           timePreferenceDistance(bSlot.start, b.timeZone, preference))
       }
       setSlots(available)
+      setEditingStep1(false)
+      setReviewing(false)
     } catch (error) { setStatus(bookingError(error)) }
     finally { setBusy(false) }
   }
@@ -207,17 +232,21 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!selectedSlot || !service || !branch || busy) return
-    const data = new FormData(event.currentTarget)
-    const repeat = String(data.get('repeat') ?? '')
-    const customDatesRaw = String(data.get('custom-dates') ?? '').trim()
     const payload = {
       branchId, serviceId, staffId: selectedSlot.staffId, start: selectedSlot.start,
-      customerName: String(data.get('customerName') ?? '').trim(),
-      contact: String(data.get('contact') ?? '').trim(),
-      notes: String(data.get('notes') ?? '').trim(),
-      answers: service.questions.map((_, index) => String(data.get('answer-' + index) ?? '').trim()),
+      customerName: customerName.trim(),
+      contact: contact.trim(),
+      notes: notes.trim(),
+      answers: service.questions.map((_, index) => (answers[index] ?? '').trim()),
     }
-    const fingerprint = JSON.stringify([payload, repeat, data.get('count'), customDatesRaw])
+    if (!payload.customerName) {
+      setReviewing(false)
+      setStatus('Enter your name to complete this booking.')
+      return
+    }
+    const repeat = repeatMode
+    const customDatesRaw = customDates.trim()
+    const fingerprint = JSON.stringify([payload, repeat, repeatCount, customDatesRaw])
     if (pending.current?.fingerprint !== fingerprint) {
       pending.current = { fingerprint, key: crypto.randomUUID(), guestKey: randomKey() }
     }
@@ -238,7 +267,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
         }
         const seriesPayload = {
           ...payload, rule: repeat,
-          ...(customStarts ? { dates: customStarts, count: customStarts.length } : { count: Number(data.get('count')) }),
+          ...(customStarts ? { dates: customStarts, count: customStarts.length } : { count: Number(repeatCount) || 2 }),
           guestKey: submission.guestKey,
         }
         const preview = await write<{ occurrences: { available: boolean }[] }>(seriesPath, { ...seriesPayload, preview: true })
@@ -246,7 +275,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
           setStatus('Conflicting occurrence numbers: ' + preview.occurrences.flatMap((item, index) => item.available ? [] : [index + 1]).join(', ') + '. Choose another start or book sessions individually.')
           return
         }
-        if (data.get('confirm-series') !== 'on') { setStatus('All occurrences are available. Select the series confirmation and submit to reserve them.'); return }
+        if (!confirmSeries) { setStatus('All occurrences are available. Select the series confirmation and submit to reserve them.'); return }
         const created = await write<{ series?: { id: string }; created: boolean }>(seriesPath, seriesPayload, 'POST', { 'Idempotency-Key': submission.key })
         if (!created.series) { setStatus('An occurrence changed. No appointments in the series were created.'); return }
         setSeriesId(created.series.id)
@@ -274,7 +303,11 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
       setStatus(bookingError(error))
       if (error instanceof ApiFailure && error.status < 500) {
         pending.current = undefined
-        if (error.status === 409) { setSelected(''); setSlots(undefined) }
+        if (error.status === 409) {
+          setSelected('')
+          setSlots(undefined)
+          setReviewing(false)
+        }
       }
     } finally { setBusy(false) }
   }
@@ -308,7 +341,12 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
     finally { setBusy(false) }
   }
 
-  const currentStep = confirmation ? 4 : selectedSlot ? 3 : slots ? 2 : 1
+  const hasAvailableSlots = Boolean(slots && slots.length > 0)
+  const step1Expanded = !hasAvailableSlots || editingStep1
+  const step3Active = !step1Expanded && Boolean(selectedSlot) && !reviewing
+  const step4Active = !step1Expanded && Boolean(selectedSlot) && reviewing
+  const currentStep = confirmation ? 5 : step4Active ? 4 : step3Active ? 3 : !step1Expanded ? 2 : 1
+  const slotStaffName = selectedSlot ? (staff.find(item => item.id === selectedSlot.staffId)?.name ?? 'Available staff member') : ''
 
   return (
     <section className="panel grid gap-4" aria-labelledby={guest ? 'guest-booking-heading' : 'staff-booking-heading'}>
@@ -317,7 +355,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
           <h2 className="booking-heading" id={guest ? 'guest-booking-heading' : 'staff-booking-heading'}>
             {guest ? 'Book an appointment' : 'Create an appointment'}
           </h2>
-          {guest && <p className="muted text-sm">Select your branch, service, and an available time slot.</p>}
+          {guest && <p className="muted text-sm">Follow each step to select a service, time, and review before confirming.</p>}
         </div>
       </div>
 
@@ -326,12 +364,15 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
           <span className="sv-booking-step" data-done={currentStep > 1} data-active={currentStep === 1}>1. Service &amp; date</span>
           <span className="sv-booking-step" data-done={currentStep > 2} data-active={currentStep === 2}>2. Time slot</span>
           <span className="sv-booking-step" data-done={currentStep > 3} data-active={currentStep === 3}>3. Your details</span>
-          <span className="sv-booking-step" data-done={currentStep === 4} data-active={currentStep === 4}>4. Confirmed</span>
+          <span className="sv-booking-step" data-done={currentStep > 4} data-active={currentStep === 4}>4. Review</span>
+          <span className="sv-booking-step" data-done={currentStep === 5 && confirmation?.status !== 'pending'} data-active={currentStep === 5}>
+            5. {confirmation?.status === 'pending' ? 'Pending approval' : 'Confirmed'}
+          </span>
         </div>
       )}
 
       {!catalog && !status && <SkeletonRows rows={3} />}
-      {status && <p role="alert" className="booking-notice">{status}</p>}
+      {status && <p ref={statusRef} tabIndex={-1} role="alert" className="booking-notice">{status}</p>}
       {seriesId && (
         <div className="booking-notice">
           <p>Recurring series created.</p>
@@ -343,22 +384,58 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
           <a className="text-link" href={waitlistLink}>Open private waitlist</a>
         </p>
       )}
-      {confirmation && (
-        <div className="sv-message" data-tone="success" role="status">
-          <strong>{confirmation.status === 'pending' ? 'Appointment requested. The business will confirm it.' : 'Appointment saved.'}</strong>
-          <div>
-            {confirmation.summary && <p className="mt-1">{confirmation.summary}</p>}
-            {confirmation.key && (
-              <div className="mt-3 booking-secret">
-                <a className="sv-button sv-button--primary" href={guestHref(confirmation.id, confirmation.key)}>
-                  Manage appointment <ArrowRight size={16} aria-hidden="true" />
-                </a>
-                <p className="muted mt-2 text-sm">Save this private link to view, check in, download a calendar file, or reschedule later.</p>
+      {confirmation && (() => {
+        const isPending = confirmation.status === 'pending'
+        return (
+          <div
+            ref={confirmationRef}
+            tabIndex={-1}
+            className="sv-message sv-booking-outcome"
+            data-tone={isPending ? 'warning' : 'success'}
+            role="status"
+          >
+            <div className="grid gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Status tone={isPending ? 'warning' : 'success'}>
+                  {isPending ? 'Pending business approval' : 'Confirmed'}
+                </Status>
+                <strong>{isPending ? 'Appointment requested. The business will confirm it.' : 'Appointment saved.'}</strong>
               </div>
-            )}
+              {confirmation.summary && <p className="text-sm">{confirmation.summary}</p>}
+              <p className="muted text-xs">
+                {isPending
+                  ? 'Your request is awaiting staff approval. No appointment slot is finalised until approved.'
+                  : 'Keep your private link safe to view details, check in, export a calendar file, or reschedule.'}
+              </p>
+              <div className="sv-actions mt-1">
+                {confirmation.key && (
+                  <a className="sv-button sv-button--primary" href={guestHref(confirmation.id, confirmation.key)}>
+                    Manage appointment <ArrowRight size={16} aria-hidden="true" />
+                  </a>
+                )}
+                <Button
+                  type="button"
+                  onClick={() => {
+                    setConfirmation(undefined)
+                    resetSlots()
+                    setEditingStep1(true)
+                    setCustomerName('')
+                    setContact('')
+                    setNotes('')
+                    setAnswers([])
+                    setRepeatMode('')
+                    setRepeatCount('2')
+                    setCustomDates('')
+                    setConfirmSeries(false)
+                  }}
+                >
+                  Book another appointment
+                </Button>
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        )
+      })()}
 
       {catalog && catalog.operatingStatus === 'temporarily-closed' && (
         <Message tone="warning">This business is temporarily paused for new online bookings.</Message>
@@ -378,7 +455,21 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
         />
       )}
 
-      {catalog && catalog.branches.length > 0 && catalog.services.length > 0 && (
+      {!confirmation && catalog && catalog.branches.length > 0 && catalog.services.length > 0 && !step1Expanded && branch && service && (
+        <div className="sv-selection-strip">
+          <div>
+            <span className="muted text-xs">Step 1 · Service &amp; date</span>
+            <p className="text-sm font-medium mt-0.5">
+              {service.name} · {branch.name} · {date}{selectedStaff ? ` · ${selectedStaff.name}` : ''}
+            </p>
+          </div>
+          <Button type="button" size="compact" disabled={busy} onClick={() => { setEditingStep1(true); setReviewing(false) }}>
+            Change service or date
+          </Button>
+        </div>
+      )}
+
+      {!confirmation && catalog && catalog.branches.length > 0 && catalog.services.length > 0 && step1Expanded && (
         <form className="booking-form" onSubmit={event => void check(event)}>
           <fieldset disabled={busy} className="booking-grid">
             <Field label="Booking branch">
@@ -451,9 +542,11 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
         </form>
       )}
 
-      {slots && slots.length === 0 && <p role="status" className="muted">No appointments are available for this date and selection.</p>}
+      {!confirmation && slots && slots.length === 0 && (
+        <p role="status" className="muted">No appointments are available for this date and selection.</p>
+      )}
 
-      {guest && branch && service && !waitlistLink && (
+      {!confirmation && guest && branch && service && !waitlistLink && (
         <details>
           <summary>Join the waitlist for this service</summary>
           <form className="booking-form mt-2" onSubmit={event => void joinWaitlist(event)}>
@@ -466,47 +559,85 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
         </details>
       )}
 
-      {branch && service && slots && slots.length > 0 && (
-        <form className="booking-form" onSubmit={event => void submit(event)} key={branchId + serviceId + date}>
-          <fieldset disabled={busy}>
-            <legend className="booking-subhead">Available times</legend>
-            <div className="sv-slot-grid">
-              {slots.map(slot => (
-                <label className="booking-slot" key={slotKey(slot)}>
-                  <input
-                    type="radio"
-                    name="booking-time"
-                    value={slotKey(slot)}
-                    required
-                    checked={selected === slotKey(slot)}
-                    onChange={event => setSelected(event.target.value)}
-                  />
-                  <span>{formattedDate(slot.start, branch.timeZone)} · {staff.find(item => item.id === slot.staffId)?.name ?? 'Available staff member'}</span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
+      {!confirmation && !step1Expanded && branch && service && slots && slots.length > 0 && (
+        <form className="booking-form" onSubmit={event => void submit(event)}>
+          {!reviewing && (
+            <fieldset disabled={busy}>
+              <legend className="booking-subhead">Available times ({branch.timeZone})</legend>
+              <p className="muted text-xs mb-2">Choose an opening to continue to your details.</p>
+              <div className="sv-slot-grid">
+                {slots.map(slot => (
+                  <label className="booking-slot" key={slotKey(slot)}>
+                    <input
+                      type="radio"
+                      name="booking-time"
+                      value={slotKey(slot)}
+                      required
+                      checked={selected === slotKey(slot)}
+                      onChange={event => { setSelected(event.target.value); setReviewing(false) }}
+                    />
+                    <span>{formattedDate(slot.start, branch.timeZone)} · {staff.find(item => item.id === slot.staffId)?.name ?? 'Available staff member'}</span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          )}
 
-          {selectedSlot && (
-            <div className="booking-grid" key={JSON.stringify(assistantDetails)}>
+          {step3Active && selectedSlot && (
+            <div className="booking-grid">
               <p className="booking-wide booking-notice">
                 Selected appointment: <strong>{service.name}</strong> · {branch.name} · {formattedDate(selectedSlot.start, branch.timeZone)}
               </p>
-              <Input id="booking-customer" label="Customer name" name="customerName" required maxLength={100} defaultValue={assistantDetails.customerName ?? ''} />
-              <Input id="booking-contact" label="Contact (optional)" name="contact" maxLength={120} defaultValue={assistantDetails.contact ?? ''} />
+              <Input
+                id="booking-customer"
+                label="Customer name"
+                name="customerName"
+                required
+                maxLength={100}
+                value={customerName}
+                onChange={event => setCustomerName(event.target.value)}
+              />
+              <Input
+                id="booking-contact"
+                label="Contact (optional)"
+                name="contact"
+                maxLength={120}
+                value={contact}
+                onChange={event => setContact(event.target.value)}
+              />
               {service.questions.map((question, index) => (
                 <Field key={index} label={question} className="booking-wide">
-                  <input className="ui-input" name={'answer-' + index} maxLength={400} />
+                  <input
+                    className="ui-input"
+                    name={'answer-' + index}
+                    maxLength={400}
+                    value={answers[index] ?? ''}
+                    onChange={event => {
+                      const val = event.target.value
+                      setAnswers(prev => {
+                        const next = [...prev]
+                        next[index] = val
+                        return next
+                      })
+                    }}
+                  />
                 </Field>
               ))}
               <Field label="Booking notes (optional)" className="booking-wide">
-                <textarea className="ui-input" name="notes" rows={3} maxLength={500} defaultValue={assistantDetails.notes ?? ''} />
+                <textarea
+                  className="ui-input"
+                  name="notes"
+                  rows={3}
+                  maxLength={500}
+                  value={notes}
+                  onChange={event => setNotes(event.target.value)}
+                />
               </Field>
             </div>
           )}
 
-          {selectedSlot && (
-            <details>
+          {step3Active && selectedSlot && (
+            <details open={Boolean(repeatMode)}>
               <summary>Recurring or multi-session booking</summary>
               <div className="booking-grid mt-2">
                 <Field label="Repeat">
@@ -520,24 +651,64 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
                 </Field>
                 {repeatMode !== 'custom' ? (
                   <Field label="Number of occurrences">
-                    <input name="count" type="number" min="2" max={guest ? 4 : 8} defaultValue="2" className="ui-input" />
+                    <input name="count" type="number" min="2" max={guest ? 4 : 8} value={repeatCount} onChange={event => setRepeatCount(event.target.value)} className="ui-input" />
                   </Field>
                 ) : (
                   <Field label={`Custom dates (${branch.timeZone}, comma-separated YYYY-MM-DD)`} className="booking-wide">
-                    <input name="custom-dates" className="ui-input" placeholder={`${date}, ${localDate(selectedSlot.start + 7 * dayRange, branch.timeZone)}`} />
+                    <input
+                      name="custom-dates"
+                      className="ui-input"
+                      value={customDates}
+                      onChange={event => setCustomDates(event.target.value)}
+                      placeholder={`${date}, ${localDate(selectedSlot.start + 7 * dayRange, branch.timeZone)}`}
+                    />
                   </Field>
                 )}
               </div>
               <label className="check mt-2">
-                <input name="confirm-series" type="checkbox" /> Confirm every available occurrence together
+                <input name="confirm-series" type="checkbox" checked={confirmSeries} onChange={event => setConfirmSeries(event.target.checked)} /> Confirm every available occurrence together
               </label>
             </details>
           )}
-          <div>
-            <Button type="submit" variant="primary" className="booking-primary" disabled={busy || !selectedSlot}>
-              {busy ? 'Saving appointment…' : 'Confirm booking'}
-            </Button>
-          </div>
+
+          {step4Active && selectedSlot && (
+            <div className="sv-review-panel">
+              <div>
+                <h3 className="booking-subhead">Review appointment details</h3>
+                <p className="muted text-xs">Confirm your details before submitting to {branch.name}.</p>
+              </div>
+              <dl className="booking-detail">
+                <div><dt>Service</dt><dd>{service.name}</dd></div>
+                <div><dt>Branch</dt><dd>{branch.name}</dd></div>
+                <div><dt>Staff member</dt><dd>{slotStaffName}</dd></div>
+                <div><dt>Date &amp; time ({branch.timeZone})</dt><dd>{formattedDate(selectedSlot.start, branch.timeZone)}</dd></div>
+                <div><dt>Customer name</dt><dd>{customerName.trim() || '—'}</dd></div>
+                {contact.trim() && <div><dt>Contact</dt><dd>{contact.trim()}</dd></div>}
+                {notes.trim() && <div><dt>Notes</dt><dd>{notes.trim()}</dd></div>}
+                {service.questions.map((question, index) => answers[index]?.trim() ? (
+                  <div key={index}><dt>{question}</dt><dd>{answers[index].trim()}</dd></div>
+                ) : null)}
+              </dl>
+            </div>
+          )}
+
+          {selectedSlot && (step3Active || step4Active) && (
+            <div className="sv-actions">
+              {step3Active && (
+                <Button type="button" disabled={busy || !customerName.trim()} onClick={() => setReviewing(true)}>
+                  Review booking
+                </Button>
+              )}
+              {step4Active && (
+                <Button type="button" disabled={busy} onClick={() => setReviewing(false)}>
+                  Back to details
+                </Button>
+              )}
+              <Button type="submit" variant="primary" className="booking-primary" disabled={busy || !selectedSlot}>
+                {busy ? 'Saving appointment…' : 'Confirm booking'}
+              </Button>
+            </div>
+          )}
         </form>
       )}
     </section>
@@ -861,6 +1032,21 @@ export function Appointments({ id, canCreate = false, policyBranches }: {
   const weekDays = Number.isFinite(firstDate)
     ? Array.from({ length: 7 }, (_, i) => new Date(firstDate + i * dayRange).toISOString().slice(0, 10))
     : []
+  const shiftDate = (days: number) => {
+    if (!Number.isFinite(firstDate)) return
+    setCalendarDate(new Date(firstDate + days * dayRange).toISOString().slice(0, 10))
+  }
+  const formatDayLabel = (dayStr: string) =>
+    new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' })
+      .format(Date.parse(dayStr + 'T12:00:00Z'))
+  const localHour = (time: number, zone = 'UTC') => Number(
+    new Intl.DateTimeFormat('en-GB', { timeZone: zone, hourCycle: 'h23', hour: '2-digit' }).format(time)
+  )
+  const dayPeriods = [
+    { key: 'morning', label: 'Morning · Before 12:00', test: (h: number) => h < 12 },
+    { key: 'afternoon', label: 'Afternoon · 12:00–17:00', test: (h: number) => h >= 12 && h < 17 },
+    { key: 'evening', label: 'Evening · After 17:00', test: (h: number) => h >= 17 },
+  ]
 
   return (
     <div className="booking">
@@ -912,6 +1098,31 @@ export function Appointments({ id, canCreate = false, policyBranches }: {
             )}
           </div>
 
+          {mode !== 'list' && (
+            <div className="sv-cal-toolbar" role="region" aria-label="Calendar navigation">
+              <span className="text-sm font-medium">
+                {mode === 'week' && weekDays[0] && weekDays[6]
+                  ? `${formatDayLabel(weekDays[0])} – ${formatDayLabel(weekDays[6])}`
+                  : formatDayLabel(calendarDate)}
+                {filtered ? ` · ${filtered.length} ${filtered.length === 1 ? 'appointment' : 'appointments'}` : ''}
+              </span>
+              <div className="sv-actions">
+                <Button type="button" size="compact" onClick={() => shiftDate(mode === 'week' ? -7 : -1)}>
+                  Previous {mode === 'week' ? 'week' : 'day'}
+                </Button>
+                <Button type="button" size="compact" onClick={() => setCalendarDate(localDate(Date.now(), 'UTC'))}>
+                  Today
+                </Button>
+                <Button type="button" size="compact" onClick={() => shiftDate(mode === 'week' ? 7 : 1)}>
+                  Next {mode === 'week' ? 'week' : 'day'}
+                </Button>
+                <Button type="button" size="compact" onClick={() => setMode('list')}>
+                  Accessible list view
+                </Button>
+              </div>
+            </div>
+          )}
+
           {feedback && <p role="alert" className="booking-notice mb-3">{feedback}</p>}
           {!appointments && !feedback && <SkeletonRows rows={4} />}
           {filtered && !filtered.length && (
@@ -925,8 +1136,11 @@ export function Appointments({ id, canCreate = false, policyBranches }: {
                 return (
                   <div className="sv-week-day" key={dayStr}>
                     <div className="sv-week-day-head">
-                      <CalendarDays size={13} style={{ display: 'inline', marginRight: '.25rem' }} aria-hidden="true" />
-                      {dayStr}
+                      <span>
+                        <CalendarDays size={13} style={{ display: 'inline', marginRight: '.25rem' }} aria-hidden="true" />
+                        {formatDayLabel(dayStr)}
+                      </span>
+                      <span className="muted text-xs">{items.length}</span>
                     </div>
                     <ul className="sv-week-day-list">
                       {items.length === 0 ? (
@@ -937,12 +1151,15 @@ export function Appointments({ id, canCreate = false, policyBranches }: {
                             <button
                               type="button"
                               className="sv-cal-event"
+                              data-status={item.status}
                               aria-pressed={activeId === item.id}
                               onClick={() => { setActiveId(item.id); setConfirm(undefined) }}
                             >
-                              <time dateTime={new Date(item.start).toISOString()}>{formattedTimeOnly(item.start, item.timeZone)}</time>
+                              <time dateTime={new Date(item.start).toISOString()}>
+                                {formattedTimeOnly(item.start, item.timeZone)} – {formattedTimeOnly(item.end, item.timeZone)}
+                              </time>
                               <strong>{item.customerName || 'Visitor'}</strong>
-                              <span className="muted">{item.serviceName ?? 'Appointment'} · {textStatus(item.status)}</span>
+                              <span className="muted">{item.serviceName ?? 'Appointment'}{item.staffName ? ` · ${item.staffName}` : ''} · {textStatus(item.status)}</span>
                             </button>
                           </li>
                         ))
@@ -954,7 +1171,51 @@ export function Appointments({ id, canCreate = false, policyBranches }: {
             </div>
           )}
 
-          {filtered && filtered.length > 0 && mode !== 'week' && (
+          {filtered && filtered.length > 0 && mode === 'day' && (
+            <div className="sv-day-periods mb-4" aria-label="Daily schedule by time block">
+              {dayPeriods.map(period => {
+                const items = filtered.filter(item => period.test(localHour(item.start, item.timeZone ?? 'UTC')))
+                return (
+                  <section className="sv-day-period" key={period.key} aria-label={period.label}>
+                    <div className="sv-day-period-head">
+                      <span>{period.label}</span>
+                      <span className="muted">{items.length} {items.length === 1 ? 'visit' : 'visits'}</span>
+                    </div>
+                    {items.length === 0 ? (
+                      <p className="sv-day-period-empty">No appointments scheduled in this time block.</p>
+                    ) : (
+                      <ul className="phase-rows">
+                        {items.map(item => (
+                          <li key={item.id}>
+                            <div>
+                              <strong>
+                                {formattedTimeOnly(item.start, item.timeZone)} – {formattedTimeOnly(item.end, item.timeZone)} · {item.serviceName ?? 'Appointment'}
+                              </strong>
+                              <p className="muted">
+                                {item.customerName || 'Visitor'} · {item.branchName}
+                                {item.staffName ? ` · ${item.staffName}` : ''}
+                              </p>
+                              <p className="booking-status">{textStatus(item.status)}</p>
+                            </div>
+                            <Button
+                              type="button"
+                              size="compact"
+                              aria-pressed={activeId === item.id}
+                              onClick={() => { setActiveId(item.id); setConfirm(undefined) }}
+                            >
+                              View details
+                            </Button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+                )
+              })}
+            </div>
+          )}
+
+          {filtered && filtered.length > 0 && mode === 'list' && (
             <ul className="phase-rows">
               {filtered.map(item => (
                 <li key={item.id}>

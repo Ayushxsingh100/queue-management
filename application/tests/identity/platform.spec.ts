@@ -76,6 +76,7 @@ test('platform operator publishes a plan, approves tenant access and protects th
     expect((await post(owner.request,integrations,{action:'webhook',mode:'mock-accept',reason:'Isolated mock destination'})).status()).toBe(200)
     const tenantPage=owner.page
     await tenantPage.goto('/workspace')
+    await tenantPage.getByRole('button', { name: 'Settings', exact: true }).click()
     await tenantPage.getByText('Website booking link',{exact:true}).click()
     const markup=await tenantPage.getByLabel('Booking link HTML').inputValue()
     expect(markup).toContain('/profile/'+slug+'?mode=booking')

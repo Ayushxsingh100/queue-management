@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { Button } from './components'
+import { ArrowRight, RefreshCw, ShieldCheck } from 'lucide-react'
+import { Button, Message, Status } from './components'
 import { ApiFailure, call, describeError, write } from './identity-client'
 import { getRuntimeCapabilities, type RuntimeCapabilities } from './turnstile-client'
 import { useQueueLive } from './use-queue-live'
@@ -106,85 +107,155 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
 
   const activeQueue = kind === 'queue' ? (liveQueue.data ?? visit) : liveQueue.data
 
-  return <section className="panel booking" aria-labelledby="secure-visit-heading">
-    <h1 className="booking-heading" id="secure-visit-heading">Secure {kind === 'appointment' ? 'appointment' : 'queue'} access</h1>
-    {!caps && <p role="status">Checking security policy…</p>}
-    {caps && !secure && <p>The secure guest review requires HTTPS on the configured evaluation or local candidate host.</p>}
-    {secure && !ready && <p role="status">Checking visit access…</p>}
-    {error && <p role="alert">{error}</p>}
-    {notice && <p role="status">{notice}</p>}
-    {secure && ready && !visit && <form className="booking-form" onSubmit={exchange} autoComplete="off">
-      <p>Use the original visit credential or a staff-issued recovery code to open this visit on this device. An existing device session remains active until the new exchange succeeds, then transfers atomically.</p>
-      <label className="phase-field">Original visit credential<input className="ui-input" name="key" type="password" defaultValue={legacy} maxLength={43} /></label>
-      <label className="phase-field">Staff recovery exchange code (if credential lost)<input className="ui-input" name="recoveryCode" type="password" maxLength={43} /></label>
-      {!isEvaluation && <>
-        <label className="phase-field">Issue admission proof<input className="ui-input" name="issueProof" type="password" maxLength={2048} /></label>
-        <label className="phase-field">Exchange admission proof<input className="ui-input" name="exchangeProof" type="password" required maxLength={2048} /></label>
-      </>}
-      <Button disabled={busy}>Open private visit</Button>
-      <p>If both your original credential and device session are lost, contact the business for reviewed staff-assisted recovery.</p>
-    </form>}
-    {visit && <div className="booking-form">
-      <p>{visit.serviceName} · {visit.status}{(activeQueue?.displayToken ?? activeQueue?.token ?? visit.token) != null && <> · Token {activeQueue?.displayToken ?? activeQueue?.token ?? visit.token}</>}</p>
-      {visit.start != null && <p>Appointment time {new Date(visit.start).toLocaleString()}</p>}
-      {activeQueue?.position != null && activeQueue.status === 'waiting' && (
-        <p>Queue position <strong>#{activeQueue.position}</strong>{activeQueue.totalWaiting ? ` of ${activeQueue.totalWaiting}` : ''}</p>
+  return (
+    <section className="panel booking" aria-labelledby="secure-visit-heading">
+      <div className="sv-section-head" style={{ marginBottom: 0 }}>
+        <div>
+          <h1 className="phase-title" id="secure-visit-heading">Secure {kind === 'appointment' ? 'appointment' : 'queue'} access</h1>
+          <p className="muted mt-1 text-sm">Device-bound private visit access with generation-fenced credentials.</p>
+        </div>
+        <Status tone="info"><ShieldCheck size={14} aria-hidden="true" /> Protected</Status>
+      </div>
+
+      {!caps && <p role="status">Checking security policy…</p>}
+      {caps && !secure && (
+        <Message tone="warning">The secure guest review requires HTTPS on the configured evaluation or local candidate host.</Message>
       )}
-      {(activeQueue?.estimate ?? visit.estimate) && (
-        <p>Estimated wait {(activeQueue?.estimate ?? visit.estimate)!.min}–{(activeQueue?.estimate ?? visit.estimate)!.max} minutes</p>
-      )}
-      {queueLiveEnabled && <p role="status" className="muted">Live tracking: {liveQueue.connection}</p>}
-      {kind === 'appointment' && visit.queuePassId && !linkedId && <Button disabled={busy} onClick={() => setLinkedId(visit.queuePassId!)}>
-        Open live queue tracking
-      </Button>}
-      {linkedId && liveQueue.data && <p role="status">
-        Queue token {liveQueue.data.displayToken ?? liveQueue.data.token} · {liveQueue.data.status}
-        {liveQueue.data.position != null && liveQueue.data.status === 'waiting' && ` · Position #${liveQueue.data.position}`}
-        {liveQueue.data.estimate && ` · Estimated wait ${liveQueue.data.estimate.min}–${liveQueue.data.estimate.max} minutes`}
-      </p>}
-      {kind === 'appointment' && ['confirmed', 'pending'].includes(visit.status) && <details>
-        <summary>Change appointment</summary>
-        <form className="booking-form" onSubmit={event => {
-          event.preventDefault()
-          const value = String(new FormData(event.currentTarget).get('time') ?? '')
-          void perform(async () => { setVisit(await write(path, { operation: 'reschedule', start: Date.parse(value + 'Z') })); setNotice('Appointment rescheduled.') })
-        }}>
-          <label className="phase-field">New appointment time (UTC)<input className="ui-input" type="datetime-local" name="time" required /></label>
-          <Button disabled={busy}>Confirm reschedule</Button>
-        </form>
-        {visit.status === 'confirmed' && !visit.queuePassId && <Button disabled={busy} onClick={() => void perform(async () => {
-          await write(path, { operation: 'check-in' }, 'POST', { 'Idempotency-Key': crypto.randomUUID() })
-          setVisit(await call<GuestVisit>(path))
-          setNotice('Checked in to queue.')
-        })}>Check in to queue</Button>}
-        <Button disabled={busy} onClick={() => {
-          if (window.confirm('Cancel this appointment?')) void perform(async () => { setVisit(await write(path, { operation: 'cancel' })); setNotice('Appointment cancelled.') })
-        }}>Cancel appointment</Button>
-      </details>}
-      <details>
-        <summary>Switch to another device</summary>
-        <form className="booking-form" onSubmit={event => {
-          event.preventDefault()
-          const issueProof = String(new FormData(event.currentTarget).get('switchProof') ?? '').trim()
-          void perform(async () => {
-            const headers = issueProof ? { 'X-Admission-Proof': issueProof } : undefined
-            const res = await write<{ exchange: string }>(path + '/issue', {}, 'POST', headers, 'track')
-            setNotice(`Transfer code (5-minute validity): ${res.exchange}`)
-          })
-        }}>
+      {secure && !ready && <p role="status">Checking visit access…</p>}
+      {error && <p role="alert" className="booking-notice">{error}</p>}
+      {notice && <p role="status" className="booking-notice">{notice}</p>}
+
+      {secure && ready && !visit && (
+        <form className="booking-form" onSubmit={exchange} autoComplete="off">
+          <p className="muted">
+            Use the original visit credential or a staff-issued recovery code to open this visit on this device. An existing device session remains active until the new exchange succeeds, then transfers atomically.
+          </p>
+          <label className="phase-field">
+            <span>Original visit credential</span>
+            <input className="ui-input" name="key" type="password" defaultValue={legacy} maxLength={43} />
+          </label>
+          <label className="phase-field">
+            <span>Staff recovery exchange code (if credential lost)</span>
+            <input className="ui-input" name="recoveryCode" type="password" maxLength={43} />
+          </label>
           {!isEvaluation && (
-            <label className="phase-field">Issue admission proof<input className="ui-input" name="switchProof" type="password" required maxLength={2048} /></label>
+            <div className="booking-grid">
+              <label className="phase-field">
+                <span>Issue admission proof</span>
+                <input className="ui-input" name="issueProof" type="password" maxLength={2048} />
+              </label>
+              <label className="phase-field">
+                <span>Exchange admission proof</span>
+                <input className="ui-input" name="exchangeProof" type="password" required maxLength={2048} />
+              </label>
+            </div>
           )}
-          <Button disabled={busy}>Create transfer code</Button>
+          <div>
+            <Button variant="primary" type="submit" disabled={busy}>
+              Open private visit <ArrowRight size={16} aria-hidden="true" />
+            </Button>
+          </div>
+          <p className="muted text-sm">If both your original credential and device session are lost, contact the business for reviewed staff-assisted recovery.</p>
         </form>
-      </details>
-      <Button disabled={busy} onClick={() => void perform(async () => {
-        setVisit(await call<GuestVisit>(path))
-        if (queueLiveEnabled) liveQueue.refresh()
-      })}>Refresh visit</Button>
-      <Button disabled={busy} onClick={() => void perform(async () => {
-        await write(path + '/revoke', {}); setVisit(undefined); setLinkedId(''); setNotice('Private visit session revoked on this device.')
-      })}>Revoke device access</Button>
-    </div>}
-  </section>
+      )}
+
+      {visit && (
+        <div className="booking-form">
+          <dl className="sv-detail-list" style={{ marginInline: 0 }}>
+            <div><dt>Service &amp; status</dt><dd>{visit.serviceName} · {visit.status}</dd></div>
+            {(activeQueue?.displayToken ?? activeQueue?.token ?? visit.token) != null && (
+              <div><dt>Token</dt><dd><span className="token-label">{activeQueue?.displayToken ?? activeQueue?.token ?? visit.token}</span></dd></div>
+            )}
+            {visit.start != null && <div><dt>Appointment time</dt><dd>{new Date(visit.start).toLocaleString()}</dd></div>}
+            {activeQueue?.position != null && activeQueue.status === 'waiting' && (
+              <div><dt>Position in queue</dt><dd><strong>Queue position #{activeQueue.position}{activeQueue.totalWaiting ? ` of ${activeQueue.totalWaiting}` : ''}</strong></dd></div>
+            )}
+            {(activeQueue?.estimate ?? visit.estimate) && (
+              <div><dt>Estimated wait</dt><dd>{(activeQueue?.estimate ?? visit.estimate)!.min}–{(activeQueue?.estimate ?? visit.estimate)!.max} minutes</dd></div>
+            )}
+          </dl>
+
+          {queueLiveEnabled && <p role="status" className="muted text-sm">Live tracking: {liveQueue.connection}</p>}
+          {kind === 'appointment' && visit.queuePassId && !linkedId && (
+            <div>
+              <Button variant="primary" disabled={busy} onClick={() => setLinkedId(visit.queuePassId!)}>
+                Open live queue tracking
+              </Button>
+            </div>
+          )}
+          {linkedId && liveQueue.data && (
+            <p role="status" className="booking-notice">
+              Queue token {liveQueue.data.displayToken ?? liveQueue.data.token} · {liveQueue.data.status}
+              {liveQueue.data.position != null && liveQueue.data.status === 'waiting' && ` · Position #${liveQueue.data.position}`}
+              {liveQueue.data.estimate && ` · Estimated wait ${liveQueue.data.estimate.min}–${liveQueue.data.estimate.max} minutes`}
+            </p>
+          )}
+
+          {kind === 'appointment' && ['confirmed', 'pending'].includes(visit.status) && (
+            <details>
+              <summary>Change appointment</summary>
+              <div className="grid gap-3">
+                <form className="booking-form" onSubmit={event => {
+                  event.preventDefault()
+                  const value = String(new FormData(event.currentTarget).get('time') ?? '')
+                  void perform(async () => { setVisit(await write(path, { operation: 'reschedule', start: Date.parse(value + 'Z') })); setNotice('Appointment rescheduled.') })
+                }}>
+                  <label className="phase-field">
+                    <span>New appointment time (UTC)</span>
+                    <input className="ui-input" type="datetime-local" name="time" required />
+                  </label>
+                  <div><Button type="submit" variant="primary" disabled={busy}>Confirm reschedule</Button></div>
+                </form>
+                <div className="booking-actions">
+                  {visit.status === 'confirmed' && !visit.queuePassId && (
+                    <Button disabled={busy} onClick={() => void perform(async () => {
+                      await write(path, { operation: 'check-in' }, 'POST', { 'Idempotency-Key': crypto.randomUUID() })
+                      setVisit(await call<GuestVisit>(path))
+                      setNotice('Checked in to queue.')
+                    })}>Check in to queue</Button>
+                  )}
+                  <Button variant="danger" disabled={busy} onClick={() => {
+                    if (window.confirm('Cancel this appointment?')) void perform(async () => { setVisit(await write(path, { operation: 'cancel' })); setNotice('Appointment cancelled.') })
+                  }}>Cancel appointment</Button>
+                </div>
+              </div>
+            </details>
+          )}
+
+          <details>
+            <summary>Switch to another device</summary>
+            <form className="booking-form mt-2" onSubmit={event => {
+              event.preventDefault()
+              const issueProof = String(new FormData(event.currentTarget).get('switchProof') ?? '').trim()
+              void perform(async () => {
+                const headers = issueProof ? { 'X-Admission-Proof': issueProof } : undefined
+                const res = await write<{ exchange: string }>(path + '/issue', {}, 'POST', headers, 'track')
+                setNotice(`Transfer code (5-minute validity): ${res.exchange}`)
+              })
+            }}>
+              {!isEvaluation && (
+                <label className="phase-field">
+                  <span>Issue admission proof</span>
+                  <input className="ui-input" name="switchProof" type="password" required maxLength={2048} />
+                </label>
+              )}
+              <div><Button type="submit" disabled={busy}>Create transfer code</Button></div>
+            </form>
+          </details>
+
+          <div className="booking-actions">
+            <Button disabled={busy} onClick={() => void perform(async () => {
+              setVisit(await call<GuestVisit>(path))
+              if (queueLiveEnabled) liveQueue.refresh()
+            })}>
+              <RefreshCw size={15} aria-hidden="true" /> Refresh visit
+            </Button>
+            <Button variant="danger" disabled={busy} onClick={() => void perform(async () => {
+              await write(path + '/revoke', {}); setVisit(undefined); setLinkedId(''); setNotice('Private visit session revoked on this device.')
+            })}>Revoke device access</Button>
+          </div>
+        </div>
+      )}
+    </section>
+  )
 }

@@ -1,33 +1,363 @@
-.queue-ui { margin-top:1rem; }
-.queue-heading { font-size:clamp(1.3rem,3vw,1.8rem); font-weight:650; letter-spacing:-.02em; }
-.queue-form { display:grid; gap:.8rem; }
-.queue-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.8rem; }
-.queue-field { display:grid; gap:.35rem; align-content:start; min-width:0; font-size:.875rem; font-weight:550; }
-.queue-field .ui-input { width:100%; min-width:0; }
-.queue-actions { display:flex; align-items:center; flex-wrap:wrap; gap:.5rem; }
-.queue-message { padding:.7rem .85rem; background:var(--soft); border-radius:.55rem; overflow-wrap:anywhere; }
-.queue-lane-title, .queue-entry-info { display:flex; align-items:center; gap:.7rem; min-width:0; }
-.queue-lane-title { padding-bottom:.2rem; }
-.queue-entry-info > div { flex:1; min-width:0; overflow-wrap:anywhere; }
-.queue-state { text-transform:capitalize; color:var(--secondary); font-size:.875rem; }
-.queue-token { box-sizing:border-box; display:grid; place-items:center; min-width:2.35rem; min-height:2.35rem; padding:.3rem;
-  border-radius:.4rem; background:var(--soft); color:var(--accent); font-weight:700; font-variant-numeric:tabular-nums; }
-.queue-list { display:grid; gap:.6rem; }
-.queue-entry { display:grid; gap:.6rem; padding:.75rem; border:1px solid var(--border); border-radius:.55rem; }
-.queue-events { padding:.6rem 1rem; list-style:disc; font-size:.875rem; color:var(--secondary); }
-.queue-display-settings { padding:.8rem; border:1px solid var(--border); border-radius:.55rem; }
-.queue-display-settings summary { cursor:pointer; font-weight:600; }
-.queue-toggle { display:flex; align-items:center; gap:.5rem; }
-.queue-toggle input { accent-color:var(--accent); }
-.waiting-heading { display:flex; align-items:center; justify-content:space-between; gap:.85rem; }
-.waiting-state { background:var(--soft); padding:.35rem .65rem; border-radius:.4rem; }
-.waiting-display .queue-heading { font-size:clamp(1.6rem,5vw,3rem); }
-.waiting-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.85rem; }
-.waiting-card { display:grid; align-content:start; gap:.65rem; padding:clamp(.85rem,3vw,1.6rem); border:1px solid var(--border); border-radius:.6rem; }
-.waiting-card h2 { font-size:clamp(1rem,2.5vw,1.45rem); font-weight:650; }
-.waiting-tokens { display:flex; flex-wrap:wrap; gap:.5rem; }
-.waiting-tokens li { min-width:3.3rem; text-align:center; padding:.3rem .65rem; border-radius:.4rem;
-  background:var(--soft); color:var(--accent); font-size:clamp(1.6rem,5vw,3.35rem); font-weight:700; font-variant-numeric:tabular-nums; }
-.waiting-message { display:grid; gap:.4rem; border-left:3px solid var(--accent); background:var(--soft); padding:.85rem; overflow-wrap:anywhere; }
-@media(max-width:620px) { .queue-fields { grid-template-columns:1fr; } }
-@media(max-width:420px) { .waiting-grid { grid-template-columns:1fr; } }
+/* Samayvo Flow — Live Queue, Staff Station, Queue Pass & Waiting Display */
+
+.queue-ui {
+  display: grid;
+  gap: var(--s4);
+}
+
+.queue-lane-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  padding-bottom: var(--s3);
+  border-bottom: 1px solid var(--separator);
+}
+
+.queue-lane-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.queue-state {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  padding: .18rem var(--s2);
+  border-radius: var(--r1);
+  background: var(--secondary);
+  color: var(--secondary-ink);
+  font-size: .75rem;
+  font-weight: 620;
+  text-transform: capitalize;
+}
+
+.queue-entry {
+  display: grid !important;
+  gap: var(--s3);
+  padding-block: var(--s3) !important;
+  align-items: stretch !important;
+}
+
+.queue-entry-info {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--s3);
+}
+
+.queue-token {
+  display: inline-grid;
+  place-items: center;
+  min-width: 3.25rem;
+  min-height: 2.375rem;
+  padding: 0 var(--s2);
+  border-radius: var(--r1);
+  background: var(--secondary);
+  color: var(--ink);
+  font: 640 .9375rem/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Consumer Queue Pass */
+.sv-pass-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s4);
+  padding: var(--s5);
+  border-radius: var(--r2);
+  background: var(--secondary);
+  border: 1px solid var(--line);
+}
+
+.sv-pass-token {
+  font: 680 clamp(2rem, 5vw, 3rem)/1 var(--mono);
+  letter-spacing: -.04em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Staff Station Focused Layout */
+.sv-station-shell {
+  display: grid;
+  gap: var(--s3);
+}
+
+.sv-station-active {
+  padding: var(--s5);
+  border-radius: var(--r2);
+  border: 1px solid var(--accent);
+  background: var(--selection);
+  color: var(--ink);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s4);
+}
+
+.sv-station-next {
+  padding: var(--s3) var(--s4);
+  border-radius: var(--r2);
+  border: 1px solid var(--line);
+  background: var(--secondary);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+}
+
+/* Dedicated High-Contrast Dark Waiting Room Display (1920x1080, 1280x720, Portrait 1080x1920, Mobile) */
+.sv-waiting-kiosk {
+  min-height: 100dvh;
+  background: #141617;
+  color: #f5f5f2;
+  padding: clamp(var(--s3), 2.5vw, var(--s6));
+  display: grid;
+  grid-template-rows: 1fr;
+}
+
+.waiting-display {
+  background: #191b1c;
+  color: #f5f5f2;
+  border: 1px solid #353b38;
+  border-radius: var(--r3);
+  padding: clamp(var(--s4), 3vw, var(--s7));
+  width: 100%;
+  min-height: calc(100dvh - clamp(1.5rem, 5vw, 3rem));
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: clamp(var(--s4), 2.5vw, var(--s6));
+}
+
+.waiting-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--s4);
+  padding-bottom: var(--s4);
+  border-bottom: 1px solid #353b38;
+}
+
+.waiting-kicker {
+  font-size: clamp(.75rem, 1.1vw, .9375rem);
+  font-weight: 620;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: #a6b2ac;
+  margin-bottom: .2rem;
+}
+
+.waiting-heading h1 {
+  font-size: clamp(1.85rem, 3.8vw, 3.25rem);
+  line-height: 1.05;
+  letter-spacing: -.04em;
+  font-weight: 670;
+  color: #f5f5f2;
+}
+
+.waiting-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s3);
+}
+
+.waiting-clock {
+  font: 620 clamp(1.25rem, 2.2vw, 2rem)/1.2 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: #e4ebe7;
+}
+
+.waiting-body {
+  display: grid;
+  align-content: stretch;
+  gap: clamp(var(--s4), 2vw, var(--s5));
+}
+
+.waiting-main {
+  display: grid;
+  grid-template-rows: 1fr auto;
+  gap: clamp(var(--s4), 2vw, var(--s5));
+}
+
+.waiting-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(18rem, 1fr);
+  gap: clamp(var(--s4), 2.5vw, var(--s6));
+  align-items: stretch;
+}
+
+.waiting-stage {
+  background: #202425;
+  border: 1px solid #383f3c;
+  border-radius: var(--r2);
+  padding: clamp(var(--s4), 3vw, var(--s7));
+  display: grid;
+  grid-template-rows: auto 1fr;
+  align-content: start;
+  gap: clamp(var(--s4), 2.5vw, var(--s6));
+}
+
+.waiting-stage--serving {
+  background: #1d2638;
+  border-color: #5b78c7;
+}
+
+.waiting-stage-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s3);
+  border-bottom: 1px solid rgba(245, 245, 242, .12);
+  padding-bottom: var(--s3);
+}
+
+.waiting-stage h2 {
+  font-size: clamp(1rem, 1.6vw, 1.375rem);
+  font-weight: 640;
+  letter-spacing: -.01em;
+  color: #d0dbd5;
+}
+
+.waiting-stage-count {
+  font: 600 clamp(.8125rem, 1.2vw, 1rem)/1 var(--mono);
+  color: #a6b2ac;
+}
+
+.waiting-tokens {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: clamp(var(--s3), 2vw, var(--s5));
+}
+
+.waiting-tokens li {
+  min-width: clamp(6rem, 10vw, 9rem);
+  padding: clamp(var(--s3), 2vw, var(--s5)) clamp(var(--s4), 2.5vw, var(--s6));
+  border-radius: var(--r2);
+  background: #2b3031;
+  border: 1px solid #49524e;
+  text-align: center;
+  font: 680 clamp(2.25rem, 5vw, 4.25rem)/1.02 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: #f5f5f2;
+}
+
+.waiting-stage--serving .waiting-tokens {
+  align-content: center;
+  justify-content: center;
+}
+
+.waiting-stage--serving .waiting-tokens li {
+  min-width: clamp(11rem, 22vw, 18rem);
+  padding: clamp(var(--s5), 4vw, var(--s8)) clamp(var(--s6), 5vw, var(--s10));
+  background: #284080;
+  border-color: #9cb6ff;
+  color: #ffffff;
+  font: 700 clamp(4.5rem, 11vw, 9.5rem)/1 var(--mono);
+}
+
+.waiting-empty {
+  font-size: clamp(1.125rem, 2vw, 1.5rem);
+  color: #a6b2ac;
+  align-self: center;
+}
+
+.waiting-footer-strip {
+  display: grid;
+  gap: var(--s3);
+}
+
+.waiting-estimate {
+  font-size: clamp(1rem, 1.5vw, 1.375rem);
+  font-weight: 550;
+  color: #e4ebe7;
+}
+
+.waiting-message {
+  padding: var(--s4) var(--s5);
+  border-radius: var(--r2);
+  background: #242728;
+  border: 1px solid #474e4b;
+  color: #f5f5f2;
+  font-size: clamp(1rem, 1.5vw, 1.25rem);
+}
+
+.waiting-banner {
+  padding: var(--s3) var(--s4);
+  border-radius: var(--r2);
+  background: #242728;
+  border: 1px solid #474e4b;
+  color: #f5f5f2;
+}
+
+.waiting-banner--error {
+  background: #3d1d1d;
+  border-color: #e06d6d;
+  color: #ffecec;
+}
+
+.waiting-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  padding-top: var(--s3);
+  border-top: 1px solid #353b38;
+}
+
+.waiting-privacy {
+  margin-inline-start: auto;
+}
+
+.waiting-display .muted {
+  color: #adbab3;
+}
+
+.waiting-display .queue-state {
+  background: #2b3031;
+  color: #f5f5f2;
+  border: 1px solid #474e4b;
+}
+
+.waiting-display .sv-button {
+  background: #242728;
+  color: #f5f5f2;
+  border-color: #6b7671;
+}
+
+@media (orientation: portrait), (max-width: 68rem) {
+  .waiting-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto;
+  }
+  .waiting-stage--serving .waiting-tokens li {
+    min-width: clamp(8.5rem, 28vw, 14rem);
+    font-size: clamp(3.5rem, 14vw, 6.75rem);
+  }
+  .waiting-privacy {
+    margin-inline-start: 0;
+  }
+}
+
+@media (max-width: 48rem) {
+  .queue-entry-info {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .queue-entry-info .sv-status,
+  .queue-entry-info .queue-state {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+}

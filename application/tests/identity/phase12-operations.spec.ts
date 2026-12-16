@@ -58,7 +58,7 @@ test('mixed branch roles protect assigned work on a shared lane',async({browser}
     expect((await queueState(worker,secondary.id)).access).toBe('receptionist')
     const page=worker.page
     await page.goto('/workspace')
-    await page.getByRole('button',{name:'Queue',exact:true}).click()
+    await page.getByRole('button',{name:'Live queue',exact:true}).click()
     await page.getByRole('combobox',{name:'Queue lane'}).selectOption(primary.id)
     await expect(page.getByRole('button',{name:'Register walk-in'})).toHaveCount(0)
     expect((await post(worker.request,queue,{operation:'serve',laneId:primary.id,entryId:b.id,version:2},key())).status()).toBe(404)

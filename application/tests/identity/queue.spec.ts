@@ -51,7 +51,7 @@ test('hybrid queue, private tracking, local notices and tenant operational repor
     })
     staffPage.setDefaultTimeout(10_000)
     await staffPage.goto('/workspace')
-    await staffPage.getByRole('button', { name: /^(Queue|Hybrid queue)$/i }).click()
+    await staffPage.getByRole('button', { name: /^(Queue|Hybrid queue|Live queue)$/i }).click()
     const dashboard = staffPage.getByRole('region', { name: 'Hybrid queue' })
     await expect(dashboard).toBeVisible()
     await dashboard.getByRole('button', { name: 'New queue lane' }).click()
@@ -241,7 +241,7 @@ test('hybrid queue, private tracking, local notices and tenant operational repor
     await consent.click()
     await expect(consent).not.toBeChecked()
     await expect(pass.getByText(/Service completed ·/)).toHaveCount(0)
-    await staffPage.getByRole('button', { name:'Queue', exact:true }).click()
+    await staffPage.getByRole('button', { name:'Live queue', exact:true }).click()
 
     const booking = '/public/' + slug + '/booking'
     const minute = 60_000
@@ -383,7 +383,7 @@ test('hybrid queue, private tracking, local notices and tenant operational repor
     expect(customerCsv.suggestedFilename()).toBe('customers.csv')
     expect(await customerCsv.failure()).toBeNull()
 
-    await staffPage.getByRole('button',{name:'Reports',exact:true}).click()
+    await staffPage.getByRole('button',{name:'Insights',exact:true}).click()
     const reportRegion=staffPage.getByRole('region',{name:'Operational reports'})
     const tomorrow=new Date(Date.now()+24*60*minute).toISOString().slice(0,10)
     await reportRegion.getByLabel('Through',{exact:true}).fill(tomorrow)

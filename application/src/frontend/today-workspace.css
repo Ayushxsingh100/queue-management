@@ -1,0 +1,446 @@
+/* Samayvo Flow — Today Workspace & Integrated Visit Inspector */
+
+.today-workbench-wrap {
+  background: var(--surface);
+  border-block: 1px solid var(--line);
+}
+
+.today-workbench-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.today-workbench-grid[data-inspected="true"] {
+  grid-template-columns: minmax(0, 1fr) clamp(288px, 25vw, 368px);
+}
+
+.today-timeline-pane,
+.today-inspector-pane {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.today-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: var(--s4) clamp(var(--s4), 3vw, var(--s6));
+  border-block-end: 1px solid var(--separator);
+}
+
+.today-metrics > div {
+  padding-inline: var(--s4);
+  min-width: 0;
+}
+
+.today-metrics > div:first-child {
+  padding-inline-start: 0;
+}
+
+.today-metrics > div + div {
+  border-inline-start: 1px solid var(--line);
+}
+
+.today-metrics dt {
+  color: var(--secondary-ink);
+  font-size: .8125rem;
+  line-height: 1.25;
+}
+
+.today-metrics dd {
+  margin-top: var(--s1);
+  font-size: 1.875rem;
+  line-height: 1.15;
+  letter-spacing: -.035em;
+  font-variant-numeric: tabular-nums;
+  font-weight: 640;
+}
+
+.today-metrics dd small {
+  font-size: .8125rem;
+  letter-spacing: 0;
+  font-weight: 500;
+}
+
+.today-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  min-height: 4rem;
+  padding: var(--s3) clamp(var(--s4), 3vw, var(--s6));
+}
+
+.day-controls {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+  overflow: hidden;
+}
+
+.day-controls .sv-button {
+  border: 0;
+  border-radius: 0;
+  min-height: 2.375rem;
+  color: var(--secondary-ink);
+}
+
+.day-controls .sv-button + .sv-button {
+  border-inline-start: 1px solid var(--separator);
+}
+
+.utility-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  flex-wrap: wrap;
+}
+
+.utility-controls button[aria-expanded="true"] {
+  background: var(--selection);
+  color: var(--selection-ink);
+}
+
+.refine-visits {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  padding: 0 clamp(var(--s4), 3vw, var(--s6)) var(--s3);
+}
+
+.refine-visits .search-field {
+  max-width: 24rem;
+}
+
+.refine-visits .sv-field {
+  min-width: min(100%, 13rem);
+}
+
+.timeline-caption {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--s1) var(--s3);
+  padding: 0 clamp(var(--s4), 3vw, var(--s6)) var(--s2);
+}
+
+.timeline-caption h2 {
+  font-size: 1.125rem;
+  letter-spacing: -.02em;
+  font-weight: 630;
+}
+
+.timeline-caption p {
+  font-size: .8125rem;
+  color: var(--muted);
+}
+
+.timeline-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: start;
+}
+
+.timeline-table thead {
+  background: var(--surface);
+  border-bottom: 1px solid var(--separator);
+}
+
+.timeline-table th,
+.timeline-table td {
+  padding: var(--s2);
+  font-size: .875rem;
+  border-bottom: 1px solid var(--separator);
+  text-align: start;
+}
+
+.timeline-table thead th {
+  font-size: .8125rem;
+  color: var(--muted);
+  font-weight: 560;
+}
+
+.timeline-table :is(th, td):first-child {
+  padding-inline-start: clamp(var(--s4), 3vw, var(--s6));
+}
+
+.timeline-table :is(th, td):last-child {
+  padding-inline-end: clamp(var(--s4), 3vw, var(--s6));
+}
+
+.timeline-table .visit-time {
+  width: auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-weight: 560;
+}
+
+.timeline-table {
+  table-layout: auto;
+  max-width: 100%;
+}
+
+.timeline-table tr[data-selected="true"] {
+  background: var(--selection);
+}
+
+.timeline-table tr[data-selected="true"] .visit-time {
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.timeline-table tr[data-selected="true"] .visit-select strong {
+  font-weight: 670;
+}
+
+.visit-select {
+  border: 0;
+  text-align: start;
+  background: transparent;
+  color: var(--ink);
+  padding: var(--s1) 0;
+  min-height: 2.75rem;
+  width: 100%;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.visit-select strong,
+.visit-select span {
+  display: block;
+}
+
+.visit-select strong {
+  font-size: .9375rem;
+  font-weight: 580;
+}
+
+.visit-select span {
+  font-size: .75rem;
+  color: var(--muted);
+}
+
+.visit-select:hover strong {
+  text-decoration: underline;
+  text-underline-offset: .16em;
+}
+
+.timeline-table .compact-source,
+.timeline-table .compact-service {
+  display: none;
+}
+
+.timeline-table .duration-column {
+  white-space: nowrap;
+  color: var(--secondary-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.visit-status {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  color: var(--tone-ink);
+  font-size: .8125rem;
+  font-weight: 580;
+  white-space: nowrap;
+}
+
+.visit-status > span {
+  width: .45rem;
+  height: .45rem;
+  background: currentColor;
+  border-radius: 50%;
+  flex: none;
+}
+
+.visit-status[data-status="Scheduled"] > span,
+.visit-status[data-status="Pending"] > span {
+  background: transparent;
+  border: 1.5px solid currentColor;
+}
+
+.visit-status[data-status="Completed"] > span {
+  height: .32rem;
+  border-radius: var(--r1);
+}
+
+.now-marker td {
+  border-bottom: 0;
+  padding-block: var(--s1);
+}
+
+.now-marker div {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  color: var(--selection-ink);
+  font-size: .75rem;
+}
+
+.now-marker time {
+  padding: 0 var(--s2);
+  border-radius: var(--r1);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.now-marker div span {
+  flex: 1 1 0;
+  height: 1px;
+  background: var(--accent);
+}
+
+.now-marker strong {
+  font-weight: 580;
+}
+
+.visit-group th {
+  font-size: .8125rem;
+  font-weight: 630;
+  color: var(--secondary-ink);
+  padding-top: var(--s3);
+  background: var(--canvas);
+}
+
+.today-history {
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  padding: 0;
+}
+
+.today-history > summary {
+  display: flex;
+  min-height: 3rem;
+  justify-content: space-between;
+  gap: var(--s2);
+  align-items: center;
+  padding: var(--s2) clamp(var(--s4), 3vw, var(--s6));
+  cursor: pointer;
+  font-weight: 620;
+  font-size: .875rem;
+  margin-bottom: 0;
+}
+
+.today-history[open] > summary {
+  border-bottom: 1px solid var(--separator);
+  margin-bottom: 0;
+}
+
+.today-history[open] > summary svg {
+  transform: rotate(180deg);
+}
+
+.today-empty {
+  padding: var(--s4) clamp(var(--s4), 3vw, var(--s6)) var(--s6);
+}
+
+.today-inspector-pane {
+  border-inline-start: 1px solid var(--line);
+}
+
+.selected-visitor {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s3);
+  padding: var(--s5);
+  overflow-wrap: anywhere;
+}
+
+.selected-visitor .avatar {
+  width: 3rem;
+  height: 3rem;
+  font-size: 1rem;
+}
+
+.selected-visitor h3 {
+  font-size: 1.3125rem;
+  line-height: 1.15;
+  letter-spacing: -.03em;
+  font-weight: 650;
+  margin-bottom: var(--s2);
+}
+
+.visitor-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s2);
+}
+
+@media (max-width: 76rem) {
+  .timeline-table .duration-column {
+    display: none;
+  }
+}
+
+@media (max-width: 64rem) {
+  .today-workbench-grid[data-inspected="true"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 48rem) {
+  .today-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding-block: 0;
+  }
+
+  .today-metrics > div {
+    padding-block: var(--s3);
+    padding-inline: var(--s3);
+  }
+
+  .today-metrics > div:nth-child(3) {
+    border-inline-start: 0;
+    padding-inline-start: 0;
+  }
+
+  .today-metrics > div:nth-child(n + 3) {
+    border-block-start: 1px solid var(--line);
+  }
+
+  .today-metrics dd {
+    font-size: 1.5rem;
+  }
+}
+
+@media (max-width: 44rem) {
+  .timeline-table .desktop-source,
+  .timeline-table .token-column,
+  .timeline-table .service-column {
+    display: none;
+  }
+
+  .timeline-table .visit-time,
+  .timeline-table .duration-column,
+  .timeline-table .visit-status {
+    white-space: normal;
+  }
+
+  .timeline-table .compact-source,
+  .timeline-table .compact-service {
+    display: block;
+  }
+
+  .timeline-table .compact-source {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .timeline-table .status-column {
+    width: 5.5rem;
+  }
+
+  .visit-status {
+    font-size: .75rem;
+  }
+
+  .timeline-table .visit-status > span {
+    display: none;
+  }
+}

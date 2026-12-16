@@ -54,6 +54,7 @@ test('atomic onboarding, scoped profiles and workspace switching retain private 
 
     await onboard(winner, 'Second workspace', uniqueSlug())
     await winner.page.goto('/workspace')
+    await winner.page.getByRole('button', { name: 'Settings', exact: true }).click()
     const switcher = winner.page.getByLabel('Active business')
     await expect(switcher.locator('option')).toHaveCount(2)
     await switcher.selectOption({ label: 'Second workspace' })

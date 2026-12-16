@@ -1,8 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { Button } from './components'
+import { Button, EmptyState, Message, Status } from './components'
 import { call, describeError, write } from './identity-client'
 
-const labels: Record<string,string> = {
+const labels: Record<string, string> = {
   booking_requested: 'Booking requested',
   booking_confirmed: 'Appointment confirmed',
   booking_rescheduled: 'Appointment rescheduled',
@@ -40,7 +40,7 @@ type Desk = {
   templates?: TemplateItem[]
   approvedEvents?: string[]
 }
-const date = (value:number) => new Intl.DateTimeFormat(undefined,{dateStyle:'short',timeStyle:'short'}).format(value)
+const date = (value: number) => new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' }).format(value)
 
 export function VisitNotifications({ path, secret, header }: { path: string; secret: string; header: string }) {
   const [data, setData] = useState<Feed>()
@@ -49,81 +49,84 @@ export function VisitNotifications({ path, secret, header }: { path: string; sec
   const [revision, setRevision] = useState(0)
   const [expanded, setExpanded] = useState(false)
 
-  useEffect(()=>{
-    if(!expanded) return
-    const controller=new AbortController()
-    void call<Feed>(path,{headers:{[header]:secret},signal:controller.signal}).then(result=>{
-      if(!controller.signal.aborted) {setData(result);setError('')}
-    }).catch((reason:unknown)=>{if(!controller.signal.aborted) {setData(undefined);setError(describeError(reason))}})
-    return ()=>controller.abort()
-  },[path,secret,header,revision,expanded])
+  useEffect(() => {
+    if (!expanded) return
+    const controller = new AbortController()
+    void call<Feed>(path, { headers: { [header]: secret }, signal: controller.signal }).then(result => {
+      if (!controller.signal.aborted) { setData(result); setError('') }
+    }).catch((reason: unknown) => { if (!controller.signal.aborted) { setData(undefined); setError(describeError(reason)) } })
+    return () => controller.abort()
+  }, [path, secret, header, revision, expanded])
 
-  async function change(enabled:boolean) {
-    setBusy(true)
-    setError('')
-    try {setData(await write<Feed>(path,{enabled},'PUT',{[header]:secret}))}
-    catch(reason) {setError(describeError(reason))}
-    finally {setBusy(false)}
+  async function change(enabled: boolean) {
+    setBusy(true); setError('')
+    try { setData(await write<Feed>(path, { enabled }, 'PUT', { [header]: secret })) }
+    catch (reason) { setError(describeError(reason)) }
+    finally { setBusy(false) }
   }
 
-  return <details className="queue-display-settings mt-3" onToggle={event=>setExpanded(event.currentTarget.open)}>
-    <summary>Visit notifications</summary>
-    <div className="phase-form">
-      {error && <p role="alert">{error}</p>}
-      {expanded && !data && !error && <p role="status">Loading preferences…</p>}
-      {data && <>
-        <label className="queue-toggle"><input type="checkbox" checked={data.enabled} disabled={busy}
-          onChange={event=>void change(event.target.checked)} /> Show updates on this visit page</label>
-        <p className="muted">Updates appear here when the business processes them locally.</p>
-        {data.enabled && data.notices.length > 0 && <ul className="queue-events">
-          {data.notices.map(({event,at},index)=><li key={event+':'+at+':'+index}>{labels[event] ?? event} · {date(at)}</li>)}
-        </ul>}
-        {data.enabled && data.notices.length===0 && <p className="muted">No updates have been recorded.</p>}
-        <Button type="button" onClick={()=>setRevision(value=>value+1)} disabled={busy}>Refresh notifications</Button>
-      </>}
-    </div>
-  </details>
+  return (
+    <details className="mt-3" onToggle={event => setExpanded(event.currentTarget.open)}>
+      <summary>Visit notifications</summary>
+      <div className="phase-form mt-2">
+        {error && <p role="alert">{error}</p>}
+        {expanded && !data && !error && <p role="status">Loading preferences…</p>}
+        {data && (
+          <>
+            <label className="queue-toggle">
+              <input type="checkbox" checked={data.enabled} disabled={busy} onChange={event => void change(event.target.checked)} />
+              Show updates on this visit page
+            </label>
+            <p className="muted text-sm">Updates appear here when the business processes them locally.</p>
+            {data.enabled && data.notices.length > 0 && (
+              <ul className="queue-events">
+                {data.notices.map(({ event, at }, index) => <li key={event + ':' + at + ':' + index}>{labels[event] ?? event} · {date(at)}</li>)}
+              </ul>
+            )}
+            {data.enabled && data.notices.length === 0 && <p className="muted">No updates have been recorded.</p>}
+            <div><Button type="button" size="compact" onClick={() => setRevision(value => value + 1)} disabled={busy}>Refresh notifications</Button></div>
+          </>
+        )}
+      </div>
+    </details>
+  )
 }
 
 export function CommunicationsDesk({ business }: { business: string }) {
-  const path='/workspaces/'+encodeURIComponent(business)+'/communications'
-  const [data,setData]=useState<Desk>()
-  const [feedback,setFeedback]=useState('')
-  const [busy,setBusy]=useState(false)
-  const [channel,setChannel]=useState<'in-app'|'email'>('in-app')
-  const [eventType,setEventType]=useState('upcoming_turn')
-  const [subject,setSubject]=useState('')
-  const [body,setBody]=useState('')
-  const [recipient,setRecipient]=useState('customer@sandbox.invalid')
-  const [preview,setPreview]=useState<{ subject: string; body: string; externalDelivery?: boolean; captured?: boolean; outcome?: string }>()
+  const path = '/workspaces/' + encodeURIComponent(business) + '/communications'
+  const [data, setData] = useState<Desk>()
+  const [feedback, setFeedback] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [channel, setChannel] = useState<'in-app' | 'email'>('in-app')
+  const [eventType, setEventType] = useState('upcoming_turn')
+  const [subject, setSubject] = useState('')
+  const [body, setBody] = useState('')
+  const [recipient, setRecipient] = useState('customer@sandbox.invalid')
+  const [preview, setPreview] = useState<{ subject: string; body: string; externalDelivery?: boolean; captured?: boolean; outcome?: string }>()
 
-  useEffect(()=>{
-    const controller=new AbortController()
-    void call<Desk>(path,{signal:controller.signal}).then(result=>{
-      if(controller.signal.aborted) return
+  useEffect(() => {
+    const controller = new AbortController()
+    void call<Desk>(path, { signal: controller.signal }).then(result => {
+      if (controller.signal.aborted) return
       setData(result)
       const current = result.templates?.find(t => t.channel === 'in-app' && t.eventType === 'upcoming_turn')
       if (current) { setSubject(current.subject); setBody(current.body) }
     })
-      .catch((reason:unknown)=>{if(!controller.signal.aborted)setFeedback(describeError(reason))})
-    return ()=>controller.abort()
-  },[path])
+      .catch((reason: unknown) => { if (!controller.signal.aborted) setFeedback(describeError(reason)) })
+    return () => controller.abort()
+  }, [path])
 
   function selectTemplate(nextChannel: 'in-app' | 'email', nextEvent: string) {
-    setChannel(nextChannel)
-    setEventType(nextEvent)
-    setPreview(undefined)
+    setChannel(nextChannel); setEventType(nextEvent); setPreview(undefined)
     const found = data?.templates?.find(t => t.channel === nextChannel && t.eventType === nextEvent)
-    setSubject(found?.subject ?? '')
-    setBody(found?.body ?? '')
+    setSubject(found?.subject ?? ''); setBody(found?.body ?? '')
   }
 
   async function process() {
-    setFeedback('')
-    setBusy(true)
-    try {setData(await write<Desk>(path,{operation:'process-local'}))}
-    catch(reason) {setFeedback(describeError(reason))}
-    finally {setBusy(false)}
+    setFeedback(''); setBusy(true)
+    try { setData(await write<Desk>(path, { operation: 'process-local' })) }
+    catch (reason) { setFeedback(describeError(reason)) }
+    finally { setBusy(false) }
   }
 
   async function saveSettings(event: FormEvent<HTMLFormElement>) {
@@ -172,12 +175,7 @@ export function CommunicationsDesk({ business }: { business: string }) {
     try {
       const result = await write<{ captured: boolean; outcome: string; externalDelivery: boolean; subject: string; text: string }>(
         path + '/templates/test-email',
-        {
-          eventType,
-          recipient,
-          ...(subject.trim() ? { subject } : {}),
-          ...(body.trim() ? { body } : {}),
-        },
+        { eventType, recipient, ...(subject.trim() ? { subject } : {}), ...(body.trim() ? { body } : {}) },
       )
       setPreview({ subject: result.subject, body: result.text, captured: result.captured, outcome: result.outcome, externalDelivery: result.externalDelivery })
       setFeedback('Synthetic email preview captured locally (external email delivery disabled).')
@@ -186,81 +184,120 @@ export function CommunicationsDesk({ business }: { business: string }) {
   }
 
   const eventsList = data?.approvedEvents ?? Object.keys(labels)
-  return <div className="phase-form">
-    <section className="panel" aria-labelledby="communications-heading">
-      <h2 id="communications-heading" className="phase-section-heading">Visit notifications</h2>
-      <p className="muted mt-2">Process up to 20 due updates for visits with customer consent. External SMS, email, and WhatsApp delivery remain disabled.</p>
-      <div className="mt-3"><Button type="button" disabled={busy || !data} onClick={()=>void process()}>
-        {busy ? 'Processing…' : 'Process local notifications'}
-      </Button></div>
-      {feedback && <p role="alert" className="mt-2">{feedback}</p>}
-      {data?.notices.length===0 && <p className="muted mt-2">No notification history for this business.</p>}
-      {Boolean(data?.notices.length) && <ul className="queue-events mt-3" aria-label="Notification history">
-        {data?.notices.map(({event,state,dueAt,attempts},index)=><li key={event+':'+dueAt+':'+index}>
-          {labels[event] ?? event} · {state==='recorded' ? 'recorded in app' : state} · {date(dueAt)}
-          {attempts > 1 && ' · '+attempts+' attempts'}
-        </li>)}
-      </ul>}
-    </section>
+  return (
+    <div className="grid gap-4">
+      <Message tone="info" title="Local synthetic communications">
+        In-app updates require customer opt-in. External SMS, email, and WhatsApp transports remain disabled in this local release.
+      </Message>
 
-    {data?.settings && <section className="panel" aria-labelledby="comms-settings-heading">
-      <h3 id="comms-settings-heading" className="phase-section-heading">Upcoming-turn &amp; follow-up rules</h3>
-      <form className="phase-form mt-2" key={JSON.stringify(data.settings)} onSubmit={event => void saveSettings(event)}>
-        <label className="phase-field">Upcoming-turn alert threshold (waiting positions ahead)
-          <input className="ui-input" type="number" name="upcomingTurnThreshold" min={1} max={10} defaultValue={data.settings.upcomingTurnThreshold} required />
-        </label>
-        <label className="check">
-          <input type="checkbox" name="followupEnabled" defaultChecked={data.settings.followupEnabled} /> Enable opt-in post-service follow-up invitations
-        </label>
-        <label className="phase-field">Follow-up delay after completion (minutes)
-          <input className="ui-input" type="number" name="followupDelayMinutes" min={5} max={10080} defaultValue={data.settings.followupDelayMinutes} required />
-        </label>
-        <label className="phase-field">Custom follow-up prompt (optional)
-          <input className="ui-input" name="followupMessage" maxLength={280} defaultValue={data.settings.followupMessage} />
-        </label>
-        <div><Button disabled={busy}>Save notification rules</Button></div>
-      </form>
-    </section>}
-
-    {data && <section className="panel" aria-labelledby="comms-templates-heading">
-      <h3 id="comms-templates-heading" className="phase-section-heading">Notification &amp; email templates</h3>
-      <form className="phase-form mt-2" onSubmit={event => void saveTemplate(event)}>
-        <label className="phase-field">Channel
-          <select className="ui-input" value={channel} onChange={event => selectTemplate(event.target.value as 'in-app' | 'email', eventType)}>
-            <option value="in-app">In-app notice</option>
-            <option value="email">Local email template (sandbox preview)</option>
-          </select>
-        </label>
-        <label className="phase-field">Event type
-          <select className="ui-input" value={eventType} onChange={event => selectTemplate(channel, event.target.value)}>
-            {eventsList.map(ev => <option key={ev} value={ev}>{labels[ev] ?? ev}</option>)}
-          </select>
-        </label>
-        <label className="phase-field">Template subject (allowlisted variables like {'{{customerName}}'}, {'{{serviceName}}'}, {'{{token}}'})
-          <input className="ui-input" value={subject} maxLength={160} onChange={event => setSubject(event.target.value)} required placeholder="Subject" />
-        </label>
-        <label className="phase-field">Template body
-          <textarea className="ui-input" value={body} rows={3} maxLength={1200} onChange={event => setBody(event.target.value)} required placeholder="Safe text template body" />
-        </label>
-        {channel === 'email' && <label className="phase-field">Synthetic sandbox recipient
-          <input className="ui-input" value={recipient} maxLength={120} onChange={event => setRecipient(event.target.value)} />
-        </label>}
-        <div className="phase-actions">
-          <Button type="submit" disabled={busy}>Save template version</Button>
-          <Button type="button" disabled={busy} onClick={() => void previewTemplate()}>Preview template</Button>
-          {channel === 'email' && <Button type="button" disabled={busy} onClick={() => void runTestEmail()}>Test synthetic email capture</Button>}
+      <section className="panel" aria-labelledby="communications-heading">
+        <div className="sv-section-head">
+          <div>
+            <h2 id="communications-heading" className="phase-section-heading">Visit notifications</h2>
+            <p className="muted text-sm">Process up to 20 due updates for visits with customer consent.</p>
+          </div>
+          <Button type="button" variant="primary" disabled={busy || !data} onClick={() => void process()}>
+            {busy ? 'Processing…' : 'Process local notifications'}
+          </Button>
         </div>
-      </form>
-      {preview && <div className="booking-notice mt-3" role="status">
-        <p><strong>Rendered preview:</strong> {preview.subject}</p>
-        <p>{preview.body}</p>
-        {preview.outcome && <p className="muted">Local capture outcome: {preview.outcome} · External delivery: {preview.externalDelivery ? 'enabled' : 'disabled'}</p>}
-      </div>}
-      {Boolean(data.templates?.length) && <ul className="queue-events mt-3" aria-label="Configured templates">
-        {data.templates?.map(item => <li key={item.channel + ':' + item.eventType}>
-          {item.channel} · {item.eventType} · v{item.version}
-        </li>)}
-      </ul>}
-    </section>}
-  </div>
+        {feedback && <p role="alert" className="booking-notice mb-3">{feedback}</p>}
+        {data?.notices.length === 0 ? (
+          <EmptyState title="No notification history" description="Due notifications for opted-in visits appear here once processed." />
+        ) : (
+          <ul className="queue-events" aria-label="Notification history">
+            {data?.notices.map(({ event, state, dueAt, attempts }, index) => (
+              <li key={event + ':' + dueAt + ':' + index}>
+                <span>{labels[event] ?? event} · {state === 'recorded' ? 'recorded in app' : state} · {date(dueAt)}{attempts > 1 && ' · ' + attempts + ' attempts'}</span>
+                <Status tone={state === 'recorded' ? 'success' : state === 'failed' ? 'danger' : 'neutral'}>{state === 'recorded' ? 'recorded in app' : state}</Status>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {data?.settings && (
+        <section className="panel" aria-labelledby="comms-settings-heading">
+          <div className="sv-section-head">
+            <h3 id="comms-settings-heading" className="phase-section-heading">Upcoming-turn &amp; follow-up rules</h3>
+          </div>
+          <form className="phase-form" key={JSON.stringify(data.settings)} onSubmit={event => void saveSettings(event)}>
+            <div className="sv-form-grid">
+              <label className="phase-field">
+                <span>Upcoming-turn alert threshold (waiting positions ahead)</span>
+                <input className="ui-input" type="number" name="upcomingTurnThreshold" min={1} max={10} defaultValue={data.settings.upcomingTurnThreshold} required />
+              </label>
+              <label className="phase-field">
+                <span>Follow-up delay after completion (minutes)</span>
+                <input className="ui-input" type="number" name="followupDelayMinutes" min={5} max={10080} defaultValue={data.settings.followupDelayMinutes} required />
+              </label>
+            </div>
+            <label className="check">
+              <input type="checkbox" name="followupEnabled" defaultChecked={data.settings.followupEnabled} /> Enable opt-in post-service follow-up invitations
+            </label>
+            <label className="phase-field">
+              <span>Custom follow-up prompt (optional)</span>
+              <input className="ui-input" name="followupMessage" maxLength={280} defaultValue={data.settings.followupMessage} />
+            </label>
+            <div><Button type="submit" variant="primary" disabled={busy}>Save notification rules</Button></div>
+          </form>
+        </section>
+      )}
+
+      {data && (
+        <section className="panel" aria-labelledby="comms-templates-heading">
+          <div className="sv-section-head">
+            <h3 id="comms-templates-heading" className="phase-section-heading">Notification &amp; email templates</h3>
+          </div>
+          <form className="phase-form" onSubmit={event => void saveTemplate(event)}>
+            <div className="sv-form-grid">
+              <label className="phase-field">
+                <span>Channel</span>
+                <select className="ui-input" value={channel} onChange={event => selectTemplate(event.target.value as 'in-app' | 'email', eventType)}>
+                  <option value="in-app">In-app notice</option>
+                  <option value="email">Local email template (sandbox preview)</option>
+                </select>
+              </label>
+              <label className="phase-field">
+                <span>Event type</span>
+                <select className="ui-input" value={eventType} onChange={event => selectTemplate(channel, event.target.value)}>
+                  {eventsList.map(ev => <option key={ev} value={ev}>{labels[ev] ?? ev}</option>)}
+                </select>
+              </label>
+            </div>
+            <label className="phase-field">
+              <span>Template subject (allowlisted variables like {'{{customerName}}'}, {'{{serviceName}}'}, {'{{token}}'})</span>
+              <input className="ui-input" value={subject} maxLength={160} onChange={event => setSubject(event.target.value)} required placeholder="Subject" />
+            </label>
+            <label className="phase-field">
+              <span>Template body</span>
+              <textarea className="ui-input" value={body} rows={3} maxLength={1200} onChange={event => setBody(event.target.value)} required placeholder="Safe text template body" />
+            </label>
+            {channel === 'email' && (
+              <label className="phase-field">
+                <span>Synthetic sandbox recipient</span>
+                <input className="ui-input" value={recipient} maxLength={120} onChange={event => setRecipient(event.target.value)} />
+              </label>
+            )}
+            <div className="phase-actions">
+              <Button type="submit" variant="primary" disabled={busy}>Save template version</Button>
+              <Button type="button" disabled={busy} onClick={() => void previewTemplate()}>Preview template</Button>
+              {channel === 'email' && <Button type="button" disabled={busy} onClick={() => void runTestEmail()}>Test synthetic email capture</Button>}
+            </div>
+          </form>
+          {preview && (
+            <div className="booking-notice mt-3" role="status">
+              <p><strong>Rendered preview:</strong> {preview.subject}</p>
+              <p className="mt-1">{preview.body}</p>
+              {preview.outcome && <p className="muted mt-1">Local capture outcome: {preview.outcome} · External delivery: {preview.externalDelivery ? 'enabled' : 'disabled'}</p>}
+            </div>
+          )}
+          {Boolean(data.templates?.length) && (
+            <ul className="queue-events mt-3" aria-label="Configured templates">
+              {data.templates?.map(item => <li key={item.channel + ':' + item.eventType}>{item.channel} · {item.eventType} · v{item.version}</li>)}
+            </ul>
+          )}
+        </section>
+      )}
+    </div>
+  )
 }

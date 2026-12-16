@@ -33,19 +33,20 @@ export function applyAppearance(theme: Theme) {
 
 export function useAppearance() {
   const [theme, setTheme] = useState<Theme>(readStoredTheme)
-  const [appearance, setAppearance] = useState<Appearance>(() => resolveAppearance(readStoredTheme()))
+  const [systemAppearance, setSystemAppearance] = useState<Appearance>(() => resolveAppearance('system'))
+  const appearance: Appearance = theme === 'system' ? systemAppearance : theme
 
   useEffect(() => {
-    setAppearance(applyAppearance(theme))
+    applyAppearance(theme)
     if (theme !== 'system' || typeof window === 'undefined' || !window.matchMedia) return
     const media = window.matchMedia('(prefers-color-scheme: dark)')
-    const onChange = () => setAppearance(applyAppearance('system'))
+    const onChange = () => setSystemAppearance(applyAppearance('system'))
     media.addEventListener('change', onChange)
     return () => media.removeEventListener('change', onChange)
   }, [theme])
 
   const toggleAppearance = () => {
-    setTheme(resolveAppearance(theme) === 'dark' ? 'light' : 'dark')
+    setTheme(appearance === 'dark' ? 'light' : 'dark')
   }
 
   return { theme, setTheme, appearance, toggleAppearance }

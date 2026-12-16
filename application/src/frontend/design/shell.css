@@ -11,7 +11,7 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-  padding: var(--s5) var(--s4) var(--s6);
+  padding: var(--s4) var(--s3);
   border-inline-end: 1px solid var(--line);
   background: var(--secondary);
 }
@@ -21,7 +21,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--s2);
-  padding: var(--s1) var(--s2) var(--s5);
+  padding: 0 var(--s2) var(--s3);
 }
 
 .sv-sidebar-head > a {
@@ -37,8 +37,8 @@
 .sv-branch-box {
   display: grid;
   gap: var(--s2);
-  margin-bottom: var(--s4);
-  padding: var(--s3) var(--s2);
+  margin-bottom: var(--s3);
+  padding: var(--s2);
   border-block: 1px solid var(--line);
 }
 
@@ -93,16 +93,16 @@
 .sv-nav {
   display: flex;
   flex-direction: column;
-  gap: .2rem;
+  gap: .125rem;
 }
 
 .sv-nav-group {
-  margin-top: var(--s4);
-  padding-top: var(--s3);
+  margin-top: var(--s2);
+  padding-top: var(--s2);
   border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  gap: .2rem;
+  gap: .125rem;
 }
 
 .sv-nav-caption {
@@ -116,7 +116,7 @@
   display: flex;
   align-items: center;
   gap: var(--s3);
-  min-height: 2.625rem;
+  min-height: 2.15rem;
   width: 100%;
   text-align: start;
   border: 0;
@@ -124,7 +124,7 @@
   background: transparent;
   color: var(--secondary-ink);
   cursor: pointer;
-  padding: var(--s2) var(--s3);
+  padding: .3rem var(--s3);
   font-size: .875rem;
   font-weight: 540;
   text-decoration: none;
@@ -145,11 +145,20 @@
 }
 
 .sv-sidebar-foot {
-  margin-top: auto;
-  padding-top: var(--s4);
+  margin-top: var(--s3);
+  padding-top: var(--s3);
   border-top: 1px solid var(--line);
   display: grid;
   gap: var(--s2);
+}
+
+@media (min-width: 52.01rem) {
+  .sv-sidebar {
+    position: sticky;
+    top: 0;
+    max-height: 100dvh;
+    overflow-y: auto;
+  }
 }
 
 .sv-account-chip {

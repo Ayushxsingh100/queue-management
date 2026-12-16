@@ -122,7 +122,8 @@
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: var(--s2);
+  flex-wrap: wrap;
+  gap: var(--s1) var(--s3);
   padding: 0 clamp(var(--s4), 3vw, var(--s6)) var(--s2);
 }
 

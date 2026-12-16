@@ -814,6 +814,13 @@ export function PhaseTwo({ brand }: { brand: string }) {
             <div className="mt-4"><a className="sv-button sv-button--secondary" href="/">Return to Samayvo</a></div>
           </section>
         )}
+        {available && evalAccessRoute && !isEvaluation && (
+          <section className="sv-panel auth-panel" aria-labelledby="eval-inactive-heading">
+            <h1 id="eval-inactive-heading" className="phase-title">Evaluation gate inactive</h1>
+            <p className="muted mt-3">Invitation-only evaluation gating applies only in hosted synthetic evaluation mode.</p>
+            <div className="mt-4"><a className="sv-button sv-button--secondary" href="/workspace">Open workspace</a></div>
+          </section>
+        )}
         {available && isEvaluation && evalAccessRoute && <EvaluationGateScreen capabilities={caps} onUpdated={refreshCaps} />}
         {available && isEvaluation && !evalAccessRoute && !evalGateOpen && (
           <EvaluationGateScreen capabilities={caps} restrictedNotice onUpdated={refreshCaps} />

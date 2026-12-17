@@ -52,7 +52,11 @@ async function prepareEvalHarness(overrides: Partial<EvaluationBindings> = {}, f
       challenge_ts: new Date(now).toISOString(),
     })
   })
-  const worker = createEvaluationWorker({ fetchFn: siteverifyFetch as unknown as typeof fetch, clock: () => now })
+  const worker = createEvaluationWorker({
+    requireExternalAccess: false,
+    fetchFn: siteverifyFetch as unknown as typeof fetch,
+    clock: () => now,
+  })
   const d1 = testSQLiteBinding(db)
   let queryCount = 0
   const instrumentedDb = {
@@ -160,6 +164,24 @@ it('keeps checked-in wrangler.evaluation.jsonc template fail-closed and rejects 
       { waitUntil() {} } as unknown as ExecutionContext,
     )
     expect(defaultRes.status).toBe(503)
+
+    // Omitting external Access configuration in the default hosted entrypoint fails closed (503)
+    const missingExternalRes = await evaluationDefault.fetch!(
+      new Request(evalOrigin + '/api/health') as Parameters<NonNullable<typeof evaluationDefault.fetch>>[0],
+      h.env,
+      { waitUntil() {} } as unknown as ExecutionContext,
+    )
+    expect(missingExternalRes.status).toBe(503)
+    expect(await missingExternalRes.json()).toEqual({ error: { code: 'evaluation_external_access_invalid' } })
+
+    // Disabled evaluation configuration rejects /api/health BEFORE serving status
+    const disabledHealthRes = await evaluationDefault.fetch!(
+      new Request(evalOrigin + '/api/health') as Parameters<NonNullable<typeof evaluationDefault.fetch>>[0],
+      { ...h.env, EVALUATION_ENABLED: 'false' },
+      { waitUntil() {} } as unknown as ExecutionContext,
+    )
+    expect(disabledHealthRes.status).toBe(503)
+    expect(await disabledHealthRes.json()).toEqual({ error: { code: 'evaluation_disabled' } })
 
     // Production Worker stays separate with identity off and cannot enter evaluation mode
     const prodCap = await production.fetch(
@@ -520,6 +542,84 @@ it('enforces closed registration gate, hosted RP WebAuthn, expiring bootstrap, b
     } finally { seedDb.close() }
   } finally {
     await browser.close()
+    h.db.close()
+  }
+})
+
+it('enforces Worker-first marketing/static/unknown route policy in evaluation-worker and wrangler.evaluation.jsonc', async () => {
+  const raw = readFileSync(new URL('../../wrangler.evaluation.jsonc', import.meta.url), 'utf8').replace(/^\s*\/\/.*$/gm, '')
+  const cfg = JSON.parse(raw) as { assets?: { run_worker_first?: unknown; not_found_handling?: unknown } }
+  expect(cfg.assets?.run_worker_first).toBe(true)
+  expect(cfg.assets?.not_found_handling).toBe('none')
+
+  const assets: Fetcher = {
+    async fetch(input) {
+      const path = new URL(typeof input === 'string' || input instanceof URL ? String(input) : input.url).pathname
+      if (path === '/index.html') {
+        return new Response('<!doctype html><div id="root"></div>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })
+      }
+      if (path === '/favicon.svg') {
+        return new Response('<svg/>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } })
+      }
+      if (path === '/assets/app-123.js') {
+        return new Response('console.log(1)', {
+          status: 200,
+          headers: { 'Content-Type': 'application/javascript', 'Cache-Control': 'public, max-age=31536000, immutable' },
+        })
+      }
+      if (path === '/queue.webmanifest' || path === '/queue-sw.js' || path === '/queue-icon-192.png') {
+        return new Response('{}', { status: 200, headers: { 'Cache-Control': 'no-cache' } })
+      }
+      return new Response('Not Found', { status: 404 })
+    },
+  } as Fetcher
+
+  const h = await prepareEvalHarness({ ASSETS: assets })
+  try {
+    // Generic marketing routes + trailing-slash variants + /eval-access serve HTML with evaluation CSP + noindex
+    for (const path of ['/', '/product', '/product/', '/solutions', '/solutions/', '/about', '/about/', '/security', '/security/', '/get-started', '/get-started/', '/eval-access', '/eval-access/']) {
+      const res = await h.send(path, { accept: 'text/html' })
+      expect(res.status, path).toBe(200)
+      expect(res.headers.get('X-Robots-Tag')).toBe('noindex, nofollow')
+      expect(res.headers.get('Content-Security-Policy')).toContain('https://challenges.cloudflare.com')
+      expect(res.headers.get('Cache-Control')).toBe('private, no-store')
+    }
+
+    // Safe static assets preserve immutable/no-cache headers and add nosniff + noindex
+    const jsRes = await h.send('/assets/app-123.js')
+    expect(jsRes.status).toBe(200)
+    expect(jsRes.headers.get('Cache-Control')).toContain('immutable')
+    expect(jsRes.headers.get('X-Content-Type-Options')).toBe('nosniff')
+    expect(jsRes.headers.get('X-Robots-Tag')).toBe('noindex, nofollow')
+
+    for (const staticPath of ['/favicon.svg', '/queue.webmanifest', '/queue-sw.js', '/queue-icon-192.png']) {
+      const res = await h.send(staticPath)
+      expect(res.status, staticPath).toBe(200)
+      expect(res.headers.get('X-Robots-Tag')).toBe('noindex, nofollow')
+    }
+    expect((await h.send('/assets/missing.js')).status).toBe(404)
+
+    // Unknown and protected SPA routes NEVER fall back to index.html without a valid gate cookie
+    for (const gatedPath of ['/unknown-route', '/unknown-route/', '/workspace/', '/platform/', '/auth/signin']) {
+      const htmlRes = await h.send(gatedPath, { accept: 'text/html' })
+      expect(htmlRes.status, gatedPath).toBe(403)
+      expect(await htmlRes.text()).toContain('Invitation required')
+      const apiRes = await h.send(gatedPath)
+      expect(apiRes.status).toBe(403)
+    }
+
+    // Invited gate unlocks SPA HTML for unknown & protected routes with evaluationSecurityHeaders
+    const gateRes = await h.send('/api/v2/evaluation/gate', { method: 'POST', gate: h.accessSecret })
+    const gateCookie = (gateRes.headers.get('Set-Cookie') ?? '').split(';')[0]!
+    for (const spaPath of ['/workspace', '/workspace/', '/platform', '/unknown-route']) {
+      const okHtml = await h.send(spaPath, { cookie: gateCookie, accept: 'text/html' })
+      expect(okHtml.status, spaPath).toBe(200)
+      expect(okHtml.headers.get('X-Robots-Tag')).toBe('noindex, nofollow')
+    }
+  } finally {
     h.db.close()
   }
 })

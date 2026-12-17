@@ -22,9 +22,10 @@
   margin-inline: auto;
   padding: var(--s3) clamp(var(--s4), 4vw, var(--s10));
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--s4);
+  gap: var(--s3) var(--s4);
 }
 
 .sv-site-brand {
@@ -42,8 +43,10 @@
 
 .sv-site-nav {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--s1);
+  max-width: 100%;
 }
 
 .sv-site-nav a {
@@ -72,8 +75,10 @@
 
 .sv-site-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--s2);
+  max-width: 100%;
 }
 
 .sv-site-menu-btn {

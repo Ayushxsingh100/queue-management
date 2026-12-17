@@ -3,7 +3,7 @@ import type { EvaluationBindings } from '../../src/infrastructure/cloudflare/eva
 import { QueueInvalidationRoom as Room } from '../../src/infrastructure/cloudflare/queue-room'
 
 const metricHeader = 'X-Test-Evaluation-Metrics'
-const empty = () => ({ statements: 0, rowsRead: 0, rowsWritten: 0 })
+const empty = () => ({ bindingCalls: 0, statements: 0, rowsRead: 0, rowsWritten: 0 })
 type Counts = ReturnType<typeof empty>
 
 function meterD1(db: D1Database, counts: Counts) {
@@ -20,12 +20,15 @@ function meterD1(db: D1Database, counts: Counts) {
     const proxy = {
       bind: (...values: unknown[]) => wrap(statement.bind(...values)),
       async all<T>() {
+        counts.bindingCalls++
         const result = await statement.all<T>()
         record(result)
         return result
       },
       async first<T>() {
-        const result = await proxy.all<T>()
+        counts.bindingCalls++
+        const result = await statement.all<T>()
+        record(result)
         return result.results[0] ?? null
       },
       raw() { throw new Error('Unmetered statement') },
@@ -37,6 +40,7 @@ function meterD1(db: D1Database, counts: Counts) {
   return {
     prepare: (sql: string) => wrap(db.prepare(sql)),
     async batch<T>(items: D1PreparedStatement[]) {
+      counts.bindingCalls++
       const result = await db.batch<T>(items.map(item => statements.get(item)!))
       result.forEach(record)
       return result
@@ -63,11 +67,28 @@ export class QueueInvalidationRoom extends Room {
     const before = { ...this.counts }
     const response = await super.fetch(request)
     return withMetrics(response, {
+      bindingCalls: this.counts.bindingCalls - before.bindingCalls,
       statements: this.counts.statements - before.statements,
       rowsRead: this.counts.rowsRead - before.rowsRead,
       rowsWritten: this.counts.rowsWritten - before.rowsWritten,
     })
   }
+}
+
+let activeVerifierHook: ((input: string | URL | Request, init?: RequestInit) => Promise<Response>) | undefined
+const cachedHandlers = new Map<string, ReturnType<typeof createEvaluationWorker>>()
+function getHandler(externalRequired: boolean) {
+  const key = externalRequired ? 'ext' : 'local'
+  let handler = cachedHandlers.get(key)
+  if (!handler) {
+    handler = createEvaluationWorker({
+      requireExternalAccess: externalRequired,
+      fetchFn: ((input: string | URL | Request, init?: RequestInit) =>
+        activeVerifierHook ? activeVerifierHook(input, init) : fetch(input, init)) as typeof fetch,
+    })
+    cachedHandlers.set(key, handler)
+  }
+  return handler
 }
 
 export default {
@@ -85,6 +106,7 @@ export default {
           const response = await rooms.get(id).fetch(...args)
           const metrics = JSON.parse(response.headers.get(metricHeader) ?? 'null') as Counts | null
           if (!metrics) throw new Error('Missing room metrics')
+          roomD1.bindingCalls += metrics.bindingCalls
           roomD1.statements += metrics.statements
           roomD1.rowsRead += metrics.rowsRead
           roomD1.rowsWritten += metrics.rowsWritten
@@ -92,10 +114,11 @@ export default {
         },
       }),
     } as typeof rooms
-    const handler = createEvaluationWorker({ fetchFn: (async (input, init) => {
+    activeVerifierHook = async (input, init) => {
       verifierRequests++
       return fetch(input, init)
-    }) as typeof fetch })
+    }
+    const handler = getHandler(env.EVALUATION_EXTERNAL_ACCESS === 'required')
     const response = await handler.fetch!(request, { ...env, DB: meterD1(env.DB, workerD1), QUEUE_ROOMS: meteredRooms },
       { ...ctx, waitUntil: (promise: Promise<unknown>) => { pending.push(promise) } })
     await Promise.all(pending)

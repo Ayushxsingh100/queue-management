@@ -1,6 +1,7 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { expect, test, type BrowserContext } from '@playwright/test'
+import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare'
 import { unstable_splitSqlQuery } from 'wrangler'
 import { digest, randomSecret } from '../../src/identity/protocol'
@@ -46,7 +47,26 @@ function applyCookieHeaders(headers: Headers, origin: string) {
   return parsed
 }
 
-async function mountHostedRoute(context: BrowserContext, runtime: Miniflare, evalOrigin: string) {
+async function createSyntheticAccessAuthority(team = 'synthetic-eval-team') {
+  const issuer = `https://${team}.cloudflareaccess.com`
+  const audience = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+  const { publicKey, privateKey } = await generateKeyPair('RS256')
+  const jwk = await exportJWK(publicKey)
+  jwk.kid = 'synthetic-eval-kid-1'
+  jwk.alg = 'RS256'
+  jwk.use = 'sig'
+  const sign = (email = 'synthetic-tester@synthetic-eval.invalid') => new SignJWT({ email, type: 'app' })
+    .setProtectedHeader({ alg: 'RS256', kid: jwk.kid! })
+    .setIssuer(issuer)
+    .setAudience(audience)
+    .setSubject('synthetic-access-sub-1')
+    .setIssuedAt()
+    .setExpirationTime('15m')
+    .sign(privateKey)
+  return { issuer, audience, certsUrl: `${issuer}/cdn-cgi/access/certs`, jwk, sign }
+}
+
+async function mountHostedRoute(context: BrowserContext, runtime: Miniflare, evalOrigin: string, accessJwt?: string) {
   const urlObj = new URL(evalOrigin)
   await context.route(`${evalOrigin}/**`, async route => {
     const req = route.request()
@@ -54,6 +74,9 @@ async function mountHostedRoute(context: BrowserContext, runtime: Miniflare, eva
     const headers = new Headers()
     for (const [k, v] of Object.entries(rawHeaders)) {
       if (!k.startsWith(':') && k.toLowerCase() !== 'content-length') headers.set(k, v)
+    }
+    if (accessJwt && !headers.has('Cf-Access-Jwt-Assertion')) {
+      headers.set('Cf-Access-Jwt-Assertion', accessJwt)
     }
     const cookies = await context.cookies(evalOrigin)
     if (cookies.length > 0 && !headers.has('Cookie')) {
@@ -99,12 +122,17 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
   const staffKey = randomSecret(32)
   const guestBookingKey = randomSecret(32)
   const now = Date.now()
+  const accessAuth = await createSyntheticAccessAuthority()
+  const accessJwt = await accessAuth.sign()
 
   const commonBindings = {
     APP_MODE: 'evaluation',
     EVALUATION_ENABLED: 'true',
     EVALUATION_SUSPENDED: 'false',
     EVALUATION_ACCESS_MODE: 'closed',
+    EVALUATION_EXTERNAL_ACCESS: 'required',
+    EVALUATION_ACCESS_ISSUER: accessAuth.issuer,
+    EVALUATION_ACCESS_AUDIENCE: accessAuth.audience,
     EVALUATION_ALLOWED_HOST: evalHost,
     APP_ORIGIN: evalOrigin,
     WEBAUTHN_RP_ID: evalHost,
@@ -114,6 +142,21 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
     TURNSTILE_SITE_KEY: turnstileSiteKey,
     TURNSTILE_SECRET_KEY: turnstileSecret,
     EVALUATION_ACCESS_SECRET: accessSecret,
+  }
+
+  const testOutbound = (request: Request) => {
+    if (request.url === accessAuth.certsUrl) return Response.json({ keys: [accessAuth.jwk] })
+    if (request.url !== 'https://challenges.cloudflare.com/turnstile/v0/siteverify') {
+      return new Response('blocked_egress', { status: 403 })
+    }
+    return (async () => {
+      const payload = await request.json() as { secret?: string; response?: string }
+      const token = payload.response ?? ''
+      const [, action] = token.split(':')
+      const success = payload.secret === turnstileSecret && token.length >= 10 && !usedTokens.has(token)
+      if (success) usedTokens.add(token)
+      return Response.json({ success, hostname: evalHost, action: action || 'track', challenge_ts: new Date().toISOString() })
+    })()
   }
 
   const runtime = new Miniflare(convertV4MiniflareOptions({
@@ -148,27 +191,10 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
           directory: resolve('dist'),
           binding: 'ASSETS',
           routerConfig: { has_user_worker: true },
-          run_worker_first: [
-            '/', '/about', '/eval-access', '/robots.txt', '/api', '/api/*', '/app', '/app/*',
-            '/auth', '/auth/*', '/workspace', '/workspace/*', '/platform', '/platform/*',
-            '/profile/*', '/book/*', '/embed/*', '/appointment/*', '/queue-pass/*',
-            '/waiting/*', '/waitlist-pass/*', '/guest-access/*',
-          ],
-          assetConfig: { not_found_handling: 'single-page-application' },
+          run_worker_first: true,
+          assetConfig: { not_found_handling: 'none' },
         },
-        outboundService(request: Request) {
-          if (request.url !== 'https://challenges.cloudflare.com/turnstile/v0/siteverify') {
-            return new Response('blocked_egress', { status: 403 })
-          }
-          return (async () => {
-            const payload = await request.json() as { secret?: string; response?: string }
-            const token = payload.response ?? ''
-            const [, action] = token.split(':')
-            const success = payload.secret === turnstileSecret && token.length >= 10 && !usedTokens.has(token)
-            if (success) usedTokens.add(token)
-            return Response.json({ success, hostname: evalHost, action: action || 'track', challenge_ts: new Date().toISOString() })
-          })()
-        },
+        outboundService: testOutbound,
       },
       {
         name: 'queue-management-evaluation-isolate-b',
@@ -180,19 +206,7 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
         durableObjects: {
           QUEUE_ROOMS: { className: 'QueueInvalidationRoom', scriptName: 'queue-management-evaluation-test' },
         },
-        outboundService(request: Request) {
-          if (request.url !== 'https://challenges.cloudflare.com/turnstile/v0/siteverify') {
-            return new Response('blocked_egress', { status: 403 })
-          }
-          return (async () => {
-            const payload = await request.json() as { secret?: string; response?: string }
-            const token = payload.response ?? ''
-            const [, action] = token.split(':')
-            const success = payload.secret === turnstileSecret && token.length >= 10 && !usedTokens.has(token)
-            if (success) usedTokens.add(token)
-            return Response.json({ success, hostname: evalHost, action: action || 'track', challenge_ts: new Date().toISOString() })
-          })()
-        },
+        outboundService: testOutbound,
       },
       {
         name: 'queue-management-evaluation-isolate-c',
@@ -204,6 +218,7 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
         durableObjects: {
           QUEUE_ROOMS: { className: 'QueueInvalidationRoom', scriptName: 'queue-management-evaluation-test' },
         },
+        outboundService: testOutbound,
       },
       {
         name: 'queue-management-evaluation-isolate-d',
@@ -215,6 +230,7 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
         durableObjects: {
           QUEUE_ROOMS: { className: 'QueueInvalidationRoom', scriptName: 'queue-management-evaluation-test' },
         },
+        outboundService: testOutbound,
       },
     ],
   }))
@@ -238,9 +254,12 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
     const callWorker = async (
       workerName: string,
       path: string,
-      init: { method?: string; headers?: Record<string, string>; body?: unknown } = {},
+      init: { method?: string; headers?: Record<string, string>; body?: unknown; omitAccess?: boolean } = {},
     ) => {
       const headers: Record<string, string> = { ...(init.headers ?? {}) }
+      if (!init.omitAccess && !Object.keys(headers).some(k => k.toLowerCase() === 'cf-access-jwt-assertion')) {
+        headers['Cf-Access-Jwt-Assertion'] = accessJwt
+      }
       if (workerName === 'queue-management-evaluation-isolate-b') headers['X-Test-Isolate'] = 'B'
       if (workerName === 'queue-management-evaluation-isolate-c') headers['X-Test-Isolate'] = 'C'
       if (workerName === 'queue-management-evaluation-isolate-d') headers['X-Test-Isolate'] = 'D'
@@ -257,22 +276,42 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
         body: init.body === undefined ? undefined : JSON.stringify(init.body),
       })
     }
-    const call = (path: string, init?: { method?: string; headers?: Record<string, string>; body?: unknown }) =>
+    const call = (path: string, init?: { method?: string; headers?: Record<string, string>; body?: unknown; omitAccess?: boolean }) =>
       callWorker('queue-management-evaluation-test', path, init)
 
-    // 1. Capabilities, generic access page CSP & strict HE-01 uninvited deny on private routes + catalogs
+    // 0. External Access assertion & alternate-hostname protection through real Workerd run_worker_first: true
+    for (const unauthPath of ['/', '/product', '/favicon.svg', '/queue.webmanifest', '/api/health', '/api/v2/capabilities']) {
+      expect((await call(unauthPath, { omitAccess: true })).status, unauthPath).toBe(403)
+    }
+    expect((await runtime.dispatchFetch('https://wrong-eval-host.example.workers.dev/api/health', {
+      headers: { 'Cf-Access-Jwt-Assertion': accessJwt },
+    })).status).toBe(503)
+
+    // 1. Capabilities, generic Samayvo website routes (+ trailing slashes), real static dist assets & strict HE-01 deny
     const capRes = await call('/api/v2/capabilities')
     expect(capRes.status).toBe(200)
     expect(await capRes.json()).toMatchObject({ identity: true, mode: 'evaluation', closed: true, invitationRequired: true, invited: false })
     expect((await call('/robots.txt')).status).toBe(200)
-    const evalAccessHtml = await call('/eval-access')
-    expect(evalAccessHtml.status).toBe(200)
-    expect(evalAccessHtml.headers.get('Content-Security-Policy')).toContain('https://challenges.cloudflare.com')
-    expect(evalAccessHtml.headers.get('X-Robots-Tag')).toBe('noindex, nofollow')
-
+    for (const route of ['/', '/product', '/product/', '/solutions', '/about', '/security', '/get-started', '/get-started/', '/eval-access', '/eval-access/']) {
+      const pageRes = await call(route, { headers: { Accept: 'text/html' } })
+      expect(pageRes.status, route).toBe(200)
+      expect(pageRes.headers.get('Content-Security-Policy')).toContain('https://challenges.cloudflare.com')
+      expect(pageRes.headers.get('X-Robots-Tag')).toBe('noindex, nofollow')
+      expect(pageRes.headers.get('Cache-Control')).toBe('private, no-store')
+    }
+    const builtBundle = readdirSync(resolve('dist/assets')).find(f => f.startsWith('index-') && f.endsWith('.js'))!
+    const jsAsset = await call(`/assets/${builtBundle}`)
+    expect(jsAsset.status).toBe(200)
+    expect(jsAsset.headers.get('X-Robots-Tag')).toBe('noindex, nofollow')
+    expect(jsAsset.headers.get('X-Content-Type-Options')).toBe('nosniff')
+    for (const staticPath of ['/favicon.svg', '/queue.webmanifest', '/queue-sw.js', '/queue-icon-192.png']) {
+      expect((await call(staticPath)).status, staticPath).toBe(200)
+    }
+    expect((await call('/assets/nonexistent-bundle.js', { headers: { Accept: 'text/html' } })).status).toBe(404)
+    for (const gated of ['/unknown-route', '/unknown-route/', '/workspace/', '/platform/', '/auth/signin', '/profile/synthetic-eval-studio', '/embed/synthetic-eval-studio']) {
+      expect((await call(gated, { headers: { Accept: 'text/html' } })).status, gated).toBe(403)
+    }
     expect((await call('/api/v2/public/synthetic-eval-studio/booking/catalog')).status).toBe(403)
-    expect((await call('/profile/synthetic-eval-studio', { headers: { Accept: 'text/html' } })).status).toBe(403)
-    expect((await call('/embed/synthetic-eval-studio', { headers: { Accept: 'text/html' } })).status).toBe(403)
     expect((await call('/api/v2/auth/signup/options', {
       headers: { 'X-Admission-Proof': 't-unauth:enroll' },
       body: { loginName: 'synthetic-outside' },
@@ -366,6 +405,7 @@ test('Phase 14 & 14.1: Workerd invitation gate, Turnstile siteverify, multi-isol
           Upgrade: 'websocket',
           Origin: evalOrigin,
           'Sec-WebSocket-Protocol': 'queue-v1',
+          'Cf-Access-Jwt-Assertion': accessJwt,
           Cookie: cookie,
           ...(workerName === 'queue-management-evaluation-isolate-b' ? { 'X-Test-Isolate': 'B' } : {}),
         },
@@ -570,6 +610,8 @@ test('HE-01, HE-02, HE-03 & CSP: real Chromium UI workflows with Turnstile widge
   const verifiedActions: string[] = []
   const usedTokens = new Set<string>()
   const now = Date.now()
+  const uiAccessAuth = await createSyntheticAccessAuthority('synthetic-eval-ui')
+  const uiAccessJwt = await uiAccessAuth.sign('ui-tester@synthetic-eval.invalid')
 
   const runtime = new Miniflare(convertV4MiniflareOptions({
     host: '127.0.0.1',
@@ -584,6 +626,9 @@ test('HE-01, HE-02, HE-03 & CSP: real Chromium UI workflows with Turnstile widge
         EVALUATION_ENABLED: 'true',
         EVALUATION_SUSPENDED: 'false',
         EVALUATION_ACCESS_MODE: 'closed',
+        EVALUATION_EXTERNAL_ACCESS: 'required',
+        EVALUATION_ACCESS_ISSUER: uiAccessAuth.issuer,
+        EVALUATION_ACCESS_AUDIENCE: uiAccessAuth.audience,
         EVALUATION_ALLOWED_HOST: evalHost,
         APP_ORIGIN: evalOrigin,
         WEBAUTHN_RP_ID: evalHost,
@@ -601,15 +646,11 @@ test('HE-01, HE-02, HE-03 & CSP: real Chromium UI workflows with Turnstile widge
         directory: resolve('dist'),
         binding: 'ASSETS',
         routerConfig: { has_user_worker: true },
-        run_worker_first: [
-          '/', '/about', '/eval-access', '/robots.txt', '/api', '/api/*', '/app', '/app/*',
-          '/auth', '/auth/*', '/workspace', '/workspace/*', '/platform', '/platform/*',
-          '/profile/*', '/book/*', '/embed/*', '/appointment/*', '/queue-pass/*',
-          '/waiting/*', '/waitlist-pass/*', '/guest-access/*',
-        ],
-        assetConfig: { not_found_handling: 'single-page-application' },
+        run_worker_first: true,
+        assetConfig: { not_found_handling: 'none' },
       },
       outboundService(request: Request) {
+        if (request.url === uiAccessAuth.certsUrl) return Response.json({ keys: [uiAccessAuth.jwk] })
         if (request.url !== 'https://challenges.cloudflare.com/turnstile/v0/siteverify') {
           return new Response('blocked_egress', { status: 403 })
         }
@@ -706,8 +747,8 @@ test('HE-01, HE-02, HE-03 & CSP: real Chromium UI workflows with Turnstile widge
       db.prepare(`UPDATE operation_calendars SET week=? WHERE business_id='biz-eval-studio'`).bind(open24x7),
     ])
 
-    await mountHostedRoute(operatorContext, runtime, evalOrigin)
-    await mountHostedRoute(testerContext, runtime, evalOrigin)
+    await mountHostedRoute(operatorContext, runtime, evalOrigin, uiAccessJwt)
+    await mountHostedRoute(testerContext, runtime, evalOrigin, uiAccessJwt)
     const opBehavior: { mode: 'auto' | 'expire-once' | 'error-once' | 'network-fail-once' } = { mode: 'auto' }
     const testerBehavior: { mode: 'auto' | 'expire-once' | 'error-once' | 'network-fail-once' } = { mode: 'auto' }
     await attachTurnstileHarness(operatorContext, opBehavior)

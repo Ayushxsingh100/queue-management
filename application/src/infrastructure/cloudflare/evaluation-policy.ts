@@ -79,7 +79,10 @@ export function isDisallowedEvaluationHost(hostname: string): boolean {
     !host.includes('.')
 }
 
-export function parseEvaluationConfig(env: Partial<EvaluationBindings>): EvaluationPolicy {
+export function parseEvaluationConfig(
+  env: Partial<EvaluationBindings>,
+  options: { requireExternalAccess?: boolean } = {},
+): EvaluationPolicy {
   if (env.APP_MODE !== 'evaluation') throw new EvaluationPolicyError(503, 'evaluation_mode_required')
   if (env.EVALUATION_SUSPENDED === 'true') throw new EvaluationPolicyError(503, 'evaluation_suspended')
   if (env.EVALUATION_ENABLED !== 'true') throw new EvaluationPolicyError(503, 'evaluation_disabled')
@@ -136,8 +139,10 @@ export function parseEvaluationConfig(env: Partial<EvaluationBindings>): Evaluat
     throw new EvaluationPolicyError(503, 'evaluation_access_secret_invalid')
   }
 
+  const requireExternalAccess = options.requireExternalAccess !== false
   let externalAccess: ExternalAccess | undefined
-  if (env.EVALUATION_EXTERNAL_ACCESS !== undefined ||
+  if (requireExternalAccess ||
+      env.EVALUATION_EXTERNAL_ACCESS !== undefined ||
       env.EVALUATION_ACCESS_ISSUER !== undefined || env.EVALUATION_ACCESS_AUDIENCE !== undefined) {
     const issuer = env.EVALUATION_ACCESS_ISSUER ?? ''
     const audience = env.EVALUATION_ACCESS_AUDIENCE ?? ''
@@ -626,8 +631,9 @@ export async function bootstrapEvaluationPlatform(
 export async function runEvaluationSchedulerTick(
   env: Partial<EvaluationBindings>,
   maxCapabilitiesPerTick = 3,
+  options: { requireExternalAccess?: boolean } = {},
 ) {
-  const policy = parseEvaluationConfig(env)
+  const policy = parseEvaluationConfig(env, options)
   if (!policy.schedulerEnabled) {
     throw new EvaluationPolicyError(503, 'evaluation_scheduler_disabled')
   }

@@ -63,7 +63,42 @@ function withEvaluationHeaders(response: Response): Response {
   })
 }
 
-const PUBLIC_GENERIC_SPA_PATHS = new Set(['/', '/about', '/eval-access', '/index.html'])
+const PUBLIC_GENERIC_SPA_PATHS = new Set([
+  '/',
+  '/product',
+  '/solutions',
+  '/about',
+  '/security',
+  '/get-started',
+  '/eval-access',
+  '/index.html',
+])
+
+function normalizeRoutePath(pathname: string): string {
+  if (pathname === '/') return '/'
+  const trimmed = pathname.replace(/\/+$/, '')
+  return trimmed || '/'
+}
+
+function isSafeStaticAssetPath(pathname: string): boolean {
+  return pathname.startsWith('/assets/') ||
+    pathname === '/favicon.svg' ||
+    pathname === '/queue.webmanifest' ||
+    pathname === '/queue-sw.js' ||
+    /^\/queue-icon-\d+\.png$/.test(pathname)
+}
+
+function withStaticAssetHeaders(response: Response): Response {
+  const headers = new Headers(response.headers)
+  headers.set('X-Content-Type-Options', 'nosniff')
+  headers.set('Referrer-Policy', 'no-referrer')
+  headers.set('X-Robots-Tag', 'noindex, nofollow')
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  })
+}
 
 export interface EvaluationRuntimeHooks {
   admission?: AdmissionVerifier
@@ -71,6 +106,8 @@ export interface EvaluationRuntimeHooks {
   fetchFn?: typeof fetch
   clock?: () => number
   roomRateLimit?: number
+  /** Local test harnesses only; default hosted entrypoint always enforces external Access. */
+  requireExternalAccess?: boolean
 }
 
 async function hasMaintainerAuthority(
@@ -114,7 +151,7 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
   return {
     async fetch(request, env, context) {
       try {
-        const policy = parseEvaluationConfig(env)
+        const policy = parseEvaluationConfig(env, { requireExternalAccess: hooks.requireExternalAccess ?? true })
         const config = parseConfig('production', policy.origin)
         const url = new URL(request.url)
         if (url.origin !== policy.origin) return fail(503, 'evaluation_origin_mismatch')
@@ -261,19 +298,20 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
         }
 
         // Generic public landing / access page / non-sensitive shell documents (zero synthetic tenant data)
-        if ((request.method === 'GET' || request.method === 'HEAD') && PUBLIC_GENERIC_SPA_PATHS.has(url.pathname)) {
+        if ((request.method === 'GET' || request.method === 'HEAD') && PUBLIC_GENERIC_SPA_PATHS.has(normalizeRoutePath(url.pathname))) {
           if (env.ASSETS) {
-            const assetPath = url.pathname === '/' || url.pathname === '/index.html' ? '/index.html' : '/index.html'
-            const assetRes = await env.ASSETS.fetch(new Request(new URL(assetPath, url.origin), { method: request.method }))
+            const assetRes = await env.ASSETS.fetch(new Request(new URL('/index.html', url.origin), { method: request.method }))
             if (assetRes.ok) return withEvaluationHeaders(assetRes)
           }
         }
 
-        // Non-sensitive static assets when served directly through the Worker harness
-        if ((request.method === 'GET' || request.method === 'HEAD') &&
-            (url.pathname.startsWith('/assets/') || url.pathname === '/queue.webmanifest' ||
-              url.pathname === '/queue-sw.js' || url.pathname.startsWith('/queue-icon-'))) {
-          if (env.ASSETS) return env.ASSETS.fetch(request)
+        // Non-sensitive static assets routed through default Worker-first asset handling
+        if ((request.method === 'GET' || request.method === 'HEAD') && isSafeStaticAssetPath(url.pathname)) {
+          if (env.ASSETS) {
+            const assetRes = await env.ASSETS.fetch(request)
+            if (assetRes.status === 404) return fail(404, 'asset_not_found')
+            return withStaticAssetHeaders(assetRes)
+          }
         }
 
         // HE-01 & HE-05: Enforce valid server-backed invitation session BEFORE database-state or Turnstile checks
@@ -367,9 +405,9 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
         }
 
         // Protected SPA HTML routes (only served when invited & not suspended, forcing narrow Turnstile CSP)
-        if (request.method === 'GET' && !url.pathname.startsWith('/app') && !url.pathname.startsWith('/api/')) {
+        if ((request.method === 'GET' || request.method === 'HEAD') && !url.pathname.startsWith('/app') && !url.pathname.startsWith('/api/')) {
           if (env.ASSETS) {
-            const assetRes = await env.ASSETS.fetch(new Request(new URL('/index.html', url.origin), { method: 'GET' }))
+            const assetRes = await env.ASSETS.fetch(new Request(new URL('/index.html', url.origin), { method: request.method }))
             if (assetRes.ok) return withEvaluationHeaders(assetRes)
           }
         }
@@ -388,7 +426,7 @@ export function createEvaluationWorker(hooks: EvaluationRuntimeHooks = {}): Expo
     },
 
     async scheduled(_controller, env) {
-      await runEvaluationSchedulerTick(env)
+      await runEvaluationSchedulerTick(env, 3, { requireExternalAccess: hooks.requireExternalAccess ?? true })
     },
   }
 }

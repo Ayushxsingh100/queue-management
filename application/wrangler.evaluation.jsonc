@@ -13,31 +13,8 @@
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    "not_found_handling": "single-page-application",
-    "run_worker_first": [
-      "/",
-      "/about",
-      "/eval-access",
-      "/robots.txt",
-      "/api",
-      "/api/*",
-      "/app",
-      "/app/*",
-      "/auth",
-      "/auth/*",
-      "/workspace",
-      "/workspace/*",
-      "/platform",
-      "/platform/*",
-      "/profile/*",
-      "/book/*",
-      "/embed/*",
-      "/appointment/*",
-      "/queue-pass/*",
-      "/waiting/*",
-      "/waitlist-pass/*",
-      "/guest-access/*"
-    ]
+    "not_found_handling": "none",
+    "run_worker_first": true
   },
   "vars": {
     "APP_MODE": "evaluation",

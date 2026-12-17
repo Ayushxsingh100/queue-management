@@ -37,8 +37,10 @@ export function useAppearance() {
   const appearance: Appearance = theme === 'system' ? systemAppearance : theme
 
   useEffect(() => {
-    applyAppearance(theme)
-    if (theme !== 'system' || typeof window === 'undefined' || !window.matchMedia) return
+    const resolved = applyAppearance(theme)
+    if (theme !== 'system') return
+    setSystemAppearance(resolved)
+    if (typeof window === 'undefined' || !window.matchMedia) return
     const media = window.matchMedia('(prefers-color-scheme: dark)')
     const onChange = () => setSystemAppearance(applyAppearance('system'))
     media.addEventListener('change', onChange)

@@ -58,3 +58,30 @@ test('website satisfies desktop, tablet, mobile and 320px reflow without overflo
   await page.getByRole('link', { name: 'Security' }).last().click()
   await expect(page).toHaveURL(/\/security$/)
 })
+
+test('resyncs system appearance when OS preference changes while explicit theme is active', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' })
+  await page.goto('/')
+  const preview = page.locator('.sv-hero-figure img')
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'system')
+  await expect(page.locator('html')).toHaveAttribute('data-appearance', 'light')
+  const lightSrc = await preview.getAttribute('src')
+
+  // Select explicit Light theme, then flip OS preference to dark while React ignores media listener
+  await page.getByRole('button', { name: 'Appearance' }).click()
+  await page.getByRole('radio', { name: 'Light' }).check()
+  await page.keyboard.press('Escape')
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+
+  await page.emulateMedia({ colorScheme: 'dark' })
+
+  // Switch back to System theme and confirm React appearance state + DOM match OS dark
+  await page.getByRole('button', { name: 'Appearance' }).click()
+  await page.getByRole('radio', { name: 'System' }).check()
+  await page.keyboard.press('Escape')
+
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'system')
+  await expect(page.locator('html')).toHaveAttribute('data-appearance', 'dark')
+  await expect(page.getByRole('button', { name: 'Switch to light theme' })).toBeVisible()
+  await expect(preview).not.toHaveAttribute('src', lightSrc ?? '')
+})

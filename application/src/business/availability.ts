@@ -21,10 +21,16 @@ export async function availability(store: Store, session: Session, business: str
 export async function bookingSlots(store: Store, business: string, search: URLSearchParams, scope: Query, except?: string) {
   const branch = id(search.get('branchId')), service = id(search.get('serviceId'))
   const filter = search.get('staffId') ? id(search.get('staffId')) : null
+  const advanced = search.get('advanced') === '1'
+  const cursor = advanced ? search.get('cursor') : null
+  const match = cursor?.match(/^(\d+):([a-z0-9-]{1,64})$/)
+  if (cursor && !match) return invalid()
   const from = Number(search.get('from')), to = Number(search.get('to'))
+  const after = match ? Number(match[1]) : from
+  if (!Number.isSafeInteger(after) || after < from || after >= to) return invalid()
   const now = Date.now()
   if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < now - DAY ||
-      to <= from || to - from > 7 * DAY || to > now + 367 * DAY) return invalid()
+      to <= from || to - from > (advanced ? 14 : 7) * DAY || to > now + 367 * DAY) return invalid()
   const eligible = await store.list<Capacity>(query(`
     SELECT st.id AS staffId,b.time_zone AS branchZone,coalesce(json_extract(p.profile_json,'$.timezone'),'UTC') AS businessZone,
       sv.duration_minutes AS duration,sv.before_minutes AS before,sv.after_minutes AS after,sv.notice_minutes AS notice,
@@ -42,13 +48,14 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
       AND coalesce(cat.active,1)=1 AND ${scope.text}
       AND (st.user_id IS NULL OR EXISTS(SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id
         WHERE m.business_id=st.business_id AND m.user_id=st.user_id AND m.status='active' AND u.status='active'))
-    ORDER BY st.id LIMIT 16`,business,service,branch,filter,filter,...scope.values))
-  if (!eligible.length) return {slots:[]}
+    ORDER BY st.id LIMIT ?`,business,service,branch,filter,filter,...scope.values,advanced ? 32 : 16))
+  if (advanced && !filter && eligible.length === 32) throw new Rejected(409,'availability_choose_provider')
+  if (!eligible.length) return {slots:[],nextCursor:undefined}
   const plan=await store.first<{limit:number;effective:number;existingDate:string|null}>(query(`
     SELECT e.booking_limit AS "limit",e.effective,
       (SELECT local_day FROM appointments WHERE business_id=e.business_id AND id=?) AS existingDate
     FROM platform_entitlements e WHERE e.business_id=? AND ${scope.text}`,except??null,business,...scope.values))
-  if (plan && !plan.effective && !plan.existingDate) return {slots:[]}
+  if (plan && !plan.effective && !plan.existingDate) return {slots:[],nextCursor:undefined}
   const [rules, serviceRule, approvedLeaves] = await Promise.all([
     store.list<Rule>(query(`
       SELECT scope,staff_id AS staffId,week,overrides,blocked FROM operation_calendars WHERE business_id=?
@@ -61,17 +68,25 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
     store.list<{ staffId: string; start: number; end: number }>(query(`
       SELECT staff_id AS staffId,starts_at AS start,ends_at AS end FROM staff_leave_requests
       WHERE business_id=? AND status='approved' AND staff_id IN(SELECT value FROM json_each(?))
-        AND starts_at<? AND ends_at>? AND ${scope.text} LIMIT 200`,
+        AND starts_at<? AND ends_at>? AND ${scope.text} LIMIT 201`,
       business, JSON.stringify(eligible.map(staff=>staff.staffId)), to+480*60000, from-480*60000, ...scope.values)),
   ])
+  if (approvedLeaves.length > 200) throw new Rejected(409,'availability_window_too_busy')
   const common = rules.filter(rule=>rule.scope !== 'staff')
-  if (common.length !== 2) return {slots:[]}
-  const occupied = await store.list<{staffId:string;start:number;end:number}>(query(`
+  if (common.length !== 2) return {slots:[],nextCursor:undefined}
+  const occupied = await store.list<{staffId:string|null;start:number;end:number}>(query(`
     SELECT staff_id AS staffId,occupied_from AS start,occupied_to AS end FROM appointments
     WHERE business_id=? AND staff_id IN(SELECT value FROM json_each(?))
       AND status IN ('pending','confirmed','checked-in','waiting','serving')
-      AND id<>? AND occupied_from<? AND occupied_to>? AND ${scope.text} LIMIT 3970`,
-    business,JSON.stringify(eligible.map(staff=>staff.staffId)),except ?? '',to+480*60000,from-480*60000,...scope.values))
+      AND id<>? AND occupied_from<? AND occupied_to>? AND ${scope.text}
+    UNION ALL
+    SELECT NULL,c.occupied_from,c.occupied_to FROM scheduling_requirements r
+      LEFT JOIN scheduling_resource_replacements x ON x.business_id=r.business_id AND x.original_id=r.resource_id AND x.appointment_id=?
+      JOIN scheduling_claims c ON c.business_id=r.business_id AND c.resource_id=coalesce(x.replacement_id,r.resource_id)
+    WHERE r.business_id=? AND r.branch_id=? AND r.service_id=? AND c.appointment_id<>?
+      AND c.occupied_from<? AND c.occupied_to>? AND ${scope.text} LIMIT 3970`,
+    business,JSON.stringify(eligible.map(staff=>staff.staffId)),except ?? '',to+480*60000,after-480*60000,...scope.values,
+    except ?? '',business,branch,service,except ?? '',to+480*60000,after-480*60000,...scope.values))
   if (occupied.length > 3969) throw new Rejected(409,'availability_window_too_busy')
   const first=eligible[0]!
   const fullDays = first.dailyLimit===null ? [] : await store.list<{local_day:string}>(query(`
@@ -119,14 +134,29 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
       }] : []),
     ]
     const blocked = [...applicable.flatMap(rule=>JSON.parse(rule.blocked) as InstantRange[]),
-      ...occupied.filter(item=>item.staffId===staff.staffId),
+      ...occupied.filter(item=>item.staffId===null || item.staffId===staff.staffId),
       ...approvedLeaves.filter(item=>item.staffId===staff.staffId)]
-    return findAvailability({from,to,now,calendars,blocked,durationMinutes:staff.duration,
+    return findAvailability({from:after,to,now,calendars,blocked,durationMinutes:staff.duration,
       beforeMinutes:staff.before,afterMinutes:staff.after,noticeMinutes:staff.notice,advanceMinutes:staff.advance,
       limit:128}).filter(slot=>dateAllowed(bookingDay(staff.branchZone,slot.start),staff.staffId)).map(slot=>({...staff,...slot}))
   })
   slots.sort((a,b)=>a.start-b.start || a.staffId.localeCompare(b.staffId))
-  return {slots:slots.slice(0,128)}
+  const page = match ? slots.filter(slot=>slot.start>after || slot.staffId.localeCompare(match[2]!)>0) : slots
+  const limit = advanced ? 50 : 128
+  const last = page[limit-1]
+  let displayed=page.slice(0,limit)
+  if(advanced && search.get('optimize')==='1') {
+    // Rank only the current keyset page. Use the nearest reserved edge after applying buffers.
+    const ranked=displayed.map(slot=>{
+      const from=slot.start-slot.before*60000, to=slot.end+slot.after*60000
+      const nearby=occupied.filter(item=>item.staffId===slot.staffId)
+      const proximity=nearby.reduce((closest,item)=>Math.min(closest,Math.abs(from-item.end),Math.abs(item.start-to)),Infinity)
+      return {slot,proximity}
+    })
+    ranked.sort((a,b)=>a.proximity-b.proximity || a.slot.start-b.slot.start || a.slot.staffId.localeCompare(b.slot.staffId))
+    displayed=ranked.map(item=>item.slot)
+  }
+  return {slots:displayed,nextCursor:last && page.length>limit ? String(last.start)+':'+last.staffId : undefined}
 }
 
 export function bookingDay(timeZone: string, start: number) {

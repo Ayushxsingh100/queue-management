@@ -6,6 +6,7 @@ import { AppointmentCheckInQr } from './queue-qr'
 import { VisitNotifications } from './communications'
 import { GuestPayment } from './payment'
 import { AppointmentJobs } from './appointment-jobs'
+import { AdvancedScheduling } from './advanced-scheduling'
 import { BookingAssistant, type AssistantBranch, type AssistantService, type AssistantStaff, type AssistantSelection } from './booking-assistant'
 import { timePreferenceDistance } from '../domain/booking-assistant'
 import './appointments.css'
@@ -58,6 +59,8 @@ function apptTone(status: string): Tone {
 
 function bookingError(error: unknown) {
   if (error instanceof ApiFailure) {
+    if (error.code === 'availability_choose_provider') return 'Choose a provider to narrow this availability search.'
+    if (error.code === 'availability_window_too_busy') return 'Choose a shorter availability window or a specific provider.'
     if (error.status === 409) return 'The selected time or appointment state has changed. Refresh before trying again.'
     if (error.status === 404) return 'This booking or appointment is unavailable.'
     if (error.status === 429) return 'Too many requests. Try again later.'
@@ -89,6 +92,11 @@ function formattedDate(value: number, timeZone = 'UTC') {
   return new Intl.DateTimeFormat(undefined, { timeZone, dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value))
 }
 
+function formattedSlot(value: number, timeZone: string) {
+  return new Intl.DateTimeFormat(undefined,{timeZone,month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'shortOffset'})
+    .format(value)
+}
+
 function formattedTimeOnly(value: number, timeZone = 'UTC') {
   return new Intl.DateTimeFormat(undefined, { timeZone, timeStyle: 'short' }).format(new Date(value))
 }
@@ -117,8 +125,8 @@ export function BookingForm({ slug, branch, service }: BookingSelection & { slug
   )
 }
 
-function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initialBranch, service: initialService }:
-  BookingSelection & { endpoint: string; guest: boolean; onBooked?: () => void; assistantQueueLink?: string }) {
+function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, branch: initialBranch, service: initialService }:
+  BookingSelection & { endpoint: string; guest: boolean; onBooked?: () => void; assistantQueueLink?: string; allowGroup?: boolean }) {
   const [catalog, setCatalog] = useState<Catalog>()
   const [branchId, setBranch] = useState('')
   const [serviceId, setService] = useState('')
@@ -139,6 +147,17 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
   const [contact, setContact] = useState('')
   const [notes, setNotes] = useState('')
   const [answers, setAnswers] = useState<string[]>([])
+  const [advancedEnabled, setAdvancedEnabled] = useState(false)
+  const [automaticAvailable, setAutomaticAvailable] = useState(false)
+  const [automatic, setAutomatic] = useState(false)
+  const [groupCapacity, setGroupCapacity] = useState('')
+  const [dependentGrant, setDependentGrant] = useState('')
+  const [overrideReason, setOverrideReason] = useState('')
+  const [dependents, setDependents] = useState<{id:string;name:string}[]>([])
+  const [alternatives, setAlternatives] = useState<{id:string;name:string;timeZone:string;slots:Slot[]}[]>()
+  const [nextBranch, setNextBranch] = useState<string>()
+  const [currentWindow, setCurrentWindow] = useState<URLSearchParams>()
+  const [nextCursor, setNextCursor] = useState<string>()
   const [editingStep1, setEditingStep1] = useState(false)
   const [reviewing, setReviewing] = useState(false)
   const pending = useRef<{ fingerprint: string; key: string; guestKey?: string }>(undefined)
@@ -188,8 +207,19 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
     }
   }, [status])
 
+  useEffect(() => {
+    if (guest || !branchId) return
+    const controller=new AbortController()
+    void call<{id:string;name:string}[]>(endpoint+'/scheduling/'+encodeURIComponent(branchId)+'/dependents',{signal:controller.signal})
+      .then(options=>{ if(!controller.signal.aborted) setDependents(options) })
+      .catch(()=>{ if(!controller.signal.aborted) setDependents([]) })
+    return ()=>controller.abort()
+  }, [guest,endpoint,branchId])
+
   function resetSlots() {
     setSlots(undefined); setSelected(''); setStatus('')
+    setAlternatives(undefined); setNextBranch(undefined); setNextCursor(undefined); setCurrentWindow(undefined)
+    setAutomatic(false); setGroupCapacity(''); setDependentGrant(''); setOverrideReason('')
     setEditingStep1(false); setReviewing(false)
   }
 
@@ -210,12 +240,16 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
     if (selection.notes) setNotes(selection.notes)
     setBusy(true); resetSlots(); setConfirmation(undefined)
     const query = new URLSearchParams({
-      branchId: selection.branchId, serviceId: selection.serviceId, from: String(localDayBoundary(selection.date, b.timeZone)),
+      branchId: selection.branchId, serviceId: selection.serviceId, advanced:'1', from: String(localDayBoundary(selection.date, b.timeZone)),
       to: String(localDayBoundary(new Date(parsed + dayRange).toISOString().slice(0, 10), b.timeZone)),
     })
     if (selection.staffId) query.set('staffId', selection.staffId)
     try {
-      const result = await call<{ slots: Slot[] }>(endpoint + (guest ? '/slots?' : '/booking/slots?') + query)
+      const result = await call<{ slots: Slot[]; nextCursor?:string; automaticAllocation?:boolean; advancedScheduling?:boolean }>(endpoint + (guest ? '/slots?' : '/booking/slots?') + query)
+      setCurrentWindow(query)
+      setNextCursor(result.nextCursor)
+      setAdvancedEnabled(Boolean(result.advancedScheduling))
+      setAutomaticAvailable(Boolean(result.automaticAllocation) && !selection.staffId)
       const available = result.slots.filter(slot => localDate(slot.start, b.timeZone) === selection.date)
       const preference = selection.preference
       if (preference) {
@@ -229,11 +263,40 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
     finally { setBusy(false) }
   }
 
+  async function moreSlots() {
+    if (!nextCursor || !currentWindow || busy) return
+    setBusy(true)
+    try {
+      const page=new URLSearchParams(currentWindow)
+      page.set('cursor',nextCursor)
+      const result=await call<{slots:Slot[];nextCursor?:string}>(endpoint+(guest?'/slots?':'/booking/slots?')+page)
+      setSlots(previous=>[...(previous??[]),...result.slots])
+      setNextCursor(result.nextCursor)
+    } catch(error) { setStatus(bookingError(error)) }
+    finally { setBusy(false) }
+  }
+  async function findAlternatives(after?: string) {
+    if (!guest || !currentWindow || busy) return
+    setBusy(true)
+    try {
+      const window=new URLSearchParams(currentWindow)
+      if (after) window.set('branchCursor',after)
+      const result=await call<{branches:NonNullable<typeof alternatives>;nextBranch?:string}>(endpoint+'/alternatives?'+window,{},'slots')
+      setAlternatives(previous=>after ? [...(previous??[]),...result.branches] : result.branches)
+      setNextBranch(result.nextBranch)
+    } catch(error) { setStatus(bookingError(error)) }
+    finally { setBusy(false) }
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!selectedSlot || !service || !branch || busy) return
     const payload = {
       branchId, serviceId, staffId: selectedSlot.staffId, start: selectedSlot.start,
+      ...(automatic && !repeatMode ? {allocationMode:'auto'} : {}),
+      ...(!repeatMode && !guest && groupCapacity ? {groupCapacity:Number(groupCapacity)} : {}),
+      ...(!repeatMode && !guest && dependentGrant ? {dependentGrantId:dependentGrant} : {}),
+      ...(!repeatMode && !guest && overrideReason.trim() ? {overrideReason:overrideReason.trim()} : {}),
       customerName: customerName.trim(),
       contact: contact.trim(),
       notes: notes.trim(),
@@ -346,7 +409,8 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
   const step3Active = !step1Expanded && Boolean(selectedSlot) && !reviewing
   const step4Active = !step1Expanded && Boolean(selectedSlot) && reviewing
   const currentStep = confirmation ? 5 : step4Active ? 4 : step3Active ? 3 : !step1Expanded ? 2 : 1
-  const slotStaffName = selectedSlot ? (staff.find(item => item.id === selectedSlot.staffId)?.name ?? 'Available staff member') : ''
+  const slotStaffName = automatic ? 'Assigned when the appointment is booked' :
+    selectedSlot ? (staff.find(item => item.id === selectedSlot.staffId)?.name ?? 'Available staff member') : ''
 
   return (
     <section className="panel grid gap-4" aria-labelledby={guest ? 'guest-booking-heading' : 'staff-booking-heading'}>
@@ -546,6 +610,18 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
         <p role="status" className="muted">No appointments are available for this date and selection.</p>
       )}
 
+      {!confirmation && guest && slots?.length===0 && currentWindow && !alternatives && <Button type="button" disabled={busy} onClick={()=>void findAlternatives()}>Check other branches</Button>}
+      {!confirmation && alternatives && <div aria-live="polite">
+        {alternatives.length===0 && <p>{nextBranch ? 'No matching slot in these branches.' : 'No alternative branches have a matching slot.'}</p>}
+        {alternatives.map(item=><div key={item.id}>
+          <h3>{item.name}</h3>
+          {item.slots.map(slot=><Button key={slotKey(slot)} type="button" disabled={busy}
+            onClick={()=>void loadSlots({branchId:item.id,serviceId,staffId:slot.staffId,date:localDate(slot.start,item.timeZone)})}>
+            Check {formattedSlot(slot.start,item.timeZone)} · {item.timeZone}
+          </Button>)}
+        </div>)}
+        {nextBranch && <Button type="button" disabled={busy} onClick={()=>void findAlternatives(nextBranch)}>Check more branches</Button>}
+      </div>}
       {!confirmation && guest && branch && service && !waitlistLink && (
         <details>
           <summary>Join the waitlist for this service</summary>
@@ -561,6 +637,23 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
 
       {!confirmation && !step1Expanded && branch && service && slots && slots.length > 0 && (
         <form className="booking-form" onSubmit={event => void submit(event)}>
+          {automaticAvailable && selectedSlot && !repeatMode && !reviewing && <label className="booking-field">
+            <span><input type="checkbox" checked={automatic} onChange={event=>{setAutomatic(event.target.checked);setOverrideReason('')}} /> Allocate an eligible provider when booking</span>
+          </label>}
+          {allowGroup && advancedEnabled && selectedSlot && !repeatMode && !reviewing && <Field label="Group capacity (optional, zero-price services)">
+            <input className="ui-input" type="number" min="1" max="50" value={groupCapacity} onChange={event=>{setGroupCapacity(event.target.value);setDependentGrant('')}} />
+          </Field>}
+          {allowGroup && advancedEnabled && selectedSlot && !repeatMode && !reviewing && !automatic && <Field label="Manual allocation reason (optional)">
+            <input className="ui-input" maxLength={200} value={overrideReason} onChange={event=>setOverrideReason(event.target.value)} />
+          </Field>}
+          {!guest && !!dependents.length && selectedSlot && !repeatMode && !reviewing && <Field label="Authorized beneficiary">
+            <select className="ui-input" value={dependentGrant} onChange={event=>{setDependentGrant(event.target.value);setGroupCapacity('')}}>
+              <option value="">No delegated beneficiary</option>
+              {dependents.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </Field>}
+          {nextCursor && !reviewing && <Button type="button" disabled={busy} onClick={()=>void moreSlots()}>Load more times</Button>}
+
           {!reviewing && (
             <fieldset disabled={busy}>
               <legend className="booking-subhead">Available times ({branch.timeZone})</legend>
@@ -576,7 +669,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, branch: initi
                       checked={selected === slotKey(slot)}
                       onChange={event => { setSelected(event.target.value); setReviewing(false) }}
                     />
-                    <span>{formattedDate(slot.start, branch.timeZone)} · {staff.find(item => item.id === slot.staffId)?.name ?? 'Available staff member'}</span>
+                    <span>{formattedSlot(slot.start, branch.timeZone)} · {staff.find(item => item.id === slot.staffId)?.name ?? 'Available staff member'}</span>
                   </label>
                 ))}
               </div>
@@ -1316,7 +1409,8 @@ export function Appointments({ id, canCreate = false, policyBranches }: {
         )}
       </div>
 
-      {creating && canCreate && <BookForm endpoint={base} guest={false} onBooked={() => setRevision(value => value + 1)} />}
+      {creating && canCreate && <BookForm endpoint={base} guest={false} allowGroup={Boolean(policyBranches?.length)} onBooked={() => setRevision(value => value + 1)} />}
+      {!!policyBranches?.length && <AdvancedScheduling endpoint={base} branches={policyBranches} />}
       {!!policyBranches?.length && <BookingPolicyEditor endpoint={base} branches={policyBranches} />}
       {canCreate && <GuestRecoveryPanel endpoint={base} />}
       {canCreate && <SeriesManagerPanel endpoint={base} onChanged={() => setRevision(value => value + 1)} />}

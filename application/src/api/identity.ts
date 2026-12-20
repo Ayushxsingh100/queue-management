@@ -1,3 +1,5 @@
+import { configureScheduling, dependentOptions, groupCommand, schedulingDesk } from '../business/scheduling'
+import { alternativeBookingSlots } from '../business/booking'
 import { Hono, type Context } from 'hono'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import { bodyLimit } from 'hono/body-limit'
@@ -351,6 +353,23 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     await admitPublic('slots',c)
     return c.json(await publicSlots(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))),new URL(c.req.url).searchParams))
   })
+  app.get('/public/:slug/booking/alternatives', async c => {
+    await admitPublic('slots',c)
+    const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
+    await abuseBudget(store,'public-branch-suggestions',business,40)
+    return c.json(await alternativeBookingSlots(store,business,new URL(c.req.url).searchParams))
+  })
+  const schedulePath='/workspaces/:id/scheduling/:branch'
+  app.get(schedulePath, async c => c.json(await schedulingDesk(store,identifier(c.req.param('id')),
+    identifier(c.req.param('branch')),await requireSession(c,true),c.req.query('cursor'))))
+  app.post(schedulePath, async c => {
+    await configureScheduling(store,identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c,true),await input(c))
+    return c.body(null,204)
+  })
+  app.get(schedulePath+'/dependents', async c => c.json(await dependentOptions(store,identifier(c.req.param('id')),
+    identifier(c.req.param('branch')),await requireSession(c,true))))
+  app.post(schedulePath+'/groups', async c => c.json(await groupCommand(store,identifier(c.req.param('id')),
+    identifier(c.req.param('branch')),await requireSession(c,true),await input(c),c.req.header('Idempotency-Key') ?? '')))
   app.post('/public/:slug/booking/appointments', async c => {
     await admitPublic('reserve',c)
     const key=c.req.header('Idempotency-Key') ?? '',data=await input(c)

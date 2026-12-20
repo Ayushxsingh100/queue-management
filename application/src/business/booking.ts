@@ -2,14 +2,19 @@ import { bookingDay, bookingSlots } from './availability'
 import { id, integer, items, text, invalid } from './operations-input'
 import { appointmentGuard, operationalGuard } from './operational-permissions'
 import { workspaceGuard } from './profile'
-import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
+import { and, DB_NOW, guardedWrite, requireFresh, sessionGuard, type Session } from '../identity/authority'
 import { recurrenceStarts } from '../domain/recurrence'
 import { isConstraint } from '../identity/passkeys'
 import { digest, Rejected, validSecret } from '../identity/protocol'
 import { query, type Query, type Store } from '../persistence/d1/store'
 
+import { dependentScope, schedulingAssert, schedulingAudit, schedulingSettings } from './scheduling'
+
 const minute = 60000
 const unavailable = () => new Rejected(404,'appointment_unavailable')
+function operationalGuardForScheduling(session: Session | undefined, business: string, branch: string) {
+  return session ? operationalGuard(session,business,'schedule.manage',{branch:query('?',branch)},true) : query('0')
+}
 const stale = () => new Rejected(409,'slot_unavailable')
 const publicScope = (business: string) => query(`EXISTS(SELECT 1 FROM businesses b JOIN business_profiles p ON p.business_id=b.id
   WHERE b.id=? AND b.status='active' AND p.published=1)`,business)
@@ -93,7 +98,64 @@ export async function catalog(store: Store, business: string, branchFilter?: str
 export async function publicSlots(store: Store, business: string, params: URLSearchParams) {
   const result = await bookingSlots(store,business,params,publicOpenScope(business))
   const revRow = await store.first<{ version: number }>(query(`SELECT version FROM business_schedule_revision WHERE business_id=?`, business))
-  return {scheduleRevision: revRow?.version ?? 0, slots:result.slots.map(({staffId,start,end})=>({staffId,start,end}))}
+  const settings=params.get('advanced')==='1' ? await schedulingSettings(store,business,id(params.get('branchId')),publicOpenScope(business)) : undefined
+  return {scheduleRevision: revRow?.version ?? 0, automaticAllocation:Boolean(settings && settings.allocation!=='selected'),
+    slots:result.slots.map(({staffId,start,end,branchZone})=>({staffId,start,end,
+      ...(params.get('advanced')==='1' ? {timeZone:branchZone} : {})})),
+    ...(result.nextCursor && params.get('advanced')==='1' ? {nextCursor:result.nextCursor} : {})}
+}
+
+export async function alternativeBookingSlots(store: Store, business: string, params: URLSearchParams) {
+  const branch=id(params.get('branchId')), service=id(params.get('serviceId'))
+  const after=params.get('branchCursor') ? id(params.get('branchCursor')) : ''
+  const scope=publicOpenScope(business)
+  const input=new URLSearchParams(params)
+  input.set('advanced','1')
+  input.delete('cursor')
+  if ((await bookingSlots(store,business,input,scope)).slots.length) return {branches:[]}
+  const branches=await store.list<{id:string;name:string;timeZone:string}>(query(
+    'SELECT b.id,b.display_name AS name,o.time_zone AS timeZone FROM scheduling_branch_settings p'
+    + ' JOIN branches b ON b.business_id=p.business_id AND b.id=p.branch_id'
+    + ' JOIN operation_branches o ON o.business_id=b.business_id AND o.id=b.id'
+    + ' JOIN operation_service_branches s ON s.business_id=b.business_id AND s.branch_id=b.id'
+    + ' WHERE b.business_id=? AND b.id<>? AND b.id>? AND p.suggest_public=1 AND o.active=1 AND s.service_id=? AND '+scope.text
+    + ' ORDER BY b.id LIMIT 3', business,branch,after,service,...scope.values))
+  const suggestions=[]
+  for (const alternative of branches.slice(0,2)) {
+    const candidate = new URLSearchParams(input)
+    candidate.set('branchId',alternative.id)
+    candidate.delete('staffId')
+    const {slots} = await bookingSlots(store,business,candidate,scope)
+    if (slots.length) suggestions.push({...alternative,slots:slots.slice(0,5).map(({start,end,staffId})=>({start,end,staffId}))})
+  }
+  return {branches:suggestions,nextBranch:branches.length>2 ? branches[1]?.id : undefined}
+}
+
+async function automaticProvider(store: Store, business: string, branch: string, service: string, start: number, authority: Query) {
+  const settings=await schedulingSettings(store,business,branch,authority)
+  if (!settings || settings.allocation==='selected') throw stale()
+  const params=new URLSearchParams({branchId:branch,serviceId:service,from:String(start),to:String(start+480*minute),advanced:'1'})
+  const candidates=(await bookingSlots(store,business,params,authority)).slots.filter(slot=>slot.start===start)
+  if (!candidates.length) throw stale()
+  const state=await store.first<{version:number;lastStaffId:string}>(query(
+    'SELECT version,last_staff_id AS lastStaffId FROM scheduling_allocation WHERE business_id=? AND branch_id=? AND service_id=?',business,branch,service))
+  const ids=candidates.map(slot=>slot.staffId).sort()
+  const next=ids.find(value=> value>(state?.lastStaffId ?? '')) ?? ids[0]!
+  let staff=settings.allocation==='round-robin' ? next : ids[0]!
+  if (settings.allocation==='workload') {
+    const loads=await store.list<{staffId:string;minutes:number}>(query(
+      'SELECT staff_id AS staffId,sum(ends_at-starts_at) AS minutes FROM appointments WHERE business_id=? AND branch_id=?'
+      +' AND local_day=? AND status NOT IN (\'cancelled\',\'no-show\') AND staff_id IN (SELECT value FROM json_each(?))'
+      +' GROUP BY staff_id',business,branch,bookingDay(candidates[0]!.branchZone,start),JSON.stringify(ids)))
+    const byStaff=new Map(loads.map(row=>[row.staffId,row.minutes]))
+    staff=[...ids].sort((a,b)=>(byStaff.get(a)??0)-(byStaff.get(b)??0) || a.localeCompare(b))[0]!
+  }
+  const stateGate=query('coalesce((SELECT version FROM scheduling_allocation WHERE business_id=? AND branch_id=? AND service_id=?),0)=?'
+    +' AND EXISTS(SELECT 1 FROM scheduling_branch_settings WHERE business_id=? AND branch_id=? AND allocation=?)',
+  business,branch,service,state?.version ?? 0,business,branch,settings.allocation)
+  const advance=query('INSERT INTO scheduling_allocation VALUES(?,?,?,?,1) ON CONFLICT(business_id,branch_id,service_id) '
+    +'DO UPDATE SET last_staff_id=excluded.last_staff_id,version=scheduling_allocation.version+1',business,branch,service,staff)
+  return { staff, gate:stateGate, advance }
 }
 
 const projection = `SELECT a.id,a.business_id AS businessId,a.branch_id AS branchId,a.service_id AS serviceId,
@@ -134,18 +196,39 @@ async function exactSlot(store: Store, business: string, branchId: string, servi
 export async function createBooking(store: Store, business: string, data: Record<string,unknown>, requestKey: string, session?: Session,
   offer?:{ cancelledId:string; waitlistId:string }) {
   if (!/^[a-zA-Z0-9-]{16,64}$/.test(requestKey) || !validSecret(data.guestKey)) return invalid()
-  const branchId=id(data.branchId), serviceId=id(data.serviceId), staffId=id(data.staffId)
-  const authority = session ? operationalGuard(session,business,'appointment.create',{branch:query('?',branchId)},true) : publicOpenScope(business)
+  const branchId=id(data.branchId), serviceId=id(data.serviceId)
+  if (data.allocationMode !== undefined && data.allocationMode !== 'auto') return invalid()
+  const automatic = data.allocationMode === 'auto' && !offer
+  const selectedStaff=automatic ? 'automatic-provider' : id(data.staffId)
+  const baseAuthority = session ? operationalGuard(session,business,'appointment.create',{branch:query('?',branchId)},true) : publicOpenScope(business)
   const start=integer(data.start,0,8_640_000_000_000_000)
+  const dependent = data.dependentGrantId == null ? null : id(data.dependentGrantId)
+  const group = data.groupCapacity == null ? null : integer(data.groupCapacity,1,50)
+  const reason = data.overrideReason == null ? null : text(data.overrideReason,200,true)
+  if ((dependent || group || reason) && (!session || offer) || (group && dependent) || (reason && automatic)) return invalid()
+  if (reason || group) requireFresh(session!)
+  const manager=operationalGuardForScheduling(session,business,branchId)
+  const authority=and(baseAuthority,
+    dependent && session ? dependentScope(business,branchId,session.userId,dependent) : query('1'),
+    (group || reason) && session ? and(manager,sessionGuard(session,true)) : query('1'),
+    group ? query('EXISTS(SELECT 1 FROM operation_services WHERE business_id=? AND id=? AND price_minor=0)'
+      +' AND EXISTS(SELECT 1 FROM scheduling_branch_settings WHERE business_id=? AND branch_id=?)',business,serviceId,business,branchId) : query('1'))
   const name=text(data.customerName,120,true), contact=text(data.contact,200), notes=text(data.notes,1000)
   const answers=items(data.answers ?? [],10,value=>text(value,350))
   const secret=await digest(data.guestKey)
-  const fingerprint=await digest(JSON.stringify([session?.userId ?? null,branchId,serviceId,staffId,start,name,contact,notes,answers,secret,
-    ...(offer ? [offer.cancelledId,offer.waitlistId] : [])]))
+  const fingerprint=await digest(JSON.stringify([session?.userId ?? null,branchId,serviceId,selectedStaff,start,name,contact,notes,answers,secret,
+    ...(offer ? [offer.cancelledId,offer.waitlistId] : []),
+    ...(dependent || group || reason ? [dependent,group,reason] : [])]))
   const earlier = await replay(store,business,requestKey,fingerprint,authority)
   if (earlier) return earlier
   let selected: Awaited<ReturnType<typeof exactSlot>>
-  try { selected=await exactSlot(store,business,branchId,serviceId,staffId,start,authority) }
+  let allocation: Awaited<ReturnType<typeof automaticProvider>> | undefined
+  let staffId: string
+  try {
+    allocation=automatic ? await automaticProvider(store,business,branchId,serviceId,start,authority) : undefined
+    staffId=allocation?.staff ?? selectedStaff
+    selected=await exactSlot(store,business,branchId,serviceId,staffId,start,authority)
+  }
   catch (error) {
     if (error instanceof Rejected && error.status===409) {
       const existing=await replay(store,business,requestKey,fingerprint,authority)
@@ -161,7 +244,7 @@ export async function createBooking(store: Store, business: string, data: Record
     AND o.starts_at=? AND o.expires_at>${DB_NOW} AND w.guest_digest=? AND a.status='cancelled'
     AND NOT EXISTS(SELECT 1 FROM booking_waitlist_withdrawals x WHERE x.business_id=w.business_id AND x.waitlist_id=w.id)
     AND a.branch_id=? AND a.service_id=? AND a.staff_id=?)`,
-    business,offer.cancelledId,offer.waitlistId,start,secret,branchId,serviceId,staffId)) : gate
+    business,offer.cancelledId,offer.waitlistId,start,secret,branchId,serviceId,staffId)) : allocation ? and(gate,allocation.gate) : gate
   const service=await store.first<{questions:string}>(query('SELECT questions FROM operation_services WHERE business_id=? AND id=?',business,serviceId))
   if (!service || (JSON.parse(service.questions) as unknown[]).length !== answers.length) return invalid()
   const appointment=crypto.randomUUID()
@@ -175,6 +258,13 @@ export async function createBooking(store: Store, business: string, data: Record
           AND NOT EXISTS(SELECT 1 FROM booking_receipts WHERE business_id=? AND request_key=?)`,
         business,appointment,branchId,serviceId,staffId,start,slot.end,start-slot.before*minute,slot.end+slot.after*minute,
         localDay,business,branchId,name,contact,notes,JSON.stringify(answers),secret,...commit.values,business,requestKey),
+      schedulingAssert(inserted),
+      ...(allocation ? [allocation.advance] : []),
+      ...(group ? [query('INSERT INTO scheduling_groups VALUES(?,?,?)',business,appointment,group)] : []),
+      ...(dependent && session ? [query('INSERT INTO scheduling_dependent_bookings VALUES(?,?,?,?)',
+        business,appointment,dependent,session.userId),schedulingAudit('scheduling.dependent.booking',session,business,appointment)] : []),
+      ...(reason && session ? [query('INSERT INTO scheduling_overrides VALUES(?,?,?,?)',business,appointment,session.userId,reason),
+        schedulingAudit('scheduling.allocation.override',session,business,appointment)] : []),
       ...(offer ? [query('UPDATE booking_waitlist_offers SET accepted_id=? WHERE business_id=? AND cancelled_id=? AND waitlist_id=? AND '+inserted.text,
         appointment,business,offer.cancelledId,offer.waitlistId,...inserted.values)] : []),
       query(`INSERT INTO booking_receipts SELECT ?,?,?,? WHERE ${inserted.text}`,business,requestKey,fingerprint,appointment,...inserted.values),
@@ -339,8 +429,8 @@ export async function rescheduleBooking(store: Store, scope: Query, data: Record
   const update=query(`UPDATE appointments AS a SET staff_id=?,starts_at=?,ends_at=?,occupied_from=?,occupied_to=?,local_day=?,
     version=version+1 WHERE ${allowed.text}`,staffId,start,slot.end,start-slot.before*minute,slot.end+slot.after*minute,localDay,...allowed.values)
   try {
-    const results=await store.batch([update,event(business,appointment,version+1,String(row.status),session?.userId ?? null,applied)])
-    if (!results[1]?.meta.changes) throw stale()
+    await store.batch([update,schedulingAssert(applied),
+      event(business,appointment,version+1,String(row.status),session?.userId ?? null,query('1'))])
   } catch (error) {
     if (isConstraint(error,'appointment_')) throw stale()
     throw error
@@ -625,5 +715,8 @@ export async function authorizedBookingCatalog(store:Store,business:string,sessi
 export async function authorizedBookingSlots(store:Store,business:string,session:Session,params:URLSearchParams) {
   const authority=operationalGuard(session,business,'appointment.create',{branch:query('?',id(params.get('branchId')))})
   if(!await store.first(query('SELECT 1 WHERE '+authority.text,...authority.values)))throw unavailable()
-  return {slots:(await bookingSlots(store,business,params,authority)).slots.map(({staffId,start,end})=>({staffId,start,end}))}
+  const {slots,nextCursor}=await bookingSlots(store,business,params,authority)
+  const settings=params.get('advanced')==='1' ? await schedulingSettings(store,business,id(params.get('branchId')),authority) : undefined
+  return {slots:slots.map(({staffId,start,end})=>({staffId,start,end})),nextCursor,
+    automaticAllocation:Boolean(settings && settings.allocation!=='selected'),advancedScheduling:Boolean(settings)}
 }

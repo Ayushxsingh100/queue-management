@@ -55,6 +55,8 @@ export const messages: Readonly<Record<string, string>> = {
   platform_unavailable: 'Your current account does not have platform authority.',
   platform_state_conflict: 'The platform state changed or this action is not currently available.',
   platform_admission_limit: 'New business onboarding is paused by the pilot policy.',
+  scheduling_conflict: 'The requested resource, seat, or capacity is no longer available. Reload scheduling and try again.',
+  scheduling_unavailable: 'This scheduling record is unavailable for your active branch and permissions.',
 }
 
 export function describeError(error: unknown) {

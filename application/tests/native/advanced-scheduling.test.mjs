@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { fork } from 'node:child_process'
+import { fork, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
@@ -114,4 +114,23 @@ test('populated v46 upgrade does not mutate appointments and rejects an incompat
   assert.equal(db.prepare('SELECT count(*) AS n FROM scheduling_requirements').get().n,1)
   assert.equal(db.prepare('SELECT count(*) AS n FROM appointments').get().n,2)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+})
+
+test('v47 backup and quarantined restore retain the scheduling claims and schema version',t=>{
+  const {db,file}=database(t)
+  setup(db);rules(db)
+  db.prepare(booking).get(...values('preserved','east','a'))
+  const folder=dirname(file)
+  const snapshot=join(folder,'backup.sqlite'), restored=join(folder,'restored.sqlite'), record=join(folder,'manifest.json')
+  const result=spawnSync(process.execPath,['scripts/backup-restore.mjs',file,snapshot,restored,record],{encoding:'utf8'})
+  assert.equal(result.status,0,result.stderr)
+  const manifest=JSON.parse(readFileSync(record,'utf8'))
+  assert.equal(manifest.sourceVersion,47)
+  assert.equal(manifest.targetVersion,47)
+  assert.equal(manifest.quarantined,true)
+  const copy=new DatabaseSync(restored)
+  try {
+    assert.equal(copy.prepare("SELECT count(*) AS n FROM scheduling_claims WHERE appointment_id='preserved'").get().n,2)
+    assert.deepEqual(copy.prepare('PRAGMA foreign_key_check').all(),[])
+  } finally { copy.close() }
 })

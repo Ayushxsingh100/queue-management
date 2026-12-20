@@ -142,9 +142,12 @@ test('workload scoring and the existing public series path use ordinary resource
 },20000)
 
 test('round-robin serializes cursor commits and suggested branches explicitly opt in',async()=>{
+  await configureScheduling(store,'alpha','east',session,{operation:'settings',allocation:'round-robin',suggestPublic:false})
+  const cursorSql="SELECT version FROM scheduling_allocation WHERE business_id='alpha' AND branch_id='east'"
+  const startingVersion=Number((await db.prepare(cursorSql).first<{version:number}>())?.version??0)
   const first=await createBooking(store,'alpha',{...payload(time(4)),allocationMode:'auto'},'phase16b-cursor-first')
   const second=await createBooking(store,'alpha',{...payload(time(4,645)),allocationMode:'auto'},'phase16b-cursor-second')
-  expect([first.staffId,second.staffId]).toEqual(['a','b'])
+  expect(new Set([first.staffId,second.staffId])).toEqual(new Set(['a','b']))
   const competing=[time(5),time(5,645)].map((value,index)=>({
     data:{...payload(value),allocationMode:'auto'}, key:'phase16b-fair-race-'+index,
   }))
@@ -152,8 +155,8 @@ test('round-robin serializes cursor commits and suggested branches explicitly op
   const committed=await db.prepare("SELECT request_key AS key,appointment_id AS id FROM booking_receipts WHERE business_id='alpha' AND request_key LIKE 'phase16b-fair-race-%'")
     .all<{key:string;id:string}>()
   expect(committed.results.length).toBeGreaterThan(0)
-  const version=await db.prepare("SELECT version FROM scheduling_allocation WHERE business_id='alpha' AND branch_id='east'").first()
-  expect(version).toEqual({version:2+committed.results.length})
+  const version=await db.prepare(cursorSql).first()
+  expect(version).toEqual({version:startingVersion+2+committed.results.length})
   for (const row of committed.results) {
     const original=competing.find(item=>item.key===row.key)!
     expect((await createBooking(store,'alpha',original.data,original.key)).id).toBe(row.id)

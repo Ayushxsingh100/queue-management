@@ -148,7 +148,9 @@ async function automaticProvider(store: Store, business: string, branch: string,
       +' AND local_day=? AND status NOT IN (\'cancelled\',\'no-show\') AND staff_id IN (SELECT value FROM json_each(?))'
       +' GROUP BY staff_id',business,branch,bookingDay(candidates[0]!.branchZone,start),JSON.stringify(ids)))
     const byStaff=new Map(loads.map(row=>[row.staffId,row.minutes]))
-    staff=[...ids].sort((a,b)=>(byStaff.get(a)??0)-(byStaff.get(b)??0) || a.localeCompare(b))[0]!
+    const least=Math.min(...ids.map(id=>byStaff.get(id)??0))
+    const tied=ids.filter(id=>(byStaff.get(id)??0)===least)
+    staff=tied.find(id=>id>(state?.lastStaffId??'')) ?? tied[0]!
   }
   const stateGate=query('coalesce((SELECT version FROM scheduling_allocation WHERE business_id=? AND branch_id=? AND service_id=?),0)=?'
     +' AND EXISTS(SELECT 1 FROM scheduling_branch_settings WHERE business_id=? AND branch_id=? AND allocation=?)',
@@ -213,7 +215,14 @@ export async function createBooking(store: Store, business: string, data: Record
     (group || reason) && session ? and(manager,sessionGuard(session,true)) : query('1'),
     group ? query('EXISTS(SELECT 1 FROM operation_services WHERE business_id=? AND id=? AND price_minor=0)'
       +' AND EXISTS(SELECT 1 FROM scheduling_branch_settings WHERE business_id=? AND branch_id=?)',business,serviceId,business,branchId) : query('1'))
-  const name=text(data.customerName,120,true), contact=text(data.contact,200), notes=text(data.notes,1000)
+  const name=dependent ? null : text(data.customerName,120,true)
+  const contact=dependent ? '' : text(data.contact,200)
+  const notes=text(data.notes,1000)
+  const beneficiary=query(`SELECT c.id,c.name FROM scheduling_dependent_grants g JOIN crm_customers c
+    ON c.business_id=g.business_id AND c.id=g.beneficiary_id
+    WHERE g.business_id=? AND g.branch_id=? AND g.id=? AND g.actor_id=?`,
+    business,branchId,dependent,session?.userId??null)
+  const appointmentName=dependent ? query('(SELECT name FROM ('+beneficiary.text+'))',...beneficiary.values) : query('?',name)
   const answers=items(data.answers ?? [],10,value=>text(value,350))
   const secret=await digest(data.guestKey)
   const fingerprint=await digest(JSON.stringify([session?.userId ?? null,branchId,serviceId,selectedStaff,start,name,contact,notes,answers,secret,
@@ -254,15 +263,17 @@ export async function createBooking(store: Store, business: string, data: Record
       query(`INSERT INTO appointments(business_id,id,branch_id,service_id,staff_id,starts_at,ends_at,occupied_from,occupied_to,
         local_day,status,customer_name,contact,notes,answers_json,guest_digest,created_at)
         SELECT ?,?,?,?,?,?,?,?,?,?,coalesce((SELECT CASE approval WHEN 'automatic' THEN 'confirmed' ELSE 'pending' END
-          FROM booking_branch_policy WHERE business_id=? AND branch_id=?),'pending'),?,?,?,?,?,${DB_NOW} WHERE ${commit.text}
+          FROM booking_branch_policy WHERE business_id=? AND branch_id=?),'pending'),${appointmentName.text},?,?,?,?,${DB_NOW} WHERE ${commit.text}
           AND NOT EXISTS(SELECT 1 FROM booking_receipts WHERE business_id=? AND request_key=?)`,
         business,appointment,branchId,serviceId,staffId,start,slot.end,start-slot.before*minute,slot.end+slot.after*minute,
-        localDay,business,branchId,name,contact,notes,JSON.stringify(answers),secret,...commit.values,business,requestKey),
+        localDay,business,branchId,...appointmentName.values,contact,notes,JSON.stringify(answers),secret,...commit.values,business,requestKey),
       schedulingAssert(inserted),
       ...(allocation ? [allocation.advance] : []),
       ...(group ? [query('INSERT INTO scheduling_groups VALUES(?,?,?)',business,appointment,group)] : []),
-      ...(dependent && session ? [query('INSERT INTO scheduling_dependent_bookings VALUES(?,?,?,?)',
-        business,appointment,dependent,session.userId),schedulingAudit('scheduling.dependent.booking',session,business,appointment)] : []),
+      ...(dependent && session ? [query('INSERT INTO scheduling_dependent_bookings(business_id,appointment_id,grant_id,actor_id,beneficiary_id)'
+        +' SELECT ?,?,?,?,id FROM ('+beneficiary.text+')',business,appointment,dependent,session.userId,...beneficiary.values),
+        schedulingAssert(query('EXISTS(SELECT 1 FROM scheduling_dependent_bookings WHERE business_id=? AND appointment_id=?)',business,appointment)),
+        schedulingAudit('scheduling.dependent.booking',session,business,appointment)] : []),
       ...(reason && session ? [query('INSERT INTO scheduling_overrides VALUES(?,?,?,?)',business,appointment,session.userId,reason),
         schedulingAudit('scheduling.allocation.override',session,business,appointment)] : []),
       ...(offer ? [query('UPDATE booking_waitlist_offers SET accepted_id=? WHERE business_id=? AND cancelled_id=? AND waitlist_id=? AND '+inserted.text,

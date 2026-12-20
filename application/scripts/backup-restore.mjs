@@ -43,6 +43,14 @@ try {
     const version=target.prepare("SELECT version FROM foundation_config WHERE key='schema_version'").get().version
     const directory=new URL('../migrations/',import.meta.url)
     const pending=readdirSync(directory).filter(name=>/^\d{4}_[a-z0-9_]+\.sql$/.test(name)&&Number(name.slice(0,4))>version).sort()
+    const schedulingChanges = version === 47 && pending.some(name=>name.startsWith('0048_')) ?
+      target.prepare(`SELECT
+        coalesce(sum(a.status IN ('cancelled','completed','no-show')),0) AS terminal,
+        coalesce(sum(a.status NOT IN ('cancelled','completed','no-show') AND NOT EXISTS (
+          SELECT 1 FROM scheduling_claims c WHERE c.business_id=x.business_id AND c.appointment_id=x.appointment_id
+            AND c.resource_id=x.replacement_id)),0) AS missing
+        FROM scheduling_resource_replacements x JOIN appointments a
+          ON a.business_id=x.business_id AND a.id=x.appointment_id`).get() : undefined
     target.exec('BEGIN IMMEDIATE')
     try {
       for(const name of pending)target.exec(readFileSync(new URL(name,directory),'utf8'))
@@ -75,6 +83,10 @@ try {
     candidateHistory=recheckBusinessHistory(target)
     const queueHistory=Object.fromEntries(['queue_events','queue_outbox'].map(table=>[table,tableFingerprint(target,table,epoch)]))
     const changedCounts={platform_demo_allowlist:0,restore_quarantine:1}
+    if(schedulingChanges) {
+      changedCounts.scheduling_resource_replacements=baseline.counts.scheduling_resource_replacements-schedulingChanges.terminal
+      changedCounts.scheduling_claims=baseline.counts.scheduling_claims+schedulingChanges.missing
+    }
     for (const [table,count] of Object.entries(baseline.counts)) {
       assert.equal(queueHistory[table]?.rows??candidateHistory.counts[table],changedCounts[table]??count,
         `Restore changed row count for ${table}`)

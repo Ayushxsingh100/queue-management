@@ -180,14 +180,17 @@ export async function configureScheduling(store: Store, business: string, branch
 export function dependentScope(business: string, branch: string, actor: string, grant: string) {
   return query('EXISTS(SELECT 1 FROM scheduling_dependent_grants g JOIN crm_customers c ON c.business_id=g.business_id AND c.id=g.beneficiary_id'
     + " WHERE g.business_id=? AND g.branch_id=? AND g.actor_id=? AND g.id=? AND g.action='book' AND c.archived=0"
-    + ' AND g.revoked_at IS NULL AND g.expires_at>'+DB_NOW+')', business,branch,actor,grant)
+    + ' AND g.revoked_at IS NULL AND g.expires_at>'+DB_NOW
+    + ' AND NOT EXISTS(SELECT 1 FROM crm_active_merges x WHERE x.business_id=c.business_id AND x.source_id=c.id))', business,branch,actor,grant)
 }
 
 export async function dependentOptions(store: Store, business: string, branch: string, session: Session) {
   const scope = and(branchGuard(session,business,branch,'appointment.create'), branchEnabled(business,branch))
   return store.list(query('SELECT g.id,c.name FROM scheduling_dependent_grants g JOIN crm_customers c'
     + ' ON c.business_id=g.business_id AND c.id=g.beneficiary_id WHERE g.business_id=? AND g.branch_id=? AND g.actor_id=?'
-    + ' AND g.revoked_at IS NULL AND g.expires_at>'+DB_NOW+' AND c.archived=0 AND '+scope.text+' ORDER BY g.id LIMIT 50',
+    + ' AND g.revoked_at IS NULL AND g.expires_at>'+DB_NOW+' AND c.archived=0'
+    + ' AND NOT EXISTS(SELECT 1 FROM crm_active_merges x WHERE x.business_id=c.business_id AND x.source_id=c.id)'
+    + ' AND '+scope.text+' ORDER BY g.id LIMIT 50',
   business, branch, session.userId, ...scope.values))
 }
 

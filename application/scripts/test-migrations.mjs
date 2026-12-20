@@ -248,6 +248,16 @@ try {
     (SELECT uses_count FROM evaluation_invitations WHERE id='old-invite' AND revoked_at IS NOT NULL) AS uses,
     (SELECT count(*) FROM evaluation_activation) AS activations`), [{ sessions: 1, uses: 1, activations: 0 }])
   console.log('Local D1 v45 to v46 fenced prior sessions and invitations while preserving history.')
+  for (const file of ['0047_advanced_scheduling.sql','0048_scheduling_integrity.sql']) {
+    copyFileSync(join('migrations',file),join(migrations,file))
+    console.log(run(['migrations','apply','DB']).trim())
+    const expected=Number(file.slice(0,4))
+    assert.equal(select("SELECT version FROM foundation_config WHERE key='schema_version'")[0].version,expected)
+    assert.deepEqual(select("SELECT display_name FROM branches WHERE business_id='upgrade-tenant' AND id='main'"),
+      [{display_name:'Retained Fixture'}])
+    assert.deepEqual(select('PRAGMA foreign_key_check'),[])
+    console.log(`Local D1 staged upgrade to v${expected} preserved records and passed foreign_key_check.`)
+  }
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

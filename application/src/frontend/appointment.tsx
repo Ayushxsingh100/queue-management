@@ -154,6 +154,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
   const [dependentGrant, setDependentGrant] = useState('')
   const [overrideReason, setOverrideReason] = useState('')
   const [dependents, setDependents] = useState<{id:string;name:string}[]>([])
+  const beneficiary = repeatMode ? undefined : dependents.find(item=>item.id===dependentGrant)
   const [alternatives, setAlternatives] = useState<{id:string;name:string;timeZone:string;slots:Slot[]}[]>()
   const [nextBranch, setNextBranch] = useState<string>()
   const [currentWindow, setCurrentWindow] = useState<URLSearchParams>()
@@ -291,14 +292,18 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!selectedSlot || !service || !branch || busy) return
+    if (dependentGrant && !repeatMode && !beneficiary) {
+      setStatus('The selected beneficiary is unavailable. Refresh the booking form.')
+      return
+    }
     const payload = {
       branchId, serviceId, staffId: selectedSlot.staffId, start: selectedSlot.start,
       ...(automatic && !repeatMode ? {allocationMode:'auto'} : {}),
       ...(!repeatMode && !guest && groupCapacity ? {groupCapacity:Number(groupCapacity)} : {}),
-      ...(!repeatMode && !guest && dependentGrant ? {dependentGrantId:dependentGrant} : {}),
+      ...(!guest && beneficiary ? {dependentGrantId:beneficiary.id} : {}),
       ...(!repeatMode && !guest && overrideReason.trim() ? {overrideReason:overrideReason.trim()} : {}),
-      customerName: customerName.trim(),
-      contact: contact.trim(),
+      customerName: beneficiary?.name ?? customerName.trim(),
+      contact: beneficiary ? '' : contact.trim(),
       notes: notes.trim(),
       answers: service.questions.map((_, index) => (answers[index] ?? '').trim()),
     }
@@ -687,17 +692,18 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
                 name="customerName"
                 required
                 maxLength={100}
-                value={customerName}
+                value={beneficiary?.name ?? customerName}
+                readOnly={Boolean(beneficiary)}
                 onChange={event => setCustomerName(event.target.value)}
               />
-              <Input
+              {!beneficiary && <Input
                 id="booking-contact"
                 label="Contact (optional)"
                 name="contact"
                 maxLength={120}
                 value={contact}
                 onChange={event => setContact(event.target.value)}
-              />
+              />}
               {service.questions.map((question, index) => (
                 <Field key={index} label={question} className="booking-wide">
                   <input
@@ -775,7 +781,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
                 <div><dt>Branch</dt><dd>{branch.name}</dd></div>
                 <div><dt>Staff member</dt><dd>{slotStaffName}</dd></div>
                 <div><dt>Date &amp; time ({branch.timeZone})</dt><dd>{formattedDate(selectedSlot.start, branch.timeZone)}</dd></div>
-                <div><dt>Customer name</dt><dd>{customerName.trim() || '—'}</dd></div>
+                <div><dt>Customer name</dt><dd>{beneficiary?.name ?? (customerName.trim() || '—')}</dd></div>
                 {contact.trim() && <div><dt>Contact</dt><dd>{contact.trim()}</dd></div>}
                 {notes.trim() && <div><dt>Notes</dt><dd>{notes.trim()}</dd></div>}
                 {service.questions.map((question, index) => answers[index]?.trim() ? (
@@ -788,7 +794,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
           {selectedSlot && (step3Active || step4Active) && (
             <div className="sv-actions">
               {step3Active && (
-                <Button type="button" disabled={busy || !customerName.trim()} onClick={() => setReviewing(true)}>
+                <Button type="button" disabled={busy || (!beneficiary && !customerName.trim())} onClick={() => setReviewing(true)}>
                   Review booking
                 </Button>
               )}

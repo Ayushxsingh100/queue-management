@@ -2,11 +2,12 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare'
 import { unstable_splitSqlQuery } from 'wrangler'
 import { afterAll, beforeAll, expect, test } from 'vitest'
+import { createIdentityApi } from '../../src/api/identity'
 import { alternativeBookingSlots, createBooking, publicRecurringBooking, publicSlots, rescheduleBooking } from '../../src/business/booking'
 import { configureScheduling, groupCommand } from '../../src/business/scheduling'
 import { query, Store, type Query } from '../../src/persistence/d1/store'
 import type { Session } from '../../src/identity/authority'
-import { randomSecret } from '../../src/identity/protocol'
+import { digest, LOCAL_COOKIE, randomSecret } from '../../src/identity/protocol'
 
 class MeteredStore extends Store {
   calls = 0
@@ -125,10 +126,128 @@ test('authorized replacement persists after reschedule without releasing an unre
   await configureScheduling(store,'alpha','east',session,{operation:'resource.create',resourceId:'spare-chair',label:'Spare chair',kind:'room'})
   await configureScheduling(store,'alpha','east',session,{operation:'resource.reassign',appointmentId:original.id,
     originalId:'chair',replacementId:'spare-chair',reason:'Synthetic reassignment'})
+  await expect(configureScheduling(store,'alpha','east',session,{operation:'requirement.remove',serviceId:'service',resourceId:'chair'}))
+    .rejects.toMatchObject({status:409})
   await rescheduleBooking(store,query('a.business_id=? AND a.id=?','alpha',String(original.id)),{start:time(8,645)},session)
   const claims=await db.prepare('SELECT resource_id AS id FROM scheduling_claims WHERE appointment_id=? ORDER BY resource_id').bind(original.id).all()
   expect(claims.results).toEqual([{id:'scanner'},{id:'spare-chair'}])
 },20000)
+
+test('dependent booking derives its identity and CRM link after the commit-time grant check',async()=>{
+  const start=time(12)
+  await db.prepare("INSERT INTO scheduling_dependent_grants VALUES('alpha','valid-dependent','east','scheduler-owner','beneficiary',?,NULL,'book')")
+    .bind(time(13)).run()
+  const input={...payload(start),dependentGrantId:'valid-dependent',customerName:'Substituted name',contact:'synthetic.invalid'}
+  const booked=await createBooking(store,'alpha',input,'phase16b1-dependent-valid',session)
+  expect(await db.prepare(`SELECT a.customer_name AS name,a.contact,d.beneficiary_id AS beneficiary,l.customer_id AS linked
+    FROM appointments a JOIN scheduling_dependent_bookings d ON d.business_id=a.business_id AND d.appointment_id=a.id
+    JOIN crm_visit_links l ON l.business_id=a.business_id AND l.appointment_id=a.id WHERE a.id=?`).bind(booked.id).first())
+    .toEqual({name:'Synthetic beneficiary',contact:'',beneficiary:'beneficiary',linked:'beneficiary'})
+  await expect(db.prepare('DELETE FROM crm_visit_links WHERE appointment_id=?').bind(booked.id).run()).rejects.toThrow(/appointment_delegation/)
+  await expect(createBooking(store,'alpha',{...input,branchId:'west',staffId:'c'},'phase16b1-dependent-branch',session))
+    .rejects.toMatchObject({status:409})
+  await db.prepare("INSERT INTO scheduling_dependent_grants VALUES('alpha','racing-dependent','east','scheduler-owner','beneficiary',?,NULL,'book')")
+    .bind(time(13)).run()
+  let beforeCommit=false
+  class RevokingStore extends MeteredStore {
+    override async batch(statements: readonly Query[]) {
+      await db.prepare("UPDATE scheduling_dependent_grants SET revoked_at=1 WHERE id='racing-dependent' AND business_id='alpha'").run()
+      beforeCommit=true
+      return super.batch(statements)
+    }
+  }
+  await expect(createBooking(new RevokingStore(db as unknown as D1Database),'alpha',
+    {...payload(time(12,645)),dependentGrantId:'racing-dependent'},'phase16b1-dependent-race',session))
+    .rejects.toMatchObject({status:409})
+  expect(beforeCommit).toBe(true)
+  expect(await db.prepare("SELECT 1 FROM booking_receipts WHERE request_key='phase16b1-dependent-race'").first()).toBeNull()
+},25000)
+
+test('100 competing workload allocations keep equal-load providers rotating with atomic receipts',async()=>{
+  await configureScheduling(store,'alpha','east',session,{operation:'settings',allocation:'workload',suggestPublic:false})
+  // Begin on the lowest ID at equal workload. The next winner must rotate away
+  // from it, which distinguishes this test from an identifier-first tie-break.
+  await db.prepare(`INSERT INTO scheduling_allocation VALUES('alpha','east','service','a',1)
+    ON CONFLICT(business_id,branch_id,service_id) DO UPDATE SET last_staff_id='a'`).run()
+  const cursorSql="SELECT version FROM scheduling_allocation WHERE business_id='alpha' AND branch_id='east'"
+  const starting=Number((await db.prepare(cursorSql).first<{version:number}>())?.version??0)
+  const byStaff=new Map<string,number>()
+  let conflicts=0
+  for(let wave=0;wave<10;wave++) {
+    const requests=Array.from({length:10},(_,attempt)=>({
+      data:{...payload(time(13,360+wave*45)),allocationMode:'auto'},
+      key:'phase16b1-allocation-'+wave+'-'+attempt,
+    }))
+    const outcomes=await Promise.allSettled(requests.map(({data,key})=>createBooking(store,'alpha',data,key)))
+    const success=outcomes.flatMap(result=>result.status==='fulfilled'?[result.value]:[])
+    expect(success).toHaveLength(1)
+    for(const rejected of outcomes.filter(result=>result.status==='rejected')) {
+      expect(rejected.reason).toMatchObject({status:409})
+      conflicts++
+    }
+    const staff=String(success[0]!.staffId)
+    if(wave===0) expect(staff).toBe('b')
+    byStaff.set(staff,(byStaff.get(staff)??0)+1)
+    const receipt=await db.prepare('SELECT request_key AS key FROM booking_receipts WHERE business_id=? AND appointment_id=?')
+      .bind('alpha',success[0]!.id).first<{key:string}>()
+    const winner=requests.find(request=>request.key===receipt?.key)!
+    expect((await createBooking(store,'alpha',winner.data,winner.key)).id).toBe(success[0]!.id)
+  }
+  expect([...byStaff.values()].sort()).toEqual([5,5])
+  expect(conflicts).toBe(90)
+  expect(await db.prepare(cursorSql).first()).toEqual({version:starting+10})
+  expect(await db.prepare("SELECT count(*) AS n FROM booking_receipts WHERE request_key LIKE 'phase16b1-allocation-%'").first()).toEqual({n:10})
+  console.log(JSON.stringify({scenario:'allocation-contended',attempts:100,successes:10,conflicts,distribution:Object.fromEntries(byStaff),replays:10,cursorDelta:10}))
+},120000)
+
+test('local API meters scheduling commands and prevents group financial obligations',async()=>{
+  const token=randomSecret()
+  await db.prepare("INSERT INTO account_profiles(user_id,login_name,user_handle,created_at) VALUES('scheduler-owner','synthetic-owner','synthetic-owner-handle',0)").run()
+  await db.prepare('INSERT INTO sessions(token_digest,user_id,created_at,expires_at,public_id,auth_at,idle_until,touched_at) VALUES(?,?,?,?,?,?,?,?)')
+    .bind(await digest(token),session.userId,session.authAt,session.expiresAt,'scheduling-route-session',session.authAt,session.idleUntil,session.touchedAt).run()
+  const origin='http://localhost:8791'
+  const booking='/workspaces/alpha/appointments'
+  const scheduling='/workspaces/alpha/scheduling/east'
+  const storageBefore=(await db.prepare('SELECT 1').run()).meta.size_after
+  let requests=0
+  async function request(scenario:string,path:string,data:unknown,status:number,key?:string,cookie=token) {
+    requests++
+    const headers=new Headers({origin,'content-type':'application/json',cookie:LOCAL_COOKIE+'='+cookie})
+    if(key) headers.set('Idempotency-Key',key)
+    const response=await createIdentityApi(db as unknown as D1Database,{origin,rpId:'localhost'},()=>{})
+      .fetch(new Request(origin+'/api/v2'+path,{method:'POST',headers,body:JSON.stringify(data)}))
+    const result=await response.json().catch(()=>null) as {id?:string;seatId?:string}|null
+    expect(response.status,JSON.stringify(result)).toBe(status)
+    const meter=response.headers.get('X-Local-D1-Usage')?.split(',').map(Number)
+    if(meter) console.log(JSON.stringify({scenario,requests:1,status,statements:meter[0],rowsRead:meter[2],rowsWritten:meter[3]}))
+    return result
+  }
+  const base=payload(time(12,810))
+  const dependent=await request('api-dependent-booking',booking,{...base,dependentGrantId:'valid-dependent'},201,'phase16b1-api-dependent')
+  await request('api-reassignment',scheduling,{operation:'resource.reassign',appointmentId:dependent?.id,
+    originalId:'chair',replacementId:'spare-chair',reason:'Synthetic room change'},204)
+  await request('api-reschedule',booking+'/'+dependent?.id,{operation:'reschedule',start:time(12,855)},200)
+  await request('api-requirement-active',scheduling,{operation:'requirement.remove',serviceId:'service',resourceId:'chair'},409)
+  await db.prepare("UPDATE operation_services SET price_minor=5000 WHERE business_id='alpha' AND id='service'").run()
+  await request('api-group-priced-denied',booking,{...payload(time(12,900)),groupCapacity:2},409,'phase16b1-api-group-priced')
+  await db.batch([
+    db.prepare("UPDATE operation_services SET price_minor=0 WHERE business_id='alpha' AND id='service'"),
+    db.prepare("INSERT INTO finance_service_policy VALUES('alpha','service','pay-at-business',0)"),
+  ])
+  await request('api-group-policy-denied',booking,{...payload(time(12,900)),groupCapacity:2},409,'phase16b1-api-group-policy')
+  expect(await db.prepare("SELECT count(*) AS n FROM finance_obligations WHERE business_id='alpha'").first()).toEqual({n:0})
+  const legacy=await request('api-legacy-finance-booking',booking,payload(time(12,900)),201,'phase16b1-api-legacy')
+  expect(await db.prepare('SELECT id FROM finance_obligations WHERE business_id=? AND id=?')
+    .bind('alpha','a-'+legacy?.id).first()).toEqual({id:'a-'+legacy?.id})
+  await db.prepare("DELETE FROM finance_service_policy WHERE business_id='alpha' AND service_id='service'").run()
+  const group=await request('api-group-booking',booking,{...payload(time(12,945)),groupCapacity:1},201,'phase16b1-api-group')
+  const registration={operation:'register',appointmentId:group?.id,participantKey:'synthetic-participant'}
+  const seat=await request('api-group-register',scheduling+'/groups',registration,200,'phase16b1-api-seat')
+  const repeat=await request('api-group-retry',scheduling+'/groups',registration,200,'phase16b1-api-seat')
+  expect(repeat?.seatId).toBe(seat?.seatId)
+  await request('api-group-revoked-session',scheduling,{operation:'settings',allocation:'selected',suggestPublic:false},401,undefined,randomSecret())
+  console.log(JSON.stringify({scenario:'api-storage',requests,storageBefore,storageAfter:(await db.prepare('SELECT 1').run()).meta.size_after}))
+},35000)
 
 test('workload scoring and the existing public series path use ordinary resource reservations',async()=>{
   await configureScheduling(store,'alpha','east',session,{operation:'settings',allocation:'workload',suggestPublic:false})

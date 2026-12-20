@@ -80,13 +80,19 @@ export async function bookingSlots(store: Store, business: string, search: URLSe
       AND status IN ('pending','confirmed','checked-in','waiting','serving')
       AND id<>? AND occupied_from<? AND occupied_to>? AND ${scope.text}
     UNION ALL
-    SELECT NULL,c.occupied_from,c.occupied_to FROM scheduling_requirements r
-      LEFT JOIN scheduling_resource_replacements x ON x.business_id=r.business_id AND x.original_id=r.resource_id AND x.appointment_id=?
-      JOIN scheduling_claims c ON c.business_id=r.business_id AND c.resource_id=coalesce(x.replacement_id,r.resource_id)
-    WHERE r.business_id=? AND r.branch_id=? AND r.service_id=? AND c.appointment_id<>?
+    SELECT NULL,c.occupied_from,c.occupied_to FROM (
+      SELECT r.business_id,r.resource_id FROM scheduling_requirements r
+      WHERE r.business_id=? AND r.branch_id=? AND r.service_id=? AND NOT EXISTS (
+        SELECT 1 FROM scheduling_resource_replacements x WHERE x.business_id=r.business_id
+          AND x.appointment_id=? AND x.original_id=r.resource_id
+      )
+      UNION ALL
+      SELECT business_id,replacement_id FROM scheduling_resource_replacements WHERE business_id=? AND appointment_id=?
+    ) r JOIN scheduling_claims c ON c.business_id=r.business_id AND c.resource_id=r.resource_id
+    WHERE c.appointment_id<>?
       AND c.occupied_from<? AND c.occupied_to>? AND ${scope.text} LIMIT 3970`,
     business,JSON.stringify(eligible.map(staff=>staff.staffId)),except ?? '',to+480*60000,after-480*60000,...scope.values,
-    except ?? '',business,branch,service,except ?? '',to+480*60000,after-480*60000,...scope.values))
+    business,branch,service,except ?? '',business,except ?? '',except ?? '',to+480*60000,after-480*60000,...scope.values))
   if (occupied.length > 3969) throw new Rejected(409,'availability_window_too_busy')
   const first=eligible[0]!
   const fullDays = first.dailyLimit===null ? [] : await store.list<{local_day:string}>(query(`

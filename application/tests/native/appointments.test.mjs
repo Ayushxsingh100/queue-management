@@ -410,8 +410,12 @@ test('LR-R01: enforces linked visit credential-family revocation, trigger immuta
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
 })
 
-test('Phase 14: deterministic synthetic evaluation fixture seeds, resets and passes quarantined v44 backup/restore', t => {
-  const migrationsAll = readdirSync(directory).filter(name => /^\d{4}_[a-z0-9_]+\.sql$/.test(name)).sort()
+const restoreMigrations = readdirSync(directory).filter(name => /^\d{4}_[a-z0-9_]+\.sql$/.test(name)).sort()
+const currentRestoreVersion = Number(restoreMigrations.at(-1).slice(0,4))
+
+for (const sourceVersion of [46,currentRestoreVersion]) test(
+  `Phase 14: deterministic synthetic evaluation fixture seeds, resets and passes quarantined backup/restore from v${sourceVersion}`, t => {
+  const migrationsAll = restoreMigrations.filter(name=>Number(name.slice(0,4))<=sourceVersion)
   const parent = resolve(tmpdir())
   const dir = mkdtempSync(join(parent, 'queue-eval-seed-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -431,15 +435,20 @@ test('Phase 14: deterministic synthetic evaluation fixture seeds, resets and pas
   assert.equal(seedRun.status, 0, seedRun.stderr)
   assert.equal(JSON.parse(seedRun.stdout.trim()).seeded, 'synthetic-eval-studio')
 
-  const resetRun = spawnSync(process.execPath, ['scripts/seed-evaluation-fixture.mjs', sourceFile, '--confirm-synthetic-only', '--recreate'], {
-    encoding: 'utf8',
-  })
-  assert.equal(resetRun.status, 0, resetRun.stderr)
-  assert.equal(JSON.parse(resetRun.stdout.trim()).recreated, true)
+  // Recreate intentionally installs the shipping schema, so exercise it in the
+  // current case while leaving a genuine v46 source for the upgrade case.
+  if (sourceVersion === currentRestoreVersion) {
+    const resetRun = spawnSync(process.execPath, ['scripts/seed-evaluation-fixture.mjs', sourceFile, '--confirm-synthetic-only', '--recreate'], {
+      encoding: 'utf8',
+    })
+    assert.equal(resetRun.status, 0, resetRun.stderr)
+    assert.equal(JSON.parse(resetRun.stdout.trim()).recreated, true)
+  }
 
   // Keep an open use on the invitation after redeeming one session.
   const evalDb = new DatabaseSync(sourceFile)
   try {
+    assert.equal(evalDb.prepare("SELECT version FROM foundation_config WHERE key='schema_version'").get().version,sourceVersion)
     const t0 = Date.now()
     evalDb.exec(`INSERT INTO evaluation_activation VALUES(1,1,'sec-dig',0);
       INSERT INTO evaluation_retired_secrets VALUES('retired-sec-dig')`)
@@ -461,8 +470,9 @@ test('Phase 14: deterministic synthetic evaluation fixture seeds, resets and pas
   assert.equal(manifest.integrity, 'ok')
   assert.equal(manifest.quarantined, true)
   assert.equal(manifest.epochRotated, true)
-  assert.equal(manifest.sourceVersion, 46)
-  assert.equal(manifest.targetVersion, 46)
+  assert.equal(manifest.sourceVersion, sourceVersion)
+  assert.equal(manifest.targetVersion, currentRestoreVersion)
+  assert.equal(manifest.appliedMigrations, currentRestoreVersion-sourceVersion)
 
   const checkDb = new DatabaseSync(restoredFile)
   try {

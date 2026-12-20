@@ -17,14 +17,14 @@ const booking = 'INSERT INTO appointments(business_id,id,branch_id,service_id,st
   +" VALUES(?,?,?,'service',?,?,?,?,?,?,'confirmed','Synthetic','','','[]',?,0) RETURNING id"
 const values = (id, branch, staff, offset=0, business='alpha') => [business,id,branch,staff,start(offset),start(offset+30),start(offset-5),start(offset+35),day,'x'.repeat(43)]
 
-function database(t, baseline=false) {
+function database(t, schema=48) {
   const parent=resolve(tmpdir()), folder=mkdtempSync(join(parent,'p16b-native-'))
   assert.equal(resolve(folder,'..'),parent)
   const file=join(folder,'sandbox.sqlite'), db=new DatabaseSync(file)
   t.after(()=>{db.close();rmSync(folder,{recursive:true,force:true})})
   db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=10000')
   const files=readdirSync(migrations).filter(file=>file.endsWith('.sql')).sort()
-  for(const file of files.filter(file=>!baseline || !file.startsWith('0047_'))) db.exec(readFileSync(new URL(file,migrations),'utf8'))
+  for(const file of files.filter(file=>Number(file.slice(0,4))<=schema)) db.exec(readFileSync(new URL(file,migrations),'utf8'))
   db.exec(fixture)
   return {db,file}
 }
@@ -102,7 +102,7 @@ test('group capacity is fenced across independent connections and one cancellati
 })
 
 test('populated v46 upgrade does not mutate appointments and rejects an incompatible second backfill',t=>{
-  const {db}=database(t,true)
+  const {db}=database(t,46)
   db.prepare(booking).get(...values('before-east','east','a'))
   db.prepare(booking).get(...values('before-west','west','c'))
   db.exec(readFileSync(new URL('0047_advanced_scheduling.sql',migrations),'utf8'))
@@ -116,7 +116,53 @@ test('populated v46 upgrade does not mutate appointments and rejects an incompat
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
 })
 
-test('v47 backup and quarantined restore retain the scheduling claims and schema version',t=>{
+test('populated v47 missing replacement claim is reconciled and remains reserved through a move',t=>{
+  const {db}=database(t,47)
+  setup(db);rules(db)
+  db.prepare(booking).get(...values('moved','east','a'))
+  db.exec(`INSERT INTO scheduling_resources VALUES('alpha','spare','Spare','station',1);
+    INSERT INTO scheduling_resource_branches VALUES('alpha','spare','east');
+    INSERT INTO scheduling_resource_replacements VALUES('alpha','moved','chair','spare');
+    DELETE FROM scheduling_claims WHERE appointment_id='moved' AND resource_id='chair';
+    DELETE FROM scheduling_requirements WHERE business_id='alpha' AND branch_id='east' AND resource_id='chair';`)
+  const move = delta => db.prepare(`UPDATE appointments SET starts_at=starts_at+?,ends_at=ends_at+?,
+    occupied_from=occupied_from+?,occupied_to=occupied_to+?,version=version+1 WHERE id='moved'`)
+    .run(...Array(4).fill(delta*60000))
+  move(45)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM scheduling_claims WHERE resource_id='spare'").get().n,0)
+  db.exec(readFileSync(new URL('0048_scheduling_integrity.sql',migrations),'utf8'))
+  move(45)
+  assert.equal(db.prepare("SELECT occupied_from FROM scheduling_claims WHERE resource_id='spare'").get().occupied_from,start(85))
+  db.exec("INSERT INTO scheduling_requirements VALUES('alpha','east','service','chair')")
+  assert.throws(()=>db.exec("DELETE FROM scheduling_requirements WHERE business_id='alpha' AND branch_id='east' AND resource_id='chair'"),/appointment_resource_in_use/)
+  assert.throws(()=>db.exec("UPDATE scheduling_resources SET active=0 WHERE business_id='alpha' AND id='spare'"),/appointment_resource_in_use/)
+  db.exec("UPDATE appointments SET status='cancelled',version=version+1 WHERE id='moved'")
+  assert.equal(db.prepare("SELECT count(*) AS n FROM scheduling_resource_replacements").get().n,0)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM scheduling_claims WHERE appointment_id='moved'").get().n,0)
+})
+
+test('independent move and booking serialize replacement ownership across branches',async t=>{
+  const {db,file}=database(t)
+  setup(db)
+  db.exec(`INSERT INTO scheduling_resources VALUES('alpha','spare','Spare','station',1);
+    INSERT INTO scheduling_resource_branches VALUES('alpha','spare','east'),('alpha','spare','west');
+    INSERT INTO scheduling_requirements VALUES('alpha','east','service','chair'),('alpha','west','service','spare');`)
+  db.prepare(booking).get(...values('moving','east','a',-45))
+  db.exec(`INSERT INTO scheduling_resource_replacements VALUES('alpha','moving','chair','spare');
+    DELETE FROM scheduling_claims WHERE appointment_id='moving';
+    INSERT INTO scheduling_claims SELECT business_id,id,'spare',occupied_from,occupied_to FROM appointments WHERE id='moving';`)
+  const move={query:`UPDATE appointments SET starts_at=?,ends_at=?,occupied_from=?,occupied_to=?,version=version+1
+    WHERE id='moving' RETURNING id`,params:[start(0),start(30),start(-5),start(35)]}
+  const competing={query:booking,params:values('competing','west','c')}
+  const [moved,booked]=await independent(file,[move,competing])
+  assert.equal(Number(moved.ok)+Number(booked.ok),1)
+  assert.match((moved.ok?booked:moved).message,/appointment_resource_overlap/)
+  assert.equal(db.prepare("SELECT occupied_from FROM scheduling_claims WHERE appointment_id='moving'").get().occupied_from,
+    start(moved.ok?-5:-50))
+  assert.equal(db.prepare("SELECT replacement_id FROM scheduling_resource_replacements WHERE appointment_id='moving'").get().replacement_id,'spare')
+})
+
+test('Current-schema backup and quarantined restore retain the scheduling claims and schema version',t=>{
   const {db,file}=database(t)
   setup(db);rules(db)
   db.prepare(booking).get(...values('preserved','east','a'))
@@ -125,8 +171,8 @@ test('v47 backup and quarantined restore retain the scheduling claims and schema
   const result=spawnSync(process.execPath,['scripts/backup-restore.mjs',file,snapshot,restored,record],{encoding:'utf8'})
   assert.equal(result.status,0,result.stderr)
   const manifest=JSON.parse(readFileSync(record,'utf8'))
-  assert.equal(manifest.sourceVersion,47)
-  assert.equal(manifest.targetVersion,47)
+  assert.equal(manifest.sourceVersion,48)
+  assert.equal(manifest.targetVersion,48)
   assert.equal(manifest.quarantined,true)
   const copy=new DatabaseSync(restored)
   try {

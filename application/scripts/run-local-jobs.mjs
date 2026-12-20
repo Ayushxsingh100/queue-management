@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs'
+import { statSync, writeSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createServer } from 'vite'
@@ -25,7 +25,8 @@ try {
   const { Store } = await vite.ssrLoadModule('/src/persistence/d1/store.ts')
   if (crashHook) {
     const claim = await claimLocalJob(new Store(proxy.env.DB), capabilityArg, true)
-    console.log(JSON.stringify({ event: 'claimed_before_crash', claim }))
+    // Pipe writes from console.log may still be pending when the process dies.
+    writeSync(1, JSON.stringify({ event: 'claimed_before_crash', claim })+'\n')
     if (claim) process.kill(process.pid, 'SIGKILL')
   }
   let idleSeconds=1

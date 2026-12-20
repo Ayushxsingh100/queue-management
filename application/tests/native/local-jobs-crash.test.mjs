@@ -72,7 +72,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
     { cwd: root, encoding: 'utf8', env, timeout: 45_000 },
   )
   assert.notEqual(crashRun.status, 0)
-  assert.match(crashRun.stdout, /"event":"claimed_before_crash"/)
+  assert.match(crashRun.stdout, /"event":"claimed_before_crash"/, crashRun.error?.message ?? crashRun.stderr)
   const claimLine = JSON.parse(crashRun.stdout.trim().split(/\r?\n/).find(line => line.includes('claimed_before_crash')))
   assert.equal(claimLine.claim.generation, 1)
 

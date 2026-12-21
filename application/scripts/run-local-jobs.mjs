@@ -1,4 +1,4 @@
-import { statSync, writeSync } from 'node:fs'
+import { readFileSync, statSync, writeSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
@@ -9,9 +9,35 @@ function trace(stage) {
   }
 }
 
+async function openLocalD1(storage,precompiledTest) {
+  const configPath='wrangler.scheduler.jsonc'
+  if (!precompiledTest) {
+    const { getPlatformProxy } = await import('wrangler')
+    trace('imports-ready')
+    trace('proxy-start')
+    return getPlatformProxy({configPath,persist:{path:storage},remoteBindings:false})
+  }
+
+  const { Miniflare, convertV4MiniflareOptions } = await import('miniflare')
+  trace('imports-ready')
+  const config=JSON.parse(readFileSync(configPath,'utf8'))
+  const database=config.d1_databases.find(binding=>binding.binding==='DB')
+  if (!database) throw new Error('The synthetic scheduler fixture requires its configured DB binding')
+  trace('proxy-start')
+  const emulator=new Miniflare(convertV4MiniflareOptions({
+    name:config.name,compatibilityDate:config.compatibility_date,modules:true,
+    script:'export default {fetch(){return new Response(null,{status:404})}}',
+    d1Databases:{DB:database.database_id},resourcePersistencePath:storage,
+  }))
+  try {
+    return {env:{DB:await emulator.getD1Database('DB')},dispose:()=>emulator.dispose()}
+  } catch(error) {
+    await emulator.dispose()
+    throw error
+  }
+}
+
 trace('child-start')
-const { getPlatformProxy } = await import('wrangler')
-trace('imports-ready')
 
 const [persistTo, acknowledgement, mode, ...extra] = process.argv.slice(2)
 const crashHook = extra.includes('--crash-after-claim')
@@ -25,8 +51,7 @@ if (!persistTo || acknowledgement !== '--synthetic-local' || (mode && mode !== '
 const storage = resolve(persistTo, 'v3')
 if (!statSync(storage).isDirectory()) throw new Error('Run local migrations in this disposable directory first')
 if (precompiledTest && mode !== '--once') throw new Error('The precompiled fixture is for one-shot synthetic tests')
-trace('proxy-start')
-const proxy = await getPlatformProxy({ configPath: 'wrangler.scheduler.jsonc', persist: { path: storage } })
+const proxy = await openLocalD1(storage,precompiledTest)
 trace('proxy-ready')
 let vite
 const shutdown = new AbortController()

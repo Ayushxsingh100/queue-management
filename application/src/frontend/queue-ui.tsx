@@ -32,6 +32,7 @@ interface Entry {
   id: string; laneId: string; customerName?: string; source: string; status: string; token: number; day: string
   displayToken?: string | null; originToken?: number | null; position?: number | null; manualOrder?: number | null
   serviceId: string; staffId?: string; version: number; priority?: number; estimate?: { min: number; max: number } | null
+  estimateEvidence?: { samples: number; basis: 'historical' | 'configured'; asOf: number }
   servedAt?: number; arrivedAt?: number
 }
 interface QueueBreak { id: string; laneId: string; startsAt: number; endsAt: number; reason: string }
@@ -40,6 +41,7 @@ interface ConsolidationBatch { id: string; sourceLaneId: string; destinationLane
 interface Catalog { lanes: Lane[]; branches: Branch[]; services: Service[]; departments?: Named[] }
 interface Dashboard extends Catalog {
   entries: Entry[]; staff: Staff[]; events: QueueEvent[]; appointments?: Appointment[]
+  workload?: { asOf: number; laneStatus: string; waiting: number; serving: number; overrun: number; remainingMinutes: number | null; limited: boolean }
   access?: QueueAccess; consolidations?: ConsolidationBatch[]; breaks?: QueueBreak[]
 }
 interface Pass { id: string; token: number; day: string; status: string; displayToken?: string | null }
@@ -415,6 +417,9 @@ function QueueEntry({ entry, lane, data, staffId, busy, submit, access }: {
           {entry.status === 'waiting' && entry.estimate !== undefined && (
             <p className="muted">
               {entry.estimate ? 'Estimated wait ' + entry.estimate.min + '–' + entry.estimate.max + ' minutes' : 'Wait estimate unavailable'}
+              {entry.estimate && entry.estimateEvidence && (entry.estimateEvidence.basis==='historical'
+                ? ` · Service duration based on ${entry.estimateEvidence.samples} observations`
+                : ' · Based on configured service duration')}
             </p>
           )}
         </div>
@@ -1151,6 +1156,16 @@ export function QueueDashboard({ id, slug, businessName, access = 'manager' }: {
                 ))}
               </select>
             </Field>
+            {data.workload && (
+              <dl className="sv-detail-list" aria-label="Workload in the selected lane">
+                <div><dt>Station</dt><dd>{words(data.workload.laneStatus)}</dd></div>
+                <div><dt>Waiting</dt><dd>{data.workload.waiting}{data.workload.limited ? '+' : ''}</dd></div>
+                <div><dt>In service</dt><dd>{data.workload.serving}{data.workload.limited ? '+' : ''}</dd></div>
+                <div><dt>Beyond planned duration</dt><dd>{data.workload.overrun}{data.workload.limited ? '+' : ''}</dd></div>
+                {data.workload.remainingMinutes!==null && <div><dt>Longest remaining service estimate</dt><dd>{data.workload.remainingMinutes} minutes</dd></div>}
+                <div><dt>As of</dt><dd>{new Date(data.workload.asOf).toLocaleTimeString()}</dd></div>
+              </dl>
+            )}
             <LanePanel key={lane.id} data={data} lane={lane} path={path} slug={slug} busy={busy} reload={reload} submit={submit} access={effectiveAccess} />
             {effectiveAccess === 'manager' && <ConsolidationPanel path={path} data={data} busy={busy} onConsolidated={reload} />}
           </div>

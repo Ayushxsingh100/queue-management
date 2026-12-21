@@ -62,6 +62,24 @@ test('HTTPS candidate opens, reopens and revokes a private appointment from the 
     expect((await context.cookies()).some(cookie=>cookie.name.startsWith('__Host-queue_guest_') && cookie.secure && cookie.httpOnly && cookie.sameSite==='Strict')).toBe(true)
     await page.reload()
     await expect(page.getByText('Synthetic appointment · confirmed')).toBeVisible()
+    const path=origin+'/api/v2/guest-access/appointment/browser-visit'
+    const payload={operation:'cancel',revision:1}
+    const headers={Origin:origin}
+    expect((await context.request.post(path,{headers,data:payload})).status()).toBe(404)
+    const issued=await context.request.post(path+'/action',{headers,data:payload})
+    expect(issued.status()).toBe(201)
+    const {action}=await issued.json() as {action:string}
+    expect((await context.request.get(path+'/action')).status()).toBe(404)
+    expect((await context.request.get(path).then(result=>result.json())).status).toBe('confirmed')
+    const cancel=()=>context.request.post(path,{headers,data:{...payload,action}})
+    const outcomes=await Promise.all([cancel(),cancel()])
+    for(const result of outcomes) {
+      expect(result.status()).toBe(200)
+      expect(await result.json()).toEqual({revision:2})
+    }
+    expect((await db.prepare("SELECT status,version FROM appointments WHERE id='browser-visit'").first()))
+      .toMatchObject({status:'cancelled',version:2})
+    expect((await db.prepare('SELECT count(*) AS n FROM appointment_action_intents WHERE consumed_at IS NOT NULL').first())?.n).toBe(1)
     await page.getByRole('button',{name:'Revoke device access'}).click()
     await expect(page.getByRole('status')).toHaveText('Private visit session revoked on this device.')
     expect((await db.prepare('SELECT session_digest FROM candidate_guest_access WHERE visit_id=?').bind('browser-visit').first())?.session_digest).toBeNull()

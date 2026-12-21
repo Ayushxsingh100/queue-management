@@ -2,7 +2,7 @@ import { useEffect,useState } from 'react'
 import { Button } from './components'
 import { call,describeError,write } from './identity-client'
 
-interface Policy {noShow:number;waitlist:number}
+interface Policy {noShow:number;waitlist:number;reminder24?:number;reminder2?:number}
 export function AppointmentJobs({path}:{path:string}) {
   const [policy,setPolicy]=useState<Policy>()
   const [feedback,setFeedback]=useState('')
@@ -18,7 +18,8 @@ export function AppointmentJobs({path}:{path:string}) {
   async function save(data:FormData) {
     setBusy(true);setFeedback('')
     try {
-      setPolicy(await write<Policy>(path,{noShow:data.has('noShow'),waitlist:data.has('waitlist')},'PUT'))
+      setPolicy(await write<Policy>(path,{noShow:data.has('noShow'),waitlist:data.has('waitlist'),
+        reminder24:data.has('reminder24'),reminder2:data.has('reminder2')},'PUT'))
       setFeedback('Local job policy saved.')
     } catch(error) {setFeedback(describeError(error))}
     finally {setBusy(false)}
@@ -36,11 +37,17 @@ export function AppointmentJobs({path}:{path:string}) {
     <h3 className="booking-subhead">Local appointment jobs</h3>
     <p className="muted">Jobs run when an authorised operator starts them. Waitlist offers appear on private passes and do not reserve the slot.</p>
     {feedback && <p role="status">{feedback}</p>}
-    {policy && <form key={policy.noShow+':'+policy.waitlist} className="booking-form" onSubmit={event=>{
+    {policy && <form key={JSON.stringify(policy)} className="booking-form" onSubmit={event=>{
       event.preventDefault();void save(new FormData(event.currentTarget))
     }}>
       <label className="check"><input type="checkbox" name="noShow" defaultChecked={policy.noShow===1} /> Mark missed confirmed appointments after the arrival window</label>
       <label className="check"><input type="checkbox" name="waitlist" defaultChecked={policy.waitlist===1} /> Offer a cancelled slot to an eligible waitlist customer</label>
+      <fieldset>
+        <legend>Native appointment reminders</legend>
+        <label className="check"><input type="checkbox" name="reminder24" defaultChecked={policy.reminder24===1} /> 24 hours before the appointment</label>
+        <label className="check"><input type="checkbox" name="reminder2" defaultChecked={policy.reminder2===1} /> 2 hours before the appointment</label>
+        {policy.reminder24===undefined && <p className="muted">Saving replaces the one-hour default for this branch.</p>}
+      </fieldset>
       <div className="phase-actions"><Button disabled={busy}>Save job policy</Button>
         <Button type="button" disabled={busy||!(policy.noShow||policy.waitlist)} onClick={()=>void run()}>Run local appointment jobs</Button></div>
     </form>}

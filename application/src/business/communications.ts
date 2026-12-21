@@ -1,6 +1,6 @@
 import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
 import { Rejected } from '../identity/protocol'
-import { query, type Store } from '../persistence/d1/store'
+import { query, type Query, type Store } from '../persistence/d1/store'
 import {
   approvedNotificationEvents,
   defaultNotificationTemplates,
@@ -240,7 +240,7 @@ export async function testEmailTemplateDelivery(
   }
 }
 
-export async function generateUpcomingTurnNotifications(store: Store, business: string, branchId?: string) {
+export async function generateUpcomingTurnNotifications(store: Store, business: string, branchId?: string,commitScope:Query=query('1')) {
   const settings = await store.first<{ threshold: number }>(query(
     `SELECT upcoming_turn_threshold AS threshold FROM communication_settings WHERE business_id=?`, business))
   const threshold = settings?.threshold ?? 2
@@ -291,11 +291,13 @@ export async function generateUpcomingTurnNotifications(store: Store, business: 
     const stmts = eligible.map(row => query(
       `INSERT INTO communication_outbox(business_id,kind,visit_id,origin,event,due_at,created_at)
        SELECT ?,?,?,?,'upcoming_turn',${DB_NOW},${DB_NOW}
-       WHERE EXISTS(SELECT 1 FROM communication_preferences p WHERE p.business_id=? AND p.kind=? AND p.visit_id=? AND p.enabled=1)
+       WHERE ${commitScope.text} AND NOT EXISTS(SELECT 1 FROM restore_quarantine)
+         AND EXISTS(SELECT 1 FROM businesses t WHERE t.id=? AND t.status='active')
+         AND EXISTS(SELECT 1 FROM communication_preferences p WHERE p.business_id=? AND p.kind=? AND p.visit_id=? AND p.enabled=1)
          AND EXISTS(SELECT 1 FROM queue_entries e JOIN queue_lanes l ON l.business_id=e.business_id AND l.id=e.lane_id
            WHERE e.business_id=? AND e.id=? AND e.status='waiting' AND l.id=? AND l.epoch=? AND l.status='open')
        ON CONFLICT DO NOTHING`,
-      business, row.kind, row.visitId, origin, business, row.kind, row.visitId, business, row.id, lane.id, lane.epoch))
+      business,row.kind,row.visitId,origin,...commitScope.values,business,business,row.kind,row.visitId,business,row.id,lane.id,lane.epoch))
     const res = await store.batch(stmts)
     queued += res.reduce((sum, item) => sum + (item.meta.changes ?? 0), 0)
   }
@@ -306,8 +308,15 @@ interface Pending {
   kind:VisitKind;visitId:string;origin:string;event:string;attempts:number
 }
 
-const currentReminder = "EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=o.business_id AND a.id=o.visit_id"+
-  " AND a.version=o.appointment_version AND a.status='confirmed' AND a.starts_at>"+DB_NOW+')'
+export const currentReminder = `EXISTS(SELECT 1 FROM appointments a
+  JOIN operation_branches b ON b.business_id=a.business_id AND b.id=a.branch_id AND b.active=1
+  LEFT JOIN appointment_reminder_policy p ON p.business_id=a.business_id AND p.branch_id=a.branch_id
+  WHERE a.business_id=o.business_id AND a.id=o.visit_id AND a.version=o.appointment_version
+    AND a.status='confirmed' AND a.starts_at>${DB_NOW}
+    AND (o.origin LIKE 'reminder:manual:%' OR (o.origin LIKE 'reminder:24:%' AND p.day_before=1)
+      OR (o.origin LIKE 'reminder:2:%' AND p.two_hours_before=1)
+      OR (o.origin='appointment:'||o.appointment_version AND p.business_id IS NULL))
+    AND NOT EXISTS(SELECT 1 FROM restore_quarantine))`
 const currentUpcoming = "EXISTS(SELECT 1 FROM queue_entries e JOIN queue_lanes l ON l.business_id=e.business_id AND l.id=e.lane_id"+
   " WHERE e.business_id=o.business_id AND coalesce(e.appointment_id,e.id)=o.visit_id AND e.status='waiting' AND l.status='open'"+
   " AND o.origin='upcoming:'||l.id||':'||l.epoch)"
@@ -348,7 +357,7 @@ export async function processLocalCommunications(store:Store,business:string,ses
   requireFresh(session)
   const scope=workspaceGuard(session,business,'manager')
   await expandQueueNotice(store, business, session)
-  await generateUpcomingTurnNotifications(store, business)
+  await generateUpcomingTurnNotifications(store,business,undefined,scope)
   const due=await store.list<Pending>(query(
     "SELECT kind,visit_id AS visitId,origin,event,attempts FROM communication_outbox WHERE business_id=? AND state='pending'"+
     ' AND due_at<='+DB_NOW+' AND '+scope.text+' ORDER BY due_at,kind,visit_id,origin,event LIMIT 20',business,...scope.values))

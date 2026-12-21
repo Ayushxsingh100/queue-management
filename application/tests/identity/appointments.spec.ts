@@ -4,7 +4,7 @@ import { body, del, device, get, headers, measure, onboard, post, profile, put, 
 const week = Array.from({ length: 7 }, (_, weekday) => ({ weekday, startMinute: 540, endMinute: 1080 }))
 const key = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')
 
-test('published local booking reaches persisted guest management and an authorised staff appointment list', async ({ browser }) => {
+test('published local booking reaches persisted guest management and an authorised staff appointment list', async ({ browser }, testInfo) => {
   test.setTimeout(75_000)
   const owner = await device(browser, 'appointment-owner')
   const customer = await browser.newContext({ baseURL: 'http://localhost:8793', acceptDownloads: true })
@@ -91,18 +91,31 @@ test('published local booking reaches persisted guest management and an authoris
     await staffPage.getByRole('button', { name: 'Save new time' }).click()
     await expect(staffPage.getByRole('button', { name: 'Save new time' })).toBeHidden()
 
+    await staffPage.getByRole('button',{name:'Request attendance confirmation'}).click()
+    await expect(staffPage.getByRole('status').filter({hasText:'Attendance confirmation requested.'})).toBeVisible()
     await manageLink.click()
     await expect(page.getByRole('heading', { name: 'Manage appointment' })).toBeVisible()
     await expect(page.getByText('confirmed', { exact: true })).toBeVisible()
-    const readList = async () => body<{ appointments: { id: string; status: string; start: number }[] }>(
+    await page.getByRole('button',{name:'Decline attendance'}).click()
+    await expect(page.getByText('declined',{exact:true})).toBeVisible()
+    await expect(page.getByText('confirmed',{exact:true})).toBeVisible()
+    if(process.env.SAMAYVO_CAPTURE_PHASE16C==='1') for(const appearance of ['light','dark'] as const) {
+      await page.emulateMedia({colorScheme:appearance})
+      const screenshot=testInfo.outputPath('attendance-'+appearance+'.png')
+      await page.screenshot({path:screenshot})
+      await testInfo.attach('attendance-'+appearance,{path:screenshot,contentType:'image/png'})
+    }
+    const readList = async () => body<{ appointments: { id: string; status: string; start: number; attendanceStatus:string }[] }>(
       await get(owner.request, workspace + '/appointments'),
     )
     expect((await readList()).appointments.find(item => item.id === id)?.start).toBe(Date.parse(date + 'T12:00Z'))
+    expect((await readList()).appointments.find(item=>item.id===id)?.attendanceStatus).toBe('declined')
     await page.getByRole('button', { name: 'Reschedule appointment' }).click()
     await page.getByLabel('New local date and time (UTC)').fill(date + 'T13:00')
     await page.getByRole('button', { name: 'Save new time' }).click()
     await expect(page.getByRole('button', { name: 'Save new time' })).toBeHidden()
     expect((await readList()).appointments.find(item => item.id === id)?.start).toBe(Date.parse(date + 'T13:00Z'))
+    expect((await readList()).appointments.find(item=>item.id===id)?.attendanceStatus).toBe('unrequested')
     const [calendar] = await Promise.all([
       page.waitForEvent('download'), page.getByRole('button', { name: 'Download calendar file' }).click(),
     ])

@@ -1,4 +1,5 @@
 import { bookingDay, bookingSlots } from './availability'
+import { attendanceStatus } from './appointment-workflows'
 import { id, integer, items, text, invalid } from './operations-input'
 import { appointmentGuard, operationalGuard } from './operational-permissions'
 import { workspaceGuard } from './profile'
@@ -195,8 +196,25 @@ async function exactSlot(store: Store, business: string, branchId: string, servi
   return {slot,gate,localDay:bookingDay(slot.branchZone,start)}
 }
 
+// The appointment alias supplies the actual UTC instant for the preferred window.
+export const waitlistSlotScope = `EXISTS(SELECT 1 FROM appointment_eligibility e
+  WHERE e.business_id=a.business_id AND e.branch_id=a.branch_id AND e.service_id=a.service_id AND e.staff_id=a.staff_id)
+  AND NOT EXISTS(SELECT 1 FROM booking_waitlist_preferences p WHERE p.business_id=w.business_id AND p.waitlist_id=w.id
+    AND ((p.staff_id IS NOT NULL AND p.staff_id<>a.staff_id) OR (p.local_day IS NOT NULL AND p.local_day<>a.local_day)
+      OR (p.preferred_from IS NOT NULL AND (a.starts_at<p.preferred_from OR a.starts_at>=p.preferred_until))))
+  AND NOT EXISTS(SELECT 1 FROM booking_vacancy_generations v WHERE v.business_id=a.business_id AND v.appointment_id=a.id
+    AND v.generation=a.version AND v.state<>'available')
+  AND NOT EXISTS(SELECT 1 FROM appointments rival WHERE rival.business_id=a.business_id AND rival.staff_id=a.staff_id
+    AND rival.status IN ('pending','confirmed','checked-in','waiting','serving')
+    AND rival.occupied_from<a.occupied_to AND rival.occupied_to>a.occupied_from)
+  AND NOT EXISTS(SELECT 1 FROM scheduling_requirements r JOIN scheduling_claims c
+    ON c.business_id=r.business_id AND c.resource_id=r.resource_id
+    WHERE r.business_id=a.business_id AND r.branch_id=a.branch_id AND r.service_id=a.service_id
+      AND c.occupied_from<a.occupied_to AND c.occupied_to>a.occupied_from)
+  AND NOT EXISTS(SELECT 1 FROM restore_quarantine)`
+
 export async function createBooking(store: Store, business: string, data: Record<string,unknown>, requestKey: string, session?: Session,
-  offer?:{ cancelledId:string; waitlistId:string }) {
+  offer?:{ cancelledId:string; waitlistId:string; revision:number; expiresAt:number }) {
   if (!/^[a-zA-Z0-9-]{16,64}$/.test(requestKey) || !validSecret(data.guestKey)) return invalid()
   const branchId=id(data.branchId), serviceId=id(data.serviceId)
   if (data.allocationMode !== undefined && data.allocationMode !== 'auto') return invalid()
@@ -251,9 +269,11 @@ export async function createBooking(store: Store, business: string, data: Record
     JOIN appointments a ON a.business_id=o.business_id AND a.id=o.cancelled_id
     WHERE o.business_id=? AND o.cancelled_id=? AND o.waitlist_id=? AND o.accepted_id IS NULL
     AND o.starts_at=? AND o.expires_at>${DB_NOW} AND w.guest_digest=? AND a.status='cancelled'
+    AND a.version=? AND o.expires_at=? AND w.created_at>${DB_NOW}-604800000 AND ${waitlistSlotScope}
     AND NOT EXISTS(SELECT 1 FROM booking_waitlist_withdrawals x WHERE x.business_id=w.business_id AND x.waitlist_id=w.id)
     AND a.branch_id=? AND a.service_id=? AND a.staff_id=?)`,
-    business,offer.cancelledId,offer.waitlistId,start,secret,branchId,serviceId,staffId)) : allocation ? and(gate,allocation.gate) : gate
+    business,offer.cancelledId,offer.waitlistId,start,secret,offer.revision,offer.expiresAt,branchId,serviceId,staffId))
+    : allocation ? and(gate,allocation.gate) : gate
   const service=await store.first<{questions:string}>(query('SELECT questions FROM operation_services WHERE business_id=? AND id=?',business,serviceId))
   if (!service || (JSON.parse(service.questions) as unknown[]).length !== answers.length) return invalid()
   const appointment=crypto.randomUUID()
@@ -309,6 +329,7 @@ export async function listBookings(store: Store, business: string, session: Sess
   const rawLimit = params?.get('limit')
   const limit = rawLimit !== null && rawLimit !== '' ? integer(Number(rawLimit), 1, 50) : 50
   const rows = await store.list<Record<string, unknown>>(query(`${projection},a.customer_name AS customerName,a.notes,a.answers_json AS answersJson,
+    ${attendanceStatus} AS attendanceStatus,
     (SELECT max(ev.at) FROM appointment_events ev WHERE ev.business_id=a.business_id AND ev.appointment_id=a.id AND ev.status='checked-in') AS checkedInAt ${joins}
     WHERE a.business_id=? AND (? IS NULL OR a.starts_at<?) AND ${authority.text}
     ORDER BY a.starts_at DESC,a.id LIMIT ?`, business, before, before, ...authority.values, limit + 1))
@@ -338,7 +359,7 @@ export async function guestScope(id: string, token: string | undefined) {
 }
 
 export async function bookingDetails(store: Store, scope: Query) {
-  const row=await read(store,scope,',a.notes,a.answers_json AS answersJson')
+  const row=await read(store,scope,`,a.notes,a.answers_json AS answersJson,${attendanceStatus} AS attendanceStatus`)
   if (!row) throw unavailable()
   const {businessId: _businessId,answersJson,...safe} = row
   const queue=await store.first<{passId:string|null;checkInWindow:number|null;checkedInAt:number|null;delayMinutes:number|null;delayNote:string|null}>(query(`
@@ -401,7 +422,12 @@ export const appointmentArrivalElapsed=`a.starts_at < ${DB_NOW}-60000*coalesce((
   WHERE l.business_id=a.business_id AND l.branch_id=a.branch_id AND (l.staff_id IS NULL OR l.staff_id=a.staff_id)
   AND (l.service_id IS NULL OR l.service_id=a.service_id)),15)`
 
-export async function changeBooking(store: Store, scope: Query, operation: unknown, session?: Session) {
+export interface BookingActionAuthority {
+  gate: Query
+  receipt: Query
+}
+
+export async function changeBooking(store: Store, scope: Query, operation: unknown, session?: Session,action?:BookingActionAuthority) {
   if (operation!=='cancel' && (!session || (operation!=='confirm' && operation!=='no-show'))) return invalid()
   const row=await read(store,scope)
   if (!row) throw unavailable()
@@ -413,16 +439,21 @@ export async function changeBooking(store: Store, scope: Query, operation: unkno
     FROM booking_branch_policy WHERE business_id=a.business_id AND branch_id=a.branch_id),0)`
   const committed=query(`changes()=1 AND EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=? AND a.id=? AND a.version=? AND a.status=?)`,
     business,appointment,next,status)
+  const writeScope=action ? and(scope,action.gate) : scope
   const results=await store.batch([
-    query(`UPDATE appointments AS a SET status=?,version=version+1 WHERE ${scope.text} AND a.version=? AND ${eligible} AND ${timeGuard}`,
-      status,...scope.values,next-1),
+    query(`UPDATE appointments AS a SET status=?,version=version+1 WHERE ${writeScope.text} AND a.version=? AND ${eligible} AND ${timeGuard}`,
+      status,...writeScope.values,next-1),
     event(business,appointment,next,status,session?.userId ?? null,committed),
-  ])
+    ...(action ? [action.receipt,schedulingAssert(query('changes()=1'))] : []),
+  ]).catch((error:unknown)=>{
+    if(action && isConstraint(error,'appointment_')) throw new Rejected(409,'appointment_change_unavailable')
+    throw error
+  })
   if (!results[1]?.meta.changes) throw new Rejected(409,'appointment_change_unavailable')
   return bookingDetails(store,scope)
 }
 
-export async function rescheduleBooking(store: Store, scope: Query, data: Record<string,unknown>, session?: Session) {
+export async function rescheduleBooking(store: Store, scope: Query, data: Record<string,unknown>, session?: Session,action?:BookingActionAuthority) {
   const row=await read(store,scope)
   if (!row) throw unavailable()
   const business=String(row.businessId), appointment=String(row.id), version=Number(row.version)
@@ -434,14 +465,16 @@ export async function rescheduleBooking(store: Store, scope: Query, data: Record
   const {slot,gate,localDay}=await exactSlot(store,business,branchId,serviceId,staffId,start,caller,appointment)
   const cutoff=session ? '0' : `60000*coalesce((SELECT rescheduling_notice FROM booking_branch_policy
     WHERE business_id=a.business_id AND branch_id=a.branch_id),0)`
-  const allowed=and(scope,gate,query(`a.version=? AND a.status IN ('pending','confirmed') AND a.starts_at>${DB_NOW}+${cutoff}`,version))
+  const allowed=and(scope,gate,action?.gate ?? query('1'),
+    query(`a.version=? AND a.status IN ('pending','confirmed') AND a.starts_at>${DB_NOW}+${cutoff}`,version))
   const applied=query(`changes()=1 AND EXISTS(SELECT 1 FROM appointments WHERE business_id=? AND id=? AND version=?)`,
     business,appointment,version+1)
   const update=query(`UPDATE appointments AS a SET staff_id=?,starts_at=?,ends_at=?,occupied_from=?,occupied_to=?,local_day=?,
     version=version+1 WHERE ${allowed.text}`,staffId,start,slot.end,start-slot.before*minute,slot.end+slot.after*minute,localDay,...allowed.values)
   try {
     await store.batch([update,schedulingAssert(applied),
-      event(business,appointment,version+1,String(row.status),session?.userId ?? null,query('1'))])
+      event(business,appointment,version+1,String(row.status),session?.userId ?? null,query('1')),
+      ...(action ? [action.receipt,schedulingAssert(query('changes()=1'))] : [])])
   } catch (error) {
     if (isConstraint(error,'appointment_')) throw stale()
     throw error

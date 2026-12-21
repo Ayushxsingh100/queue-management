@@ -1,7 +1,7 @@
 import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
 import { Rejected } from '../identity/protocol'
 import { query, type Query, type Store } from '../persistence/d1/store'
-import { appointmentArrivalElapsed } from './booking'
+import { appointmentArrivalElapsed, waitlistSlotScope } from './booking'
 import { operationalGuard } from './operational-permissions'
 import { flag } from './operations-input'
 
@@ -13,21 +13,33 @@ function authority(session:Session,business:string,branch:string,write=false) {
 export async function appointmentJobPolicy(store:Store,session:Session,business:string,branch:string) {
   const scope=authority(session,business,branch,true)
   if(!await store.first(query('SELECT 1 WHERE '+scope.text,...scope.values))) throw new Rejected(404,'workspace_unavailable')
-  return await store.first(query(`SELECT mark_no_show AS noShow,match_waitlist AS waitlist FROM appointment_job_policy
-    WHERE business_id=? AND branch_id=? AND ${scope.text}`,business,branch,...scope.values)) ?? {noShow:0,waitlist:0}
+  const policy=await store.first<{noShow:number;waitlist:number;reminder24:number|null;reminder2:number|null}>(query(
+    `SELECT coalesce(j.mark_no_show,0) AS noShow,coalesce(j.match_waitlist,0) AS waitlist,
+    r.day_before AS reminder24,r.two_hours_before AS reminder2
+    FROM operation_branches b
+    LEFT JOIN appointment_job_policy j ON j.business_id=b.business_id AND j.branch_id=b.id
+    LEFT JOIN appointment_reminder_policy r ON r.business_id=b.business_id AND r.branch_id=b.id
+    WHERE b.business_id=? AND b.id=? AND ${scope.text}`,business,branch,...scope.values))
+  if(!policy) throw new Rejected(404,'workspace_unavailable')
+  return policy.reminder24===null ? {noShow:policy.noShow,waitlist:policy.waitlist} : policy
 }
 
 export async function updateAppointmentJobs(store:Store,session:Session,business:string,branch:string,input:Record<string,unknown>) {
   requireFresh(session)
   const noShow=flag(input.noShow),waitlist=flag(input.waitlist)
+  const reminders=input.reminder24!==undefined || input.reminder2!==undefined
+    ? {reminder24:flag(input.reminder24),reminder2:flag(input.reminder2)} : undefined
   const scope=authority(session,business,branch,true)
   const changed=await guardedWrite(store,{type:'appointments.jobs.configured',actor:session.userId,business},scope,gate=>[
     query(`INSERT INTO appointment_job_policy SELECT ?,?,?,? WHERE ${gate.text}
       ON CONFLICT(business_id,branch_id) DO UPDATE SET mark_no_show=excluded.mark_no_show,match_waitlist=excluded.match_waitlist`,
     business,branch,noShow,waitlist,...gate.values),
+    ...(reminders ? [query(`INSERT INTO appointment_reminder_policy SELECT ?,?,?,? WHERE ${gate.text}
+      ON CONFLICT(business_id,branch_id) DO UPDATE SET day_before=excluded.day_before,two_hours_before=excluded.two_hours_before`,
+    business,branch,reminders.reminder24,reminders.reminder2,...gate.values)] : []),
   ])
   if(!changed) throw new Rejected(404,'workspace_unavailable')
-  return {noShow,waitlist}
+  return {noShow,waitlist,...reminders}
 }
 
 export const pendingNoShows=`a.status='confirmed' AND ${appointmentArrivalElapsed} AND NOT EXISTS(
@@ -63,7 +75,7 @@ export async function runAppointmentJobs(store:Store,session:Session,business:st
     : query('NOT EXISTS(SELECT 1 FROM waitlist_scan_cursor WHERE business_id=? AND branch_id=?)',business,branch)
   const appointments=query(`SELECT a.business_id,a.id,a.starts_at,
       (SELECT w.id FROM booking_waitlist w WHERE w.business_id=a.business_id AND w.branch_id=a.branch_id
-        AND w.service_id=a.service_id AND w.created_at>${DB_NOW}-604800000
+        AND w.service_id=a.service_id AND w.created_at>${DB_NOW}-604800000 AND ${waitlistSlotScope}
         AND NOT EXISTS(SELECT 1 FROM booking_waitlist_withdrawals x WHERE x.business_id=w.business_id AND x.waitlist_id=w.id)
         AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=w.business_id AND o.waitlist_id=w.id
           AND (o.accepted_id IS NOT NULL OR o.expires_at>${DB_NOW}))

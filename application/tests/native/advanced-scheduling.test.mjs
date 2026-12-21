@@ -162,7 +162,7 @@ test('independent move and booking serialize replacement ownership across branch
   assert.equal(db.prepare("SELECT replacement_id FROM scheduling_resource_replacements WHERE appointment_id='moving'").get().replacement_id,'spare')
 })
 
-test('Current-schema backup and quarantined restore retain the scheduling claims and schema version',t=>{
+test('Populated v48 backup and quarantined v49 restore retain the scheduling claims',t=>{
   const {db,file}=database(t)
   setup(db);rules(db)
   db.prepare(booking).get(...values('preserved','east','a'))
@@ -172,11 +172,81 @@ test('Current-schema backup and quarantined restore retain the scheduling claims
   assert.equal(result.status,0,result.stderr)
   const manifest=JSON.parse(readFileSync(record,'utf8'))
   assert.equal(manifest.sourceVersion,48)
-  assert.equal(manifest.targetVersion,48)
+  assert.equal(manifest.targetVersion,49)
+  assert.equal(manifest.appliedMigrations,1)
   assert.equal(manifest.quarantined,true)
   const copy=new DatabaseSync(restored)
   try {
     assert.equal(copy.prepare("SELECT count(*) AS n FROM scheduling_claims WHERE appointment_id='preserved'").get().n,2)
     assert.deepEqual(copy.prepare('PRAGMA foreign_key_check').all(),[])
   } finally { copy.close() }
+})
+
+test('appointment workflow events and both reminders commit with the revision and roll back with it',t=>{
+  const {db}=database(t,49)
+  const appointment='workflow'
+  const future=begin+86400000
+  const params=values(appointment,'east','a')
+  params.splice(4,5,future,future+1800000,future-300000,future+2100000,new Date(future).toISOString().slice(0,10))
+  db.prepare(booking).get(...params)
+  db.exec(`INSERT INTO appointment_reminder_policy VALUES('alpha','east',1,1);
+    INSERT INTO communication_preferences(business_id,kind,visit_id,appointment_id,entry_id,enabled,changed_at)
+      VALUES('alpha','appointment','workflow','workflow',NULL,1,0)`)
+  const event=db.prepare(`INSERT INTO appointment_events VALUES('alpha','workflow',?,'confirmed',NULL,CAST(unixepoch('subsec')*1000 AS INTEGER))`)
+  db.exec('BEGIN')
+  event.run(1)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM appointment_workflow_events').get().n,1)
+  db.exec('ROLLBACK')
+  assert.equal(db.prepare('SELECT count(*) AS n FROM appointment_workflow_events').get().n,0)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM communication_outbox').get().n,0)
+  event.run(1)
+  const receipt=db.prepare('SELECT event_id,revision,event_schema_version,restore_epoch FROM appointment_workflow_events').get()
+  assert.match(receipt.event_id,/^[a-f0-9]{32}$/)
+  assert.equal(receipt.revision,1)
+  assert.equal(receipt.event_schema_version,1)
+  assert.equal(receipt.restore_epoch,'initial')
+  const reminders=db.prepare(`SELECT origin,due_at,state FROM communication_outbox
+    WHERE event='appointment_reminder' ORDER BY origin`).all().map(row=>[row.origin,row.due_at,row.state])
+  assert.deepEqual(reminders,[
+    ['appointment:1',future-3600000,'suppressed'],
+    ['reminder:24:1',future-86400000,'pending'],
+    ['reminder:2:1',future-7200000,'pending'],
+  ])
+  assert.throws(()=>event.run(1),/UNIQUE/)
+})
+
+test('independent attendance response and opposing response produce one persisted decision',async t=>{
+  const {db,file}=database(t,49)
+  db.prepare(booking).get(...values('attendance','east','a'))
+  db.exec(`INSERT INTO appointment_attendance(business_id,appointment_id,revision,requested_at,expires_at)
+    VALUES('alpha','attendance',1,0,9999999999999)`)
+  const respond=`UPDATE appointment_attendance SET response=?,responded_at=1
+    WHERE business_id='alpha' AND appointment_id='attendance' AND revision=1 AND response IS NULL RETURNING response`
+  const outcomes=await independent(file,['confirmed','declined'].map(response=>({query:respond,params:[response]})))
+  const decision=db.prepare('SELECT response FROM appointment_attendance').get().response
+  assert.ok(outcomes.every(result=>result.ok),JSON.stringify(outcomes))
+  assert.equal(outcomes.flatMap(result=>result.rows).filter(row=>row.response===decision).length,1,JSON.stringify(outcomes))
+  assert.equal(db.prepare("SELECT status FROM appointments WHERE id='attendance'").get().status,'confirmed')
+})
+
+test('a committed replacement booking revokes the current cancellation vacancy',t=>{
+  const {db}=database(t,49)
+  db.exec("INSERT INTO appointment_job_policy VALUES('alpha','east',0,1)")
+  db.prepare(booking).get(...values('cancelled-vacancy','east','a'))
+  db.exec(`BEGIN;
+    UPDATE appointments SET status='cancelled',version=2 WHERE id='cancelled-vacancy';
+    INSERT INTO appointment_events VALUES('alpha','cancelled-vacancy',2,'cancelled',NULL,0);
+    COMMIT`)
+  assert.equal(db.prepare("SELECT state FROM booking_vacancy_generations WHERE generation=2").get().state,'available')
+  db.exec('BEGIN')
+  db.prepare(booking).get(...values('replacement','east','a'))
+  db.exec("INSERT INTO appointment_events VALUES('alpha','replacement',1,'confirmed',NULL,1)")
+  assert.equal(db.prepare("SELECT state FROM booking_vacancy_generations WHERE generation=2").get().state,'revoked')
+  db.exec('ROLLBACK')
+  assert.equal(db.prepare("SELECT state FROM booking_vacancy_generations WHERE generation=2").get().state,'available')
+  db.exec('BEGIN')
+  db.prepare(booking).get(...values('replacement','east','a'))
+  db.exec("INSERT INTO appointment_events VALUES('alpha','replacement',1,'confirmed',NULL,1); COMMIT")
+  assert.equal(db.prepare("SELECT state FROM booking_vacancy_generations WHERE generation=2").get().state,'revoked')
+  assert.equal(db.prepare("SELECT count(*) AS n FROM appointment_workflow_events WHERE kind='cancelled'").get().n,1)
 })

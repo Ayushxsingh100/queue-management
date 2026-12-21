@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowRight, RefreshCw, ShieldCheck } from 'lucide-react'
 import { Button, Message, Status } from './components'
 import { ApiFailure, call, describeError, write } from './identity-client'
@@ -12,6 +12,7 @@ type GuestVisit = {
   epoch?: string
   version?: number
   status: string
+  attendanceStatus?: string
   serviceName?: string
   token?: number
   displayToken?: string | null
@@ -35,6 +36,7 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
   const [ready, setReady] = useState(false)
+  const pendingAction=useRef<{request:string;value:string}|undefined>(undefined)
 
   useEffect(() => {
     let active = true
@@ -77,6 +79,24 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
         setVisit(undefined); setLinkedId(''); setError('This visit session, link or exchange code is unavailable. Reopen the original private link to try again.')
       } else setError(describeError(reason))
     } finally { setBusy(false) }
+  }
+
+  async function changeAppointment(operation:'cancel'|'reschedule',revision:number|undefined,start?:number) {
+    const payload={operation,revision,start}
+    const request=JSON.stringify([path,payload])
+    if(pendingAction.current?.request!==request) {
+      const {action}=await write<{action:string}>(path+'/action',payload)
+      pendingAction.current={request,value:action}
+    }
+    try {
+      await write(path,{...payload,action:pendingAction.current.value})
+      pendingAction.current=undefined
+      setVisit(await call<GuestVisit>(path))
+      setNotice(operation==='cancel'?'Appointment cancelled.':'Appointment rescheduled.')
+    } catch(error) {
+      if(error instanceof ApiFailure) pendingAction.current=undefined
+      throw error
+    }
   }
 
   function exchange(event: FormEvent<HTMLFormElement>) {
@@ -163,6 +183,7 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
         <div className="booking-form">
           <dl className="sv-detail-list" style={{ marginInline: 0 }}>
             <div><dt>Service &amp; status</dt><dd>{visit.serviceName} · {visit.status}</dd></div>
+            {kind==='appointment' && visit.attendanceStatus && <div><dt>Attendance</dt><dd>{visit.attendanceStatus}</dd></div>}
             {(activeQueue?.displayToken ?? activeQueue?.token ?? visit.token) != null && (
               <div><dt>Token</dt><dd><span className="token-label">{activeQueue?.displayToken ?? activeQueue?.token ?? visit.token}</span></dd></div>
             )}
@@ -174,6 +195,15 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
               <div><dt>Estimated wait</dt><dd>{(activeQueue?.estimate ?? visit.estimate)!.min}–{(activeQueue?.estimate ?? visit.estimate)!.max} minutes</dd></div>
             )}
           </dl>
+
+          {kind==='appointment' && visit.attendanceStatus==='awaiting' && <div className="booking-actions">
+            {(['confirmed','declined'] as const).map(response=><Button key={response} type="button" disabled={busy}
+              onClick={()=>void perform(async()=>{
+                const result=await write<{attendanceStatus:string}>(path,{operation:'attendance',revision:visit.version,response})
+                setVisit({...visit,...result})
+                setNotice('Attendance response recorded.')
+              })}>{response==='confirmed'?'Confirm attendance':'Decline attendance'}</Button>)}
+          </div>}
 
           {queueLiveEnabled && <p role="status" className="muted text-sm">Live tracking: {liveQueue.connection}</p>}
           {kind === 'appointment' && visit.queuePassId && !linkedId && (
@@ -198,7 +228,7 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
                 <form className="booking-form" onSubmit={event => {
                   event.preventDefault()
                   const value = String(new FormData(event.currentTarget).get('time') ?? '')
-                  void perform(async () => { setVisit(await write(path, { operation: 'reschedule', start: Date.parse(value + 'Z') })); setNotice('Appointment rescheduled.') })
+                  void perform(()=>changeAppointment('reschedule',visit.version,Date.parse(value+'Z')))
                 }}>
                   <label className="phase-field">
                     <span>New appointment time (UTC)</span>
@@ -215,7 +245,7 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
                     })}>Check in to queue</Button>
                   )}
                   <Button variant="danger" disabled={busy} onClick={() => {
-                    if (window.confirm('Cancel this appointment?')) void perform(async () => { setVisit(await write(path, { operation: 'cancel' })); setNotice('Appointment cancelled.') })
+                    if (window.confirm('Cancel this appointment?')) void perform(()=>changeAppointment('cancel',visit.version))
                   }}>Cancel appointment</Button>
                 </div>
               </div>

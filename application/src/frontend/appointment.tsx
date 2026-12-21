@@ -26,6 +26,7 @@ interface Appointment {
   checkedIn?: boolean; delayMinutes?: number; delayNote?: string
   queuePassId?: string
   checkInWindow?: number | null
+  attendanceStatus?: string
 }
 const dayRange = 86_400_000
 
@@ -386,10 +387,21 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
     const data = new FormData(event.currentTarget)
     const guestKey = randomKey()
     if (!guestKey) return
+    const preferredDay=String(data.get('waitlist-day')??'')
+    const preferredFrom=String(data.get('waitlist-from')??'')
+    const preferredUntil=String(data.get('waitlist-until')??'')
+    const from=preferredFrom && preferredDay ? branchTimeCandidates(preferredDay+'T'+preferredFrom,branch.timeZone) : []
+    const until=preferredUntil && preferredDay ? branchTimeCandidates(preferredDay+'T'+preferredUntil,branch.timeZone) : []
+    if((preferredFrom || preferredUntil) && (from.length!==1 || until.length!==1 || from[0]!>=until[0]!)) {
+      setStatus('Choose a date and two unambiguous times in the branch time zone, with the end after the start.')
+      return
+    }
     setBusy(true)
     try {
       const result = await write<{ id: string }>(endpoint + '/waitlist', {
         branchId, serviceId, guestKey,
+        staffId:data.has('waitlist-provider')?staffId:undefined,
+        day:preferredDay||undefined,preferredFrom:from[0],preferredUntil:until[0],
         customerName: String(data.get('waitlist-name') ?? ''), consent: data.has('waitlist-opt-in'),
       }, 'POST', { 'Idempotency-Key': crypto.randomUUID() })
       setWaitlistLink('/waitlist-pass/' + encodeURIComponent(result.id) + '#key=' + encodeURIComponent(guestKey))
@@ -632,6 +644,12 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
           <summary>Join the waitlist for this service</summary>
           <form className="booking-form mt-2" onSubmit={event => void joinWaitlist(event)}>
             <Field label="Waitlist name"><input name="waitlist-name" className="ui-input" required maxLength={120} /></Field>
+            {staffId && <label className="check"><input name="waitlist-provider" type="checkbox" /> Only offer times with my selected provider</label>}
+            <Field label={"Preferred date ("+branch.timeZone+")"}><input name="waitlist-day" type="date" className="ui-input" /></Field>
+            <div className="booking-grid">
+              <Field label="Preferred time from"><input name="waitlist-from" type="time" className="ui-input" /></Field>
+              <Field label="Preferred time until"><input name="waitlist-until" type="time" className="ui-input" /></Field>
+            </div>
             <label className="check">
               <input name="waitlist-opt-in" type="checkbox" required /> Show cancelled-slot offers on my private waitlist page
             </label>
@@ -862,6 +880,7 @@ function AppointmentDetail({ appointment, hideStatus = false }: { appointment: A
   return (
     <dl className="booking-detail">
       {!hideStatus && <div><dt>Status</dt><dd><Status tone={apptTone(appointment.status)}>{textStatus(appointment.status)}</Status></dd></div>}
+      {appointment.attendanceStatus && <div><dt>Attendance</dt><dd>{textStatus(appointment.attendanceStatus)}</dd></div>}
       <div><dt>Date and time ({zone})</dt><dd>{formattedDate(appointment.start, zone)} – {formattedDate(appointment.end, zone)}</dd></div>
       {appointment.serviceName && <div><dt>Service</dt><dd>{appointment.serviceName}</dd></div>}
       {appointment.branchName && <div><dt>Branch</dt><dd>{appointment.branchName}</dd></div>}
@@ -1012,6 +1031,17 @@ export function GuestAppointment({ id }: { id: string }) {
     } finally { setBusy(false) }
   }
 
+  async function respond(response:'confirmed'|'declined') {
+    if (!detail || busy) return
+    setBusy(true); setFeedback('')
+    try {
+      const result=await write<{attendanceStatus:string}>(path,{operation:'attendance',revision:detail.version,response},
+        'POST',{'X-Booking-Key':key})
+      setDetail({...detail,...result})
+    } catch (error) {setFeedback(bookingError(error))}
+    finally {setBusy(false)}
+  }
+
   return (
     <section className="booking" aria-labelledby="guest-details-heading">
       <div className="panel grid gap-4">
@@ -1029,6 +1059,10 @@ export function GuestAppointment({ id }: { id: string }) {
           <>
             <AppointmentDetail appointment={detail} hideStatus />
             <div className="booking-actions">
+              {detail.attendanceStatus==='awaiting' && <>
+                <Button type="button" disabled={busy} onClick={()=>void respond('confirmed')}>Confirm attendance</Button>
+                <Button type="button" disabled={busy} onClick={()=>void respond('declined')}>Decline attendance</Button>
+              </>}
               {detail.status === 'confirmed' && detail.checkInWindow != null && Math.abs(detail.start - Date.now()) <= detail.checkInWindow * 60_000 && (
                 <Button type="button" variant="primary" disabled={busy} onClick={() => void checkIn()}>Check in to queue</Button>
               )}
@@ -1126,6 +1160,18 @@ export function Appointments({ id, canCreate = false, policyBranches }: {
       setRevision(value => value + 1)
     } catch (error) { setFeedback(bookingError(error)) }
     finally { setBusy(false) }
+  }
+
+  async function requestWorkflow(action:'attendance'|'reminder') {
+    if (!active || !canCreate || busy) return
+    setBusy(true);setFeedback('')
+    try {
+      await write(path+'/'+encodeURIComponent(active.id)+'/'+action,{revision:active.version},'POST',
+        action==='reminder' ? {'Idempotency-Key':crypto.randomUUID()} : undefined)
+      setFeedback(action==='attendance' ? 'Attendance confirmation requested.' : 'Reminder queued for the native inbox.')
+      setRevision(value=>value+1)
+    } catch(error) {setFeedback(bookingError(error))}
+    finally {setBusy(false)}
   }
 
   const weekDays = Number.isFinite(firstDate)
@@ -1355,6 +1401,11 @@ export function Appointments({ id, canCreate = false, policyBranches }: {
             </div>
             <div className="mt-3"><AppointmentDetail appointment={active} /></div>
             <div className="booking-actions mt-4">
+              {canCreate && active.status==='confirmed' && active.start>Date.now() && <>
+                {active.attendanceStatus==='unrequested' && <Button type="button" disabled={busy}
+                  onClick={()=>void requestWorkflow('attendance')}>Request attendance confirmation</Button>}
+                <Button type="button" disabled={busy} onClick={()=>void requestWorkflow('reminder')}>Queue reminder</Button>
+              </>}
               {canCancel(active) && <Button type="button" onClick={() => exportCalendar(active)}>Download calendar file</Button>}
               {canCreate && !confirm && active.status === 'pending' && (
                 <Button type="button" variant="primary" disabled={busy} onClick={() => setConfirm('confirm')}>Confirm appointment</Button>
@@ -1463,12 +1514,13 @@ export function WaitlistPass({ id }: { id: string }) {
     if (busy) return
     const data = new FormData(event.currentTarget)
     const answers = questions.map((_, index) => String(data.get('answer-' + index) ?? '').trim())
-    const fingerprint = JSON.stringify([offer.id, answers])
+    const fingerprint = JSON.stringify([offer.id, offer.expiresAt, answers])
     const attempt = attempts.current.get(fingerprint) ?? crypto.randomUUID()
     attempts.current.set(fingerprint, attempt)
     setBusy(true); setError('')
     try {
-      await write(path, { offerId: offer.id, answers }, 'POST', { 'X-Booking-Key': key, 'Idempotency-Key': attempt })
+      await write(path, { offerId: offer.id, expiresAt: offer.expiresAt, answers }, 'POST',
+        { 'X-Booking-Key': key, 'Idempotency-Key': attempt })
       setRevision(value => value + 1)
     } catch (reason) { setError(bookingError(reason)) }
     finally { setBusy(false) }

@@ -1,5 +1,6 @@
 import { pendingNoShows } from './appointment-jobs'
-import { generateUpcomingTurnNotifications } from './communications'
+import { waitlistSlotScope } from './booking'
+import { currentReminder, generateUpcomingTurnNotifications } from './communications'
 import { deliveryUpdate, inAppTransport } from '../domain/notifications'
 import { DB_NOW } from '../identity/authority'
 import { query, type Store } from '../persistence/d1/store'
@@ -143,8 +144,11 @@ export async function finishLocalJob(store: Store, claim: Claim, outcome: 'compl
     } else if (cap === 'waitlist-expire') {
       workQueries.push(query(
         `DELETE FROM booking_waitlist_offers
-         WHERE business_id=? AND accepted_id IS NULL AND expires_at<=${DB_NOW}
-           AND cancelled_id IN (SELECT id FROM appointments WHERE business_id=? AND branch_id=?)
+         WHERE business_id=? AND cancelled_id IN (
+           SELECT o.cancelled_id FROM booking_waitlist_offers o JOIN appointments a
+             ON a.business_id=o.business_id AND a.id=o.cancelled_id
+           WHERE o.business_id=? AND a.branch_id=? AND o.accepted_id IS NULL AND o.expires_at<=${DB_NOW}
+           ORDER BY o.expires_at,o.cancelled_id LIMIT 32)
            AND ${proof} AND ${activeGrant}`,
         claim.business_id, claim.business_id, claim.branch_id, ...identity, ...identity, claim.lease))
     } else if (cap === 'waitlist-match' || cap === 'waitlist-replace') {
@@ -154,7 +158,7 @@ export async function finishLocalJob(store: Store, claim: Claim, outcome: 'compl
          JOIN booking_waitlist w ON w.business_id=a.business_id AND w.branch_id=a.branch_id AND w.service_id=a.service_id
          WHERE a.business_id=? AND a.branch_id=? AND a.status='cancelled'
            AND a.starts_at>${DB_NOW}+60000 AND a.starts_at<${DB_NOW}+604800000
-           AND w.created_at>${DB_NOW}-604800000
+           AND w.created_at>${DB_NOW}-604800000 AND ${waitlistSlotScope}
            AND NOT EXISTS(SELECT 1 FROM booking_waitlist_withdrawals x WHERE x.business_id=w.business_id AND x.waitlist_id=w.id)
            AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=a.business_id AND o.cancelled_id=a.id
              AND (o.accepted_id IS NOT NULL OR o.expires_at>${DB_NOW}))
@@ -166,18 +170,29 @@ export async function finishLocalJob(store: Store, claim: Claim, outcome: 'compl
          ORDER BY a.starts_at,w.created_at,w.id LIMIT 1`, claim.business_id, claim.branch_id))
       if (slot) {
         workQueries.push(query(
-          `INSERT INTO booking_waitlist_offers SELECT ?,?,?,?,min(?,${DB_NOW}+900000),NULL
-           WHERE ${proof} AND ${activeGrant}
+          `INSERT INTO booking_waitlist_offers
+           SELECT a.business_id,a.id,w.id,a.starts_at,min(a.starts_at,${DB_NOW}+900000),NULL
+           FROM appointments a JOIN booking_waitlist w ON w.business_id=a.business_id
+             AND w.branch_id=a.branch_id AND w.service_id=a.service_id
+           WHERE a.business_id=? AND a.id=? AND w.id=? AND a.starts_at=? AND a.status='cancelled'
+             AND a.starts_at>${DB_NOW}+60000 AND w.created_at>${DB_NOW}-604800000 AND ${waitlistSlotScope}
+             AND NOT EXISTS(SELECT 1 FROM booking_waitlist_withdrawals x WHERE x.business_id=w.business_id AND x.waitlist_id=w.id)
+             AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id
+               AND h.cancelled_id=a.id AND h.waitlist_id=w.id)
+             AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=w.business_id AND o.waitlist_id=w.id
+               AND (o.accepted_id IS NOT NULL OR o.expires_at>${DB_NOW}))
+             AND (SELECT count(*) FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id AND h.cancelled_id=a.id)<3
+             AND ${proof} AND ${activeGrant}
            ON CONFLICT(business_id,cancelled_id) DO UPDATE SET waitlist_id=excluded.waitlist_id,expires_at=excluded.expires_at
              WHERE booking_waitlist_offers.accepted_id IS NULL AND booking_waitlist_offers.expires_at<=${DB_NOW}`,
-          claim.business_id, slot.cancelledId, slot.waitlistId, slot.startsAt, slot.startsAt, ...identity, ...identity, claim.lease))
+          claim.business_id, slot.cancelledId, slot.waitlistId, slot.startsAt, ...identity, ...identity, claim.lease))
       }
     } else if (cap === 'upcoming-turn') {
       // Check fence before executing upcoming-turn generation
       const fenced = await store.first(query(`SELECT 1 FROM local_system_job_grants g WHERE ${fence} AND ${baseOptedIn(cap)}`,
         ...identity, claim.lease))
       if (!fenced) return false
-      await generateUpcomingTurnNotifications(store, claim.business_id, claim.branch_id)
+      await generateUpcomingTurnNotifications(store,claim.business_id,claim.branch_id,query(activeGrant,...identity,claim.lease))
     } else if (cap === 'notification-fanout') {
       const pending = await store.first<{ lane_id: string; epoch: string; event_version: number; event: string; event_at: number; cursor: string }>(query(
         `SELECT f.lane_id,f.epoch,f.event_version,f.event,f.event_at,f.cursor
@@ -215,7 +230,6 @@ export async function finishLocalJob(store: Store, claim: Claim, outcome: 'compl
          WHERE business_id=? AND state='pending' AND due_at<=${DB_NOW} ${eventFilter}
          ORDER BY due_at,kind,visit_id,origin,event LIMIT 20`, claim.business_id))
       const consent = "EXISTS(SELECT 1 FROM communication_preferences p WHERE p.business_id=o.business_id AND p.kind=o.kind AND p.visit_id=o.visit_id AND p.enabled=1)"
-      const currentReminder = "EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=o.business_id AND a.id=o.visit_id AND a.version=o.appointment_version AND a.status='confirmed' AND a.starts_at>" + DB_NOW + ')'
       const currentUpcoming = "EXISTS(SELECT 1 FROM queue_entries e JOIN queue_lanes l ON l.business_id=e.business_id AND l.id=e.lane_id WHERE e.business_id=o.business_id AND coalesce(e.appointment_id,e.id)=o.visit_id AND e.status='waiting' AND l.status='open' AND o.origin='upcoming:'||l.id||':'||l.epoch)"
       const eligible = `(${consent} AND (o.event<>'appointment_reminder' OR ${currentReminder}) AND (o.event<>'upcoming_turn' OR ${currentUpcoming}))`
       for (const job of due) {

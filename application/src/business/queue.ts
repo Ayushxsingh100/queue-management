@@ -7,6 +7,7 @@ import { digest, Rejected, validSecret } from '../identity/protocol'
 import { isConstraint } from '../identity/passkeys'
 import { query, type Query, type Store } from '../persistence/d1/store'
 import { chooseQueueDispatch, estimateQueue, rankWaitingCandidates, type QueueCandidate, type QueuePolicy, type QueueStaff } from '../domain/queue'
+import { minimumDurationSamples, serviceDurationStatistics } from '../domain/queue-metrics'
 import { findAvailability, type Calendar, type InstantRange, type WeeklyWindow } from '../domain/availability'
 import { displayPreferences, publicWaitingTarget } from './waiting-display'
 import { appointmentGuard, operationalGuard, permissionIsSensitive, type OperationalPermission } from './operational-permissions'
@@ -156,25 +157,37 @@ function waitRange(result: ReturnType<typeof estimateQueue>[number] | undefined,
 }
 
 async function queueEstimates(store:Store,business:string,lane:Lane,scope:Query,now:number,entries:Entry[]) {
-  if(lane.status!=='open' || !entries.some(entry=>entry.status==='waiting')) return []
-  const [staff,history]=await Promise.all([capacity(store,business,lane,scope,now,entries),
+  const day=bookingDay(lane.timeZone,now)
+  const current=entries.filter(entry=>entry.day===day)
+  if(lane.status!=='open' || !current.some(entry=>entry.status==='waiting') || entries.length>=65) return []
+  const services=JSON.stringify([...new Set(current.filter(entry=>entry.status==='waiting').map(entry=>entry.serviceId))])
+  const [staff,history,sharedResource]=await Promise.all([capacity(store,business,lane,scope,now,entries),
     store.list<{serviceId:string;staffId:string;minutes:number}>(query(
       'SELECT e.service_id AS serviceId,e.staff_id AS staffId,(e.completed_at-e.started_at)/60000.0 AS minutes'+
-      " FROM queue_entries e WHERE e.business_id=? AND e.lane_id=? AND e.status='completed' AND e.completed_at>?"+
-      ' AND '+scope.text+' ORDER BY e.completed_at DESC LIMIT 64',business,lane.id,now-30*86_400_000,...scope.values))])
+      " FROM queue_entries e WHERE e.business_id=? AND e.lane_id=? AND e.status='completed' AND e.completed_at BETWEEN ? AND ?"+
+      ' AND '+scope.text+' ORDER BY e.completed_at DESC,e.id LIMIT 64',business,lane.id,now-30*86_400_000,now,...scope.values)),
+    store.first(query(`SELECT 1 FROM scheduling_requirements WHERE business_id=? AND branch_id=?
+      AND service_id IN (SELECT value FROM json_each(?)) LIMIT 1`,business,lane.branchId,services)),
+  ])
+  // The simulator allocates provider time. With shared-resource work in
+  // this lane it cannot safely publish a provider-only range.
+  if (sharedResource) return []
   const buffers=new Map(entries.map(entry=>[entry.id,entry.bufferMinutes]))
-  const forecast=candidates(entries,lane).map(candidate=>{
+  const evidence=new Map<string,{samples:number;basis:'historical'|'configured';asOf:number}>()
+  const forecast=candidates(current,lane).map(candidate=>{
     const own=history.filter(row=>row.serviceId===candidate.serviceId && row.staffId===candidate.assignedStaffId)
-    const service=own.length>=5 ? own : history.filter(row=>row.serviceId===candidate.serviceId)
     const buffer=buffers.get(candidate.id) ?? 0
-    const usable=service.map(row=>row.minutes).filter(minutes=>minutes>=1 && minutes<=Math.min(480,candidate.durationMinutes*4))
-    if(usable.length<5) return candidate
-    usable.sort((a,b)=>a-b)
-    const quantile=(fraction:number)=>Math.min(720,Math.max(1,Math.round(usable[Math.floor((usable.length-1)*fraction)]!+buffer)))
-    return {...candidate,durationMinutes:quantile(.5),
-      ...(usable.length>=12 ? {durationRange:{lower:quantile(.25),upper:quantile(.75)}} : {})}
+    const statistics=(rows:typeof history)=>serviceDurationStatistics(rows.map(row=>row.minutes),
+      Math.max(1,candidate.durationMinutes-buffer),buffer)
+    const provider=statistics(own)
+    const {samples,minuteRange}=provider.samples>=minimumDurationSamples ? provider :
+      statistics(history.filter(row=>row.serviceId===candidate.serviceId))
+    evidence.set(candidate.id,{samples,basis:minuteRange ? 'historical' : 'configured',asOf:now})
+    return minuteRange ? {...candidate,durationMinutes:minuteRange.median,
+      durationRange:{lower:minuteRange.lower,upper:minuteRange.upper}} : candidate
   })
   return estimateQueue({now,policy:policy(lane),staff,entries:forecast,appointmentStreak:lane.appointmentStreak})
+    .map(result=>({...result,durationEvidence:evidence.get(result.entryId)}))
 }
 
 export function publicWaitRange(ranges: readonly (ReturnType<typeof waitRange>)[]) {
@@ -234,6 +247,18 @@ export async function publicQueueEstimate(store:Store,business:string,laneId:str
   finally { estimateInflight.delete(cacheKey) }
 }
 
+function queueWorkload(lane:Lane,entries:readonly Entry[],now:number,limit:number) {
+  const day=bookingDay(lane.timeZone,now)
+  const queue=entries.filter(entry=>entry.day===day)
+  const active=queue.filter(entry=>entry.status==='serving')
+  const estimates=active.flatMap(entry=>entry.startedAt===null ? [] :
+    [Math.max(0,Math.ceil(entry.durationMinutes-(now-entry.startedAt)/minute))])
+  return {asOf:now,laneStatus:lane.status,waiting:queue.filter(entry=>entry.status==='waiting').length,
+    serving:active.length,overrun:estimates.filter(value=>value===0).length,
+    remainingMinutes:estimates.length && estimates.length===active.length ? Math.max(...estimates) : null,
+    limited:entries.length>=limit}
+}
+
 export async function queueSnapshot(store:Store,business:string,session:Session,requested?:string) {
   const management=workspaceReadGuard(session,business,true)
   const manager=Boolean(await store.first(query(`SELECT 1 WHERE ${management.text}`,...management.values)))
@@ -269,7 +294,8 @@ export async function queueSnapshot(store:Store,business:string,session:Session,
       business,session.userId,lane.branchId)))
     return {lanes,access:branchAdmin?'branch-administrator':reception?'receptionist':'employee',
       entries:reception ? entries : entries.map(item=>({...item,customerName:undefined})),
-      branches:[{id:lane.branchId,name:'',timeZone:lane.timeZone}],staff:[],services,events:[],appointments}
+      branches:[{id:lane.branchId,name:'',timeZone:lane.timeZone}],staff:[],services,events:[],appointments,
+      workload:queueWorkload(lane,entries,Date.now(),64)}
   }
   const list=(sql:string,limit:number)=>store.list(query(sql+` AND ${scope.text} LIMIT ${limit}`,business,...scope.values))
   const [entries,branches,staff,services,events,appointments]=await Promise.all([
@@ -296,7 +322,7 @@ export async function queueSnapshot(store:Store,business:string,session:Session,
   })
   const now=Date.now()
   const estimates=lane ? await queueEstimates(store,business,lane,scope,now,entries) : []
-  const waits=new Map(estimates.map(result=>[result.entryId,waitRange(result,now)]))
+  const waits=new Map(estimates.map(result=>[result.entryId,result]))
   const ranked=lane ? rankWaitingCandidates(candidates(entries,lane),now,policy(lane),lane.appointmentStreak,estimates) : []
   const positions=new Map(ranked.map((item,idx)=>[item.id,idx+1]))
   const display=lane ? await displayPreferences(store,business,lane.id,scope) : undefined
@@ -314,8 +340,10 @@ export async function queueSnapshot(store:Store,business:string,session:Session,
       business,...scope.values)),
   ])
   return {lanes:lanes.map(item=>item.id===lane?.id ? {...item,display} : item),
-    entries:entries.map(entry=>({...entry,estimate:waits.get(entry.id) ?? null,position:positions.get(entry.id) ?? null})),
-    branches,staff:decode(staff),services:decode(services),events,appointments,consolidations,breaks,departments}
+    entries:entries.map(entry=>({...entry,estimate:waitRange(waits.get(entry.id),now),
+      estimateEvidence:waits.get(entry.id)?.durationEvidence,position:positions.get(entry.id) ?? null})),
+    branches,staff:decode(staff),services:decode(services),events,appointments,consolidations,breaks,departments,
+    workload:lane ? queueWorkload(lane,entries,now,96) : undefined}
 }
 
 export async function repairQueuePublication(store:Store,business:string,session:Session,laneId:string,notify?:QueueNotifier) {
@@ -783,6 +811,7 @@ async function readQueuePass(store:Store,access:Query,revealName:boolean) {
     ' WHERE q.epoch=? AND q.event_version=? AND '+access.text,lane.epoch,lane.eventVersion,...access.values))) return
   return {id,laneId:record.laneId,token,displayToken:record.displayToken,originToken:record.originToken,originLaneId:record.originLaneId,
     day,status,branchName,businessName,serviceName,appointmentId,assignedStaffName,canCancel,ahead,position,totalWaiting,estimate,
+    estimateEvidence:result?.durationEvidence,
     checkedIn:true,checkedInAt:record.joinedAt,
     lateArrival:record.source==='appointment' && record.appointmentAt!==null && record.joinedAt>record.appointmentAt+lane.lateMinutes*minute,
     ...(revealName ? {customerName:record.customerName} : {}),

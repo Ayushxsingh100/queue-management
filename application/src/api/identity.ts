@@ -29,13 +29,14 @@ import { financialReport } from '../business/financial-report'
 import { changePlatform, platformDashboard, tenantPlanRequest, tenantPlans } from '../business/platform'
 import { changeIntegration, integrationAppointments, integrationView } from '../business/integrations'
 import { appointmentJobPolicy, runAppointmentJobs, updateAppointmentJobs } from '../business/appointment-jobs'
+import { requestAttendance, requestManualReminder, respondToAttendance } from '../business/appointment-workflows'
 import { readIndustryTemplate, saveIndustryTemplate } from '../business/industry-templates'
 import { readAssistantConfiguration, saveAssistantConfiguration } from '../business/assistant-configuration'
 import { appointmentGuard } from '../business/operational-permissions'
 import { admit, localAdmission, type AdmissionAction, type AdmissionVerifier } from './public-admission'
 import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, waitlistDesk, withdrawWaitlist } from '../business/waitlist'
 import { changeOperations, decideStaffLeave, listOperations, requestStaffLeave, saveServiceCalendar, setStaffAvailabilityStatus } from '../business/operations'
-import { candidateGuestPass, candidateLinkedQueue, changeCandidateAppointment, consumeCandidateExchange, issueCandidateExchange,
+import { candidateGuestPass, candidateLinkedQueue, changeCandidateAppointment, consumeCandidateExchange, issueCandidateAppointmentAction, issueCandidateExchange,
   issueStaffGuestRecovery, listGuestRecoveryEvents, restoreStaffGuestAccess, revokeCandidateGuest, revokeStaffGuestRecovery, type GuestVisit } from '../business/candidate-guest-access'
 import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
@@ -141,6 +142,10 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     app.get('/guest-access/appointment/:id/queue/:entry',async c=>{
       const id=identifier(c.req.param('id'))
       return c.json(await candidateLinkedQueue(store,id,identifier(c.req.param('entry')),getCookie(c,guestCookie('appointment',id))))
+    })
+    app.post('/guest-access/appointment/:id/action',async c=>{
+      const id=identifier(c.req.param('id'))
+      return c.json(await issueCandidateAppointmentAction(store,id,getCookie(c,guestCookie('appointment',id)),await input(c)),201)
     })
     app.post(pass, async c => {
       const kind = visit(c), id = identifier(c.req.param('id'))
@@ -411,6 +416,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     if(data.operation==='check-in') return c.json(await checkIn(store,{appointmentId},
       c.req.header('Idempotency-Key') ?? '',key,undefined,notifyQueue))
     const scope=await guestScope(appointmentId,key)
+    if(data.operation==='attendance') return c.json(await respondToAttendance(store,scope,data))
     return c.json(data.operation==='reschedule' ? await rescheduleBooking(store,scope,data) : await changeBooking(store,scope,data.operation))
   })
   app.get('/workspaces/:id/appointments', async c =>
@@ -455,6 +461,12 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     c.json(await delayBooking(
       store, identifier(c.req.param('id')), await requireSession(c, true), identifier(c.req.param('appointmentId')), await input(c),
     )))
+  app.post('/workspaces/:id/appointments/:appointmentId/attendance',async c=>
+    c.json(await requestAttendance(store,identifier(c.req.param('id')),identifier(c.req.param('appointmentId')),
+      await requireSession(c,true),await input(c))))
+  app.post('/workspaces/:id/appointments/:appointmentId/reminder',async c=>
+    c.json(await requestManualReminder(store,identifier(c.req.param('id')),identifier(c.req.param('appointmentId')),
+      await requireSession(c,true),await input(c),keyOf(c)),202))
   app.post('/workspaces/:id/appointments/:appointmentId', async c => {
     const session=await requireSession(c,true), business=identifier(c.req.param('id'))
     const data=await input(c)

@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { meanWaitingCount, waitingTransitionLimit } from '../../src/domain/queue-metrics'
+import { meanWaitingCount, serviceDurationStatistics, waitingTransitionLimit } from '../../src/domain/queue-metrics'
+
+describe('queue service-duration calibration', () => {
+  it('requires twenty usable local samples and reports the median and middle half', () => {
+    const observations=Array.from({length:19},(_,index)=>index+1)
+    expect(serviceDurationStatistics([...observations,0,999],20,5)).toEqual({samples:19,minuteRange:null})
+    expect(serviceDurationStatistics([...observations,20],20,5)).toEqual({
+      samples:20,minuteRange:{median:15,lower:10,upper:20},
+    })
+  })
+})
 
 describe('time-weighted selected-arrival queue size', () => {
   it('integrates overlapping occupancy, cancellation, and a return after being skipped', () => {

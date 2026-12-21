@@ -5,8 +5,12 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createRequire } from 'node:module'
 import { getPlatformProxy } from 'wrangler'
+
+// Use the compiler pinned by the existing Wrangler dependency.
+const { build } = createRequire(import.meta.resolve('wrangler'))('esbuild')
 
 const root = fileURLToPath(new URL('../..', import.meta.url))
 const migrationsDir = resolve(root, 'migrations')
@@ -65,13 +69,30 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
     try { await seedFixture(proxy) } finally { await proxy.dispose() }
   }
 
-  // 1. Real child process #1 killed abruptly (SIGKILL) after claiming generation 1 lease before committing
-  const crashRun = spawnSync(
-    process.execPath,
-    [runnerScript, persistDir, '--synthetic-local', '--once', 'appointment-no-show', '--crash-after-claim'],
-    { cwd: root, encoding: 'utf8', env, timeout: 45_000 },
-  )
+  const bundle = join(persistDir, 'pub05-scheduler.mjs')
+  await build({
+    stdin: { contents: "export { claimLocalJob, finishLocalJob, runLocalScheduler } from './src/business/local-system-jobs';"
+      + "export { Store } from './src/persistence/d1/store';", resolveDir: root },
+    bundle: true, platform: 'node', format: 'esm', target: 'node24', outfile: bundle,
+  })
+  function runChild(label, ...extra) {
+    const started = performance.now()
+    const result = spawnSync(process.execPath,
+      [runnerScript, persistDir, '--synthetic-local', '--once', 'appointment-no-show', '--precompiled-test', ...extra],
+      { cwd: root, encoding: 'utf8', env, timeout: 45_000 })
+    if (env.SAMAYVO_LOCAL_JOB_TRACE === '1' || result.error) {
+      t.diagnostic(JSON.stringify({ child:label, elapsedMs:Math.round(performance.now()-started),
+        status:result.status,signal:result.signal,error:result.error?.code,stderr:result.stderr }))
+    }
+    assert.ifError(result.error)
+    return result
+  }
+
+  // 1. Real child process #1 killed abruptly after persisting generation 1.
+  const crashRun = runChild('claim-crash', '--crash-after-claim')
   assert.notEqual(crashRun.status, 0)
+  if (process.platform === 'win32') assert.equal(crashRun.status, 1)
+  else assert.equal(crashRun.signal, 'SIGKILL')
   assert.match(crashRun.stdout, /"event":"claimed_before_crash"/, crashRun.error?.message ?? crashRun.stderr)
   const claimLine = JSON.parse(crashRun.stdout.trim().split(/\r?\n/).find(line => line.includes('claimed_before_crash')))
   assert.equal(claimLine.claim.generation, 1)
@@ -87,11 +108,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
   }
 
   // 2. Real child process #2 while generation 1 lease is still active must NOT preempt
-  const blockedRun = spawnSync(
-    process.execPath,
-    [runnerScript, persistDir, '--synthetic-local', '--once', 'appointment-no-show'],
-    { cwd: root, encoding: 'utf8', env, timeout: 45_000 },
-  )
+  const blockedRun = runChild('blocked')
   assert.equal(blockedRun.status, 0, blockedRun.stderr)
   assert.deepEqual(JSON.parse(blockedRun.stdout.trim().split(/\r?\n/).pop()), { claimed: false, completed: false, capability: 'appointment-no-show' })
 
@@ -100,11 +117,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
     const expire = await getPlatformProxy({ configPath: resolve(root, 'wrangler.scheduler.jsonc'), persist: { path: storage } })
     try { await expire.env.DB.prepare('UPDATE local_system_job_grants SET lease_until=1').run() } finally { await expire.dispose() }
   }
-  const recoveryRun = spawnSync(
-    process.execPath,
-    [runnerScript, persistDir, '--synthetic-local', '--once', 'appointment-no-show'],
-    { cwd: root, encoding: 'utf8', env, timeout: 45_000 },
-  )
+  const recoveryRun = runChild('recovery')
   assert.equal(recoveryRun.status, 0, recoveryRun.stderr)
   const recoveryJson = JSON.parse(recoveryRun.stdout.trim().split(/\r?\n/).pop())
   assert.equal(recoveryJson.claimed, true)
@@ -123,15 +136,14 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
       const grant = await verify.env.DB.prepare("SELECT generation,failures FROM local_system_job_grants WHERE business_id='crash-biz'").first()
       assert.equal(grant.generation, 2)
       assert.equal(grant.failures, 0)
+      const { finishLocalJob, Store } = await import(pathToFileURL(bundle).href)
+      assert.equal(await finishLocalJob(new Store(verify.env.DB),claimLine.claim), false)
+      assert.equal((await verify.env.DB.prepare('SELECT count(*) AS n FROM local_system_job_runs').first()).n,1)
     } finally { await verify.dispose() }
   }
 
   // Duplicate execution on empty queue yields no claim and 0 run records added
-  const dupRun = spawnSync(
-    process.execPath,
-    [runnerScript, persistDir, '--synthetic-local', '--once', 'appointment-no-show'],
-    { cwd: root, encoding: 'utf8', env, timeout: 45_000 },
-  )
+  const dupRun = runChild('dup')
   assert.equal(dupRun.status, 0, dupRun.stderr)
   assert.deepEqual(JSON.parse(dupRun.stdout.trim().split(/\r?\n/).pop()), { claimed: false, completed: false, capability: 'appointment-no-show' })
 
@@ -146,11 +158,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
       ])
     } finally { await mutate.dispose() }
   }
-  const policyRevokedRun = spawnSync(
-    process.execPath,
-    [runnerScript, persistDir, '--synthetic-local', '--once', 'appointment-no-show'],
-    { cwd: root, encoding: 'utf8', env, timeout: 45_000 },
-  )
+  const policyRevokedRun = runChild('policyRevoked')
   assert.equal(policyRevokedRun.status, 0, policyRevokedRun.stderr)
   assert.deepEqual(JSON.parse(policyRevokedRun.stdout.trim().split(/\r?\n/).pop()), { claimed: false, completed: false, capability: 'appointment-no-show' })
 
@@ -163,11 +171,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
       ])
     } finally { await suspend.dispose() }
   }
-  const suspendedRun = spawnSync(
-    process.execPath,
-    [runnerScript, persistDir, '--synthetic-local', '--once', 'appointment-no-show'],
-    { cwd: root, encoding: 'utf8', env, timeout: 45_000 },
-  )
+  const suspendedRun = runChild('suspended')
   assert.equal(suspendedRun.status, 0, suspendedRun.stderr)
   assert.deepEqual(JSON.parse(suspendedRun.stdout.trim().split(/\r?\n/).pop()), { claimed: false, completed: false, capability: 'appointment-no-show' })
 
@@ -182,11 +186,7 @@ test('PUB-05: independent process crash recovery (SIGKILL after claim), lease ex
       ])
     } finally { await dbFail.dispose() }
   }
-  const dbCrashRun = spawnSync(
-    process.execPath,
-    [runnerScript, persistDir, '--synthetic-local', '--once', 'appointment-no-show'],
-    { cwd: root, encoding: 'utf8', env, timeout: 45_000 },
-  )
+  const dbCrashRun = runChild('dbCrash')
   assert.equal(dbCrashRun.status, 0, dbCrashRun.stderr)
   assert.deepEqual(JSON.parse(dbCrashRun.stdout.trim().split(/\r?\n/).pop()), { claimed: true, capability: 'appointment-no-show', completed: false })
   {

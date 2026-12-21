@@ -1,12 +1,22 @@
 import { statSync, writeSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { createServer } from 'vite'
-import { getPlatformProxy } from 'wrangler'
+import { pathToFileURL } from 'node:url'
+
+function trace(stage) {
+  if (process.env.SAMAYVO_LOCAL_JOB_TRACE === '1') {
+    writeSync(2, JSON.stringify({ stage, elapsedMs: Math.round(process.uptime()*1000) })+'\n')
+  }
+}
+
+trace('child-start')
+const { getPlatformProxy } = await import('wrangler')
+trace('imports-ready')
 
 const [persistTo, acknowledgement, mode, ...extra] = process.argv.slice(2)
 const crashHook = extra.includes('--crash-after-claim')
-const filteredExtra = extra.filter(arg => arg !== '--crash-after-claim')
+const precompiledTest = extra.includes('--precompiled-test')
+const filteredExtra = extra.filter(arg => arg !== '--crash-after-claim' && arg !== '--precompiled-test')
 const capabilityArg = filteredExtra[0] && !filteredExtra[0].startsWith('--') ? filteredExtra[0] : undefined
 if (!persistTo || acknowledgement !== '--synthetic-local' || (mode && mode !== '--watch' && mode !== '--once') || filteredExtra.length > 1 || !statSync(resolve(persistTo)).isDirectory()) {
   throw new Error('Supply an existing disposable Wrangler persistence directory and --synthetic-local')
@@ -14,19 +24,36 @@ if (!persistTo || acknowledgement !== '--synthetic-local' || (mode && mode !== '
 
 const storage = resolve(persistTo, 'v3')
 if (!statSync(storage).isDirectory()) throw new Error('Run local migrations in this disposable directory first')
+if (precompiledTest && mode !== '--once') throw new Error('The precompiled fixture is for one-shot synthetic tests')
+trace('proxy-start')
 const proxy = await getPlatformProxy({ configPath: 'wrangler.scheduler.jsonc', persist: { path: storage } })
-const vite = await createServer({ configFile: false, server: { middlewareMode: true }, appType: 'custom' })
+trace('proxy-ready')
+let vite
 const shutdown = new AbortController()
 const stop = () => shutdown.abort()
 process.once('SIGINT',stop)
 process.once('SIGTERM',stop)
 try {
-  const { claimLocalJob, runLocalScheduler } = await vite.ssrLoadModule('/src/business/local-system-jobs.ts')
-  const { Store } = await vite.ssrLoadModule('/src/persistence/d1/store.ts')
+  let modules
+  if (precompiledTest) {
+    modules = await import(pathToFileURL(resolve(persistTo, 'pub05-scheduler.mjs')).href)
+    trace('bundle-ready')
+  } else {
+    const { createServer } = await import('vite')
+    vite = await createServer({ configFile: false, server: { middlewareMode: true }, appType: 'custom' })
+    trace('vite-ready')
+    modules = { ...await vite.ssrLoadModule('/src/business/local-system-jobs.ts'),
+      ...await vite.ssrLoadModule('/src/persistence/d1/store.ts') }
+    trace('ssr-ready')
+  }
+  const { claimLocalJob, runLocalScheduler, Store } = modules
   if (crashHook) {
+    trace('claim-start')
     const claim = await claimLocalJob(new Store(proxy.env.DB), capabilityArg, true)
+    trace('claim-returned')
     // Pipe writes from console.log may still be pending when the process dies.
     writeSync(1, JSON.stringify({ event: 'claimed_before_crash', claim })+'\n')
+    trace('marker-written')
     if (claim) process.kill(process.pid, 'SIGKILL')
   }
   let idleSeconds=1
@@ -49,5 +76,6 @@ try {
 } finally {
   process.removeListener('SIGINT',stop)
   process.removeListener('SIGTERM',stop)
-  await Promise.all([vite.close(), proxy.dispose()])
+  await Promise.all([vite?.close(), proxy.dispose()])
+  trace('cleanup-finished')
 }

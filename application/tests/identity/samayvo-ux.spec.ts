@@ -66,6 +66,7 @@ test('Samayvo Flow UX: C1 shell, Today workspace, desktop inspector, mobile shee
     const { slots } = await body<{ slots: { start: number }[] }>(await get(owner.request, base + '/booking/slots?' + slotQuery))
     const chosen = slots[0]
     if (!chosen) throw new Error('Expected at least one upcoming slot')
+    const targetDay = new Date(chosen.start).toISOString().slice(0, 10)
     await body<{ id: string }>(await post(owner.request, base + '/appointments', {
       branchId: 'main', serviceId: service.id, staffId: staffMember.id, start: chosen.start,
       customerName: 'Neha Verma', guestKey: secret(), answers: [],
@@ -110,6 +111,8 @@ test('Samayvo Flow UX: C1 shell, Today workspace, desktop inspector, mobile shee
     await nav.getByRole('button', { name: 'Calendar', exact: true }).click()
     await expect(page.getByRole('heading', { level: 1, name: 'Calendar' })).toBeVisible()
     await page.getByLabel('Appointment view').selectOption('day')
+    await page.getByLabel('Calendar date', { exact: true }).fill(targetDay)
+    await expect(page.getByLabel('Calendar date', { exact: true })).toHaveValue(targetDay)
     await expect(page.getByRole('region', { name: 'Calendar navigation' })).toBeVisible()
     await expect(page.getByLabel('Daily schedule by time block')).toBeVisible()
     await expect(page.getByText('Neha Verma').first()).toBeVisible()
@@ -194,7 +197,6 @@ test('Samayvo Flow UX: C1 shell, Today workspace, desktop inspector, mobile shee
     const bookRegion = guestPage.getByRole('region', { name: 'Book an appointment' })
     await bookRegion.getByLabel('Booking branch').selectOption('main')
     await bookRegion.getByLabel('Booking service').selectOption(service.id)
-    const targetDay = new Date(chosen.start).toISOString().slice(0, 10)
     await bookRegion.getByLabel(/Appointment date/).fill(targetDay)
     await bookRegion.getByRole('button', { name: 'Show available times' }).click()
     // Step 1 collapsed, Step 2 open, Step 3 customer details not yet disclosed

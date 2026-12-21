@@ -3,6 +3,7 @@ import { body, device, get, onboard, post, profile, put, signin, signup, uniqueS
 
 const secret = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')
 const week = Array.from({ length: 7 }, (_, weekday) => ({ weekday, startMinute: 0, endMinute: 1440 }))
+const branchTimeZone = 'Asia/Kolkata'
 
 test('Samayvo Flow UX: C1 shell, Today workspace, desktop inspector, mobile sheet, Calendar, Waiting display, Light/Dark & 8 viewports', async ({ browser }) => {
   test.setTimeout(120_000)
@@ -22,6 +23,7 @@ test('Samayvo Flow UX: C1 shell, Today workspace, desktop inspector, mobile shee
       published: true,
       operatingStatus: 'open',
       theme: 'classic',
+      timezone: branchTimeZone,
     })).status()).toBe(204)
 
     // Invite staff member & link staff profile BEFORE lane assignment
@@ -66,7 +68,9 @@ test('Samayvo Flow UX: C1 shell, Today workspace, desktop inspector, mobile shee
     const { slots } = await body<{ slots: { start: number }[] }>(await get(owner.request, base + '/booking/slots?' + slotQuery))
     const chosen = slots[0]
     if (!chosen) throw new Error('Expected at least one upcoming slot')
-    const targetDay = new Date(chosen.start).toISOString().slice(0, 10)
+    const targetDay = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: branchTimeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(chosen.start)
     await body<{ id: string }>(await post(owner.request, base + '/appointments', {
       branchId: 'main', serviceId: service.id, staffId: staffMember.id, start: chosen.start,
       customerName: 'Neha Verma', guestKey: secret(), answers: [],

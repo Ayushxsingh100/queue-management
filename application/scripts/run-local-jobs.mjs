@@ -46,7 +46,7 @@ try {
       ...await vite.ssrLoadModule('/src/persistence/d1/store.ts') }
     trace('ssr-ready')
   }
-  const { claimLocalJob, runLocalScheduler, Store } = modules
+  const { claimLocalJob, runLocalScheduler, runLocalSchedulerTick, Store } = modules
   if (crashHook) {
     trace('claim-start')
     const claim = await claimLocalJob(new Store(proxy.env.DB), capabilityArg, true)
@@ -59,7 +59,8 @@ try {
   let idleSeconds=1
   do {
     try {
-      const result=await runLocalScheduler(new Store(proxy.env.DB), capabilityArg)
+      const store=new Store(proxy.env.DB)
+      const result=capabilityArg || precompiledTest ? await runLocalScheduler(store,capabilityArg) : await runLocalSchedulerTick(store)
       if(mode !== '--watch' || result.claimed) console.log(JSON.stringify(result))
       idleSeconds=result.claimed ? 1 : Math.min(30,idleSeconds*2)
     } catch(error) {

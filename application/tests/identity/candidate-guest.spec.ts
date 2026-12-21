@@ -6,7 +6,7 @@ import { unstable_splitSqlQuery } from 'wrangler'
 import { digest, randomSecret } from '../../src/identity/protocol'
 import { subscriptionRefreshCode } from '../../src/contracts/realtime'
 
-test('HTTPS candidate opens, reopens and revokes a private appointment from the browser',async({browser})=>{
+test('HTTPS candidate opens, reopens and revokes a private appointment from the browser',async({browser},testInfo)=>{
   const origin='https://localhost:8795'
   const issue=randomSecret(),exchange=randomSecret(),legacy=randomSecret()
   const runtime=new Miniflare(convertV4MiniflareOptions({
@@ -52,6 +52,8 @@ test('HTTPS candidate opens, reopens and revokes a private appointment from the 
     const start=Date.now()+86_400_000, end=start+1_800_000
     await db.prepare(`INSERT INTO appointments VALUES('guest-demo','browser-visit','main','service','provider',?,?,?,?,'2026-12-14',
       'confirmed','Synthetic visitor','','','{}',?,0,1)`).bind(start,end,start,end,await digest(legacy)).run()
+    await db.prepare(`INSERT INTO appointment_attendance(business_id,appointment_id,revision,requested_at,expires_at)
+      VALUES('guest-demo','browser-visit',1,?,?)`).bind(Date.now(),start).run()
     const page=await context.newPage()
     await page.goto(origin+'/guest-access/appointment/browser-visit')
     await page.getByLabel('Original visit credential').fill(legacy)
@@ -63,8 +65,18 @@ test('HTTPS candidate opens, reopens and revokes a private appointment from the 
     await page.reload()
     await expect(page.getByText('Synthetic appointment · confirmed')).toBeVisible()
     const path=origin+'/api/v2/guest-access/appointment/browser-visit'
-    const payload={operation:'cancel',revision:1}
     const headers={Origin:origin}
+    expect((await context.request.post(path,{headers,data:{operation:'attendance',revision:1,response:'declined'}})).status()).toBe(404)
+    await page.getByRole('button',{name:'Decline attendance'}).click()
+    await expect(page.getByRole('status')).toHaveText('Attendance response recorded.')
+    await expect(page.getByText('Synthetic appointment · confirmed')).toBeVisible()
+    expect((await db.prepare("SELECT response FROM appointment_attendance WHERE appointment_id='browser-visit'").first())?.response).toBe('declined')
+    if(process.env.SAMAYVO_CAPTURE_PHASE16C==='1') for(const theme of ['light','dark'] as const) {
+      await page.emulateMedia({colorScheme:theme,reducedMotion:'reduce'})
+      await expect(page.locator('html')).toHaveAttribute('data-appearance',theme)
+      await page.screenshot({path:testInfo.outputPath('secure-attendance-'+theme+'.png'),animations:'disabled'})
+    }
+    const payload={operation:'cancel',revision:1}
     expect((await context.request.post(path,{headers,data:payload})).status()).toBe(404)
     const issued=await context.request.post(path+'/action',{headers,data:payload})
     expect(issued.status()).toBe(201)
@@ -79,7 +91,7 @@ test('HTTPS candidate opens, reopens and revokes a private appointment from the 
     }
     expect((await db.prepare("SELECT status,version FROM appointments WHERE id='browser-visit'").first()))
       .toMatchObject({status:'cancelled',version:2})
-    expect((await db.prepare('SELECT count(*) AS n FROM appointment_action_intents WHERE consumed_at IS NOT NULL').first())?.n).toBe(1)
+    expect((await db.prepare("SELECT count(*) AS n FROM appointment_action_intents WHERE operation='cancel' AND consumed_at IS NOT NULL").first())?.n).toBe(1)
     await page.getByRole('button',{name:'Revoke device access'}).click()
     await expect(page.getByRole('status')).toHaveText('Private visit session revoked on this device.')
     expect((await db.prepare('SELECT session_digest FROM candidate_guest_access WHERE visit_id=?').bind('browser-visit').first())?.session_digest).toBeNull()

@@ -30,13 +30,14 @@ import { changePlatform, platformDashboard, tenantPlanRequest, tenantPlans } fro
 import { changeIntegration, integrationAppointments, integrationView } from '../business/integrations'
 import { appointmentJobPolicy, runAppointmentJobs, updateAppointmentJobs } from '../business/appointment-jobs'
 import { requestAttendance, requestManualReminder, respondToAttendance } from '../business/appointment-workflows'
+import { appointmentAutomationHistory, replayAppointmentEventJob } from '../business/appointment-automation'
 import { readIndustryTemplate, saveIndustryTemplate } from '../business/industry-templates'
 import { readAssistantConfiguration, saveAssistantConfiguration } from '../business/assistant-configuration'
 import { appointmentGuard } from '../business/operational-permissions'
 import { admit, localAdmission, type AdmissionAction, type AdmissionVerifier } from './public-admission'
-import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, waitlistDesk, withdrawWaitlist } from '../business/waitlist'
+import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, setWaitlistPriority, waitlistDesk, withdrawWaitlist } from '../business/waitlist'
 import { changeOperations, decideStaffLeave, listOperations, requestStaffLeave, saveServiceCalendar, setStaffAvailabilityStatus } from '../business/operations'
-import { candidateGuestPass, candidateLinkedQueue, changeCandidateAppointment, consumeCandidateExchange, issueCandidateAppointmentAction, issueCandidateExchange,
+import { candidateAppointmentCommunications, candidateGuestPass, candidateLinkedQueue, changeCandidateAppointment, consumeCandidateExchange, issueCandidateAppointmentAction, issueCandidateExchange,
   issueStaffGuestRecovery, listGuestRecoveryEvents, restoreStaffGuestAccess, revokeCandidateGuest, revokeStaffGuestRecovery, type GuestVisit } from '../business/candidate-guest-access'
 import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
@@ -146,6 +147,14 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     app.post('/guest-access/appointment/:id/action',async c=>{
       const id=identifier(c.req.param('id'))
       return c.json(await issueCandidateAppointmentAction(store,id,getCookie(c,guestCookie('appointment',id)),await input(c)),201)
+    })
+    app.get('/guest-access/appointment/:id/communications',async c=>{
+      const id=identifier(c.req.param('id'))
+      return c.json(await candidateAppointmentCommunications(store,id,getCookie(c,guestCookie('appointment',id))))
+    })
+    app.put('/guest-access/appointment/:id/communications',async c=>{
+      const id=identifier(c.req.param('id'))
+      return c.json(await candidateAppointmentCommunications(store,id,getCookie(c,guestCookie('appointment',id)),await input(c)))
     })
     app.post(pass, async c => {
       const kind = visit(c), id = identifier(c.req.param('id'))
@@ -431,6 +440,10 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.get('/workspaces/:id/booking-policy/:branch',async c=>c.json(await bookingPolicy(store,identifier(c.req.param('id')),
     await requireSession(c,true),identifier(c.req.param('branch')))))
   const jobs='/workspaces/:id/appointment-jobs/:branch'
+  app.get(jobs+'/history',async c=>c.json(await appointmentAutomationHistory(store,identifier(c.req.param('id')),
+    identifier(c.req.param('branch')),await requireSession(c))))
+  app.post(jobs+'/history/replay',async c=>c.json(await replayAppointmentEventJob(store,identifier(c.req.param('id')),
+    identifier(c.req.param('branch')),await requireSession(c),(await input(c)).jobId),202))
   app.get(jobs,async c=>c.json(await appointmentJobPolicy(store,await requireSession(c),identifier(c.req.param('id')),
     identifier(c.req.param('branch')))))
   app.put(jobs,async c=>c.json(await updateAppointmentJobs(store,await requireSession(c),identifier(c.req.param('id')),
@@ -456,6 +469,8 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.get('/workspaces/:id/waitlist/:appointment',async c=>c.json(await waitlistDesk(store,identifier(c.req.param('id')),
     await requireSession(c,true),identifier(c.req.param('appointment')))))
   app.post('/workspaces/:id/waitlist',async c=>c.json(await offerCancelledSlot(store,identifier(c.req.param('id')),
+    await requireSession(c,true),await input(c))))
+  app.post('/workspaces/:id/waitlist/priority',async c=>c.json(await setWaitlistPriority(store,identifier(c.req.param('id')),
     await requireSession(c,true),await input(c))))
   app.post('/workspaces/:id/appointments/:appointmentId/delay', async c =>
     c.json(await delayBooking(

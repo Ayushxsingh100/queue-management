@@ -162,7 +162,7 @@ test('independent move and booking serialize replacement ownership across branch
   assert.equal(db.prepare("SELECT replacement_id FROM scheduling_resource_replacements WHERE appointment_id='moving'").get().replacement_id,'spare')
 })
 
-test('Populated v48 backup and quarantined v49 restore retain the scheduling claims',t=>{
+test('Populated v48 backup and quarantined v50 restore retain the scheduling claims',t=>{
   const {db,file}=database(t)
   setup(db);rules(db)
   db.prepare(booking).get(...values('preserved','east','a'))
@@ -172,8 +172,8 @@ test('Populated v48 backup and quarantined v49 restore retain the scheduling cla
   assert.equal(result.status,0,result.stderr)
   const manifest=JSON.parse(readFileSync(record,'utf8'))
   assert.equal(manifest.sourceVersion,48)
-  assert.equal(manifest.targetVersion,49)
-  assert.equal(manifest.appliedMigrations,1)
+  assert.equal(manifest.targetVersion,50)
+  assert.equal(manifest.appliedMigrations,2)
   assert.equal(manifest.quarantined,true)
   const copy=new DatabaseSync(restored)
   try {
@@ -249,4 +249,51 @@ test('a committed replacement booking revokes the current cancellation vacancy',
   db.exec("INSERT INTO appointment_events VALUES('alpha','replacement',1,'confirmed',NULL,1); COMMIT")
   assert.equal(db.prepare("SELECT state FROM booking_vacancy_generations WHERE generation=2").get().state,'revoked')
   assert.equal(db.prepare("SELECT count(*) AS n FROM appointment_workflow_events WHERE kind='cancelled'").get().n,1)
+})
+
+function cancelForWaitlist(db,id) {
+  db.prepare("UPDATE appointments SET status='cancelled',version=version+1 WHERE id=?").run(id)
+  db.prepare("INSERT INTO appointment_events SELECT business_id,id,version,status,NULL,0 FROM appointments WHERE id=?").run(id)
+}
+
+test('a cross-branch claim revokes permanently, with tenant isolation and transactional rollback',t=>{
+  const {db}=database(t,50)
+  setup(db);rules(db)
+  db.exec(`INSERT INTO appointment_job_policy VALUES('alpha','east',0,1);
+    INSERT INTO scheduling_branch_settings VALUES('beta','east','selected',0);
+    INSERT INTO scheduling_resource_branches VALUES('beta','scanner','east');
+    INSERT INTO scheduling_requirements VALUES('beta','east','service','scanner')`)
+  db.prepare(booking).get(...values('vacancy','east','a'))
+  cancelForWaitlist(db,'vacancy')
+  const state=()=>db.prepare("SELECT state FROM booking_vacancy_generations WHERE appointment_id='vacancy'").get().state
+  db.prepare(booking).get(...values('other-tenant','east','a',0,'beta'))
+  assert.equal(state(),'available')
+  db.exec('BEGIN')
+  db.prepare(booking).get(...values('overlap','west','c'))
+  assert.equal(state(),'revoked')
+  db.exec('ROLLBACK')
+  assert.equal(state(),'available')
+  db.prepare(booking).get(...values('overlap','west','c'))
+  db.exec("INSERT INTO scheduling_groups VALUES('alpha','overlap',2)")
+  assert.equal(state(),'revoked')
+  cancelForWaitlist(db,'overlap')
+  assert.equal(state(),'revoked')
+  assert.throws(()=>db.exec("UPDATE booking_vacancy_generations SET state='available' WHERE appointment_id='vacancy'"),
+    /appointment_vacancy_terminal/)
+})
+
+test('v49 migration conservatively reconciles the reproduced previously consumed vacancy',t=>{
+  const {db}=database(t,49)
+  setup(db);rules(db)
+  db.exec("INSERT INTO appointment_job_policy VALUES('alpha','east',0,1)")
+  db.prepare(booking).get(...values('legacy-vacancy','east','a'))
+  cancelForWaitlist(db,'legacy-vacancy')
+  db.prepare(booking).get(...values('legacy-consumer','west','c'))
+  cancelForWaitlist(db,'legacy-consumer')
+  const state=()=>db.prepare("SELECT state FROM booking_vacancy_generations WHERE appointment_id='legacy-vacancy'").get().state
+  assert.equal(state(),'available')
+  db.exec(readFileSync(new URL('0050_workflow_vacancy_fences.sql',migrations),'utf8'))
+  assert.equal(state(),'revoked')
+  assert.equal(db.prepare("SELECT count(*) AS n FROM appointment_workflow_events WHERE kind='cancelled'").get().n,2)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
 })

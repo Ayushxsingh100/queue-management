@@ -1,5 +1,7 @@
 import { bookingDetails, changeBooking, guestScope, rescheduleBooking } from './booking'
 import { respondToAttendance } from './appointment-workflows'
+import { isConstraint } from '../identity/passkeys'
+import { changeCommunicationPreference, guestCommunications } from './communications'
 import { operationalGuard } from './operational-permissions'
 import { id, integer, text } from './operations-input'
 import { checkIn, guestAccess, queuePass, type QueueNotifier } from './queue'
@@ -320,14 +322,22 @@ export async function candidateGuestPass(store: Store, kind: GuestVisit, visit: 
   return queuePass(store, visit, undefined, and(scope, query(`e.joined_at>${DB_NOW}-604800000`)))
 }
 
+export async function candidateAppointmentCommunications(store:Store,visit:string,token:string|undefined,preference?:Record<string,unknown>) {
+  const scope=await sessionScope('appointment',visit,token)
+  return preference ? changeCommunicationPreference(store,'appointment',visit,undefined,preference,scope)
+    : guestCommunications(store,'appointment',visit,undefined,scope)
+}
+
 async function candidateActionInput(data:Record<string,unknown>) {
   const operation=data.operation
-  if(operation!=='cancel' && operation!=='reschedule') throw new Rejected(400,'invalid_operation_details')
+  if(operation!=='cancel' && operation!=='reschedule' && operation!=='attendance') throw new Rejected(400,'invalid_operation_details')
   const revision=integer(data.revision,1,Number.MAX_SAFE_INTEGER)
   const start=operation==='reschedule' ? integer(data.start,0,8_640_000_000_000_000) : null
   const staff=operation==='reschedule' && data.staffId!==undefined ? id(data.staffId) : undefined
-  const fingerprint=await digest(JSON.stringify([operation,revision,start,staff??null]))
-  return {operation,revision,fingerprint,data:{start,staffId:staff}}
+  const response=operation==='attendance' ? data.response : undefined
+  if(operation==='attendance' && response!=='confirmed' && response!=='declined') throw new Rejected(400,'invalid_attendance_response')
+  const fingerprint=await digest(JSON.stringify(response===undefined ? [operation,revision,start,staff??null] : [operation,revision,response]))
+  return {operation,revision,response,fingerprint,data:{start,staffId:staff}}
 }
 
 export async function issueCandidateAppointmentAction(store:Store,visit:string,token:string|undefined,input:Record<string,unknown>) {
@@ -340,36 +350,47 @@ export async function issueCandidateAppointmentAction(store:Store,visit:string,t
     (digest,audience,business_id,appointment_id,operation,revision,fingerprint,expires_at)
     SELECT ?,?,a.business_id,a.id,?,a.version,?,${DB_NOW}+300000 FROM appointments a
     WHERE ${scope.text} AND a.version=? AND a.status IN ('pending','confirmed') AND a.starts_at>${DB_NOW}
+      AND (?<>'attendance' OR EXISTS(SELECT 1 FROM appointment_attendance r WHERE r.business_id=a.business_id
+        AND r.appointment_id=a.id AND r.revision=a.version AND r.response IS NULL AND r.expires_at>${DB_NOW}))
       AND (SELECT count(*) FROM appointment_action_intents i WHERE i.business_id=a.business_id AND i.appointment_id=a.id
         AND i.audience=? AND i.expires_at>${DB_NOW})<5 RETURNING digest`,
-  proof,audience,operation,fingerprint,...scope.values,revision,audience))
+  proof,audience,operation,fingerprint,...scope.values,revision,operation,audience))
   if(!result) throw new Rejected(409,'appointment_change_unavailable')
   return {action}
 }
 
 async function executeCandidateAppointmentAction(store:Store,scope:Query,token:string|undefined,input:Record<string,unknown>) {
   if(!validSecret(input.action)) throw unavailable()
-  const {operation,revision,fingerprint,data}=await candidateActionInput(input)
+  const {operation,revision,response,fingerprint,data}=await candidateActionInput(input)
   const proof=await digest(input.action)
   const audience=await digest('candidate-appointment:'+token)
   const current=`i.business_id=a.business_id AND i.appointment_id=a.id AND i.digest=? AND i.audience=?
     AND i.operation=? AND i.fingerprint=? AND i.revision=? AND i.expires_at>${DB_NOW}`
   const values=[proof,audience,operation,fingerprint,revision] as const
-  const replay=()=>store.first<{revision:number}>(query(`SELECT i.result_revision AS revision FROM appointments a
+  const replay=async()=>{
+    const prior=await store.first<{revision:number}>(query(`SELECT i.result_revision AS revision FROM appointments a
     JOIN appointment_action_intents i ON i.business_id=a.business_id AND i.appointment_id=a.id
     WHERE ${scope.text} AND ${current} AND i.consumed_at IS NOT NULL`,...scope.values,...values))
+    if(!prior) return undefined
+    return operation==='attendance' ? {attendanceStatus:response} : prior
+  }
   const previous=await replay()
   if(previous) return previous
   const gate=query(`a.version=? AND EXISTS(SELECT 1 FROM appointment_action_intents i
     WHERE ${current} AND i.consumed_at IS NULL)`,revision,...values)
-  const receipt=query(`UPDATE appointment_action_intents SET consumed_at=${DB_NOW},result_revision=revision+1
-    WHERE digest=? AND consumed_at IS NULL AND changes()=1`,proof)
+  const receipt=query(`UPDATE appointment_action_intents SET consumed_at=${DB_NOW},result_revision=revision+?
+    WHERE digest=? AND consumed_at IS NULL AND changes()=1`,Number(operation!=='attendance'),proof)
   try {
     if(operation==='cancel') await changeBooking(store,scope,operation,undefined,{gate,receipt})
+    else if(operation==='attendance') {
+      if(!await store.first(query('SELECT 1 FROM appointments a WHERE '+scope.text,...scope.values))) throw unavailable()
+      await respondToAttendance(store,scope,input,{gate,receipt})
+    }
     else await rescheduleBooking(store,scope,data,undefined,{gate,receipt})
   } catch(error) {
     const recovered=await replay()
     if(recovered) return recovered
+    if(isConstraint(error,'appointment_')) throw new Rejected(409,'appointment_change_unavailable')
     throw error
   }
   const applied=await replay()
@@ -416,8 +437,7 @@ export async function changeCandidateAppointment(
   notify?: QueueNotifier,
 ) {
   const scope = await sessionScope('appointment', visit, token)
-  if (data.operation === 'attendance') return respondToAttendance(store,scope,data)
-  if (data.operation==='cancel' || data.operation==='reschedule') {
+  if (data.operation==='cancel' || data.operation==='reschedule' || data.operation==='attendance') {
     return executeCandidateAppointmentAction(store,scope,token,data)
   }
   if (data.operation === 'check-in') {

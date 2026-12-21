@@ -37,7 +37,9 @@ interface AppointmentRecord {
   serviceId: string; serviceName?: string; timeZone?: string; start: number; end: number
   customerName?: string; contact?: string; notes?: string; status: string; version?: number
   checkedInAt?: number | null; queuePassId?: string
+  attendanceStatus?: string; delayMinutes?: number | null; delayNote?: string | null
 }
+type AppointmentOperation = 'confirm' | 'cancel' | 'no-show' | 'attendance' | 'reminder'
 
 type UnifiedStatus =
   | 'In service'
@@ -183,7 +185,7 @@ function TodayInspectorContent({
   zone: string
   busy: boolean
   onQueueOp: (lane: QueueLane, entry: QueueEntry, operation: string) => Promise<void>
-  onApptOp: (appt: AppointmentRecord, operation: 'confirm' | 'cancel' | 'no-show') => Promise<void>
+  onApptOp: (appt: AppointmentRecord, operation: AppointmentOperation) => Promise<void>
   onCheckInAppt: (appt: AppointmentRecord, laneId: string) => Promise<void>
 }) {
   const [confirmState, setConfirmState] = useState<{ title: string; description: string; confirmLabel: string; tone?: 'primary' | 'danger'; run: () => Promise<void> }>()
@@ -276,6 +278,9 @@ function TodayInspectorContent({
         <div><dt>Assigned staff</dt><dd>{visit.staffName}</dd></div>
         <div><dt>Origin</dt><dd>{visit.kind}</dd></div>
         {lane && <div><dt>Queue lane</dt><dd>{lane.name}</dd></div>}
+        {appt?.attendanceStatus && <div><dt>Attendance</dt><dd>{appt.attendanceStatus}</dd></div>}
+        {Boolean(appt?.delayMinutes) && <div><dt>Operational delay</dt>
+          <dd>{appt?.delayMinutes} minutes{appt?.delayNote && ' · '+appt.delayNote}</dd></div>}
       </dl>
 
       <div className="sv-detail-actions">
@@ -317,6 +322,11 @@ function TodayInspectorContent({
 
         {!entry && appt && ['pending', 'confirmed'].includes(appt.status) && (
           <div className="sv-actions">
+            {appt.status==='confirmed' && appt.start>Date.now() && <>
+              {appt.attendanceStatus==='unrequested' && <Button size="compact" disabled={busy}
+                onClick={()=>void onApptOp(appt,'attendance')}>Request attendance</Button>}
+              <Button size="compact" disabled={busy} onClick={()=>void onApptOp(appt,'reminder')}>Queue reminder</Button>
+            </>}
             {appt.status === 'confirmed' && appt.start < Date.now() && (
               <Button size="compact" disabled={busy} onClick={() => void onApptOp(appt, 'no-show')}>Mark missed</Button>
             )}
@@ -576,16 +586,20 @@ export function TodayWorkspace({
     }
   }
 
-  async function runApptOperation(appt: AppointmentRecord, operation: 'confirm' | 'cancel' | 'no-show') {
+  async function runApptOperation(appt: AppointmentRecord, operation: AppointmentOperation) {
     if (busy) return
     setBusy(true)
     setError('')
     try {
-      await write(
-        `/workspaces/${encodeURIComponent(businessId)}/appointments/${encodeURIComponent(appt.id)}`,
-        { operation, version: appt.version },
-      )
-      setAnnouncement(`${appt.customerName || 'Appointment'} marked ${operation}.`)
+      const path=`/workspaces/${encodeURIComponent(businessId)}/appointments/${encodeURIComponent(appt.id)}`
+      if(operation==='attendance' || operation==='reminder') {
+        await write(path+'/'+operation,{revision:appt.version},'POST',operation==='reminder' ?
+          {'Idempotency-Key':crypto.randomUUID()} : undefined)
+        setAnnouncement(operation==='attendance'?'Attendance confirmation requested.':'Reminder queued.')
+      } else {
+        await write(path,{operation,version:appt.version})
+        setAnnouncement(`${appt.customerName || 'Appointment'} marked ${operation}.`)
+      }
       reload()
     } catch (err) {
       setError(describeError(err))

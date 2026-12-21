@@ -16,7 +16,7 @@ export function hashFile(file) {
 }
 
 const quoted = name => '"' + name.replaceAll('"', '""') + '"'
-const snapshotTables = /^(appointments|appointment_(events|workflow_events|attendance|reminder_policy)|booking_series(_members|_occurrences)?|booking_waitlist(_offers|_offer_attempts|_withdrawals)?|queue_entries|queue_counters|queue_events|queue_outbox|queue_priority_history|queue_consolidation_\w+|guest_recovery_events|crm_\w+|finance_\w+|platform_\w+|commercial_\w+|integration_\w+|local_webhook_endpoints|local_system_job_runs|communication_\w+|security_events|scheduling_\w+)$/
+const snapshotTables = /^(appointments|appointment_(events|workflow_events|attendance|reminder_policy|reminder_reconciliation|action_intents|automation_\w+)|booking_series(_members|_occurrences)?|booking_waitlist(_offers|_offer_attempts|_withdrawals|_offer_receipts|_preferences|_priorities|_priority_history)?|booking_vacancy_generations|queue_entries|queue_counters|queue_events|queue_outbox|queue_priority_history|queue_consolidation_\w+|guest_recovery_events|crm_\w+|finance_\w+|platform_\w+|commercial_\w+|integration_\w+|local_webhook_endpoints|local_system_job_runs|communication_\w+|security_events|scheduling_\w+)$/
 
 export function tableFingerprint(db, name, omittedEpoch) {
   const columns = db.prepare('SELECT name FROM pragma_table_info(?) ORDER BY cid').all(name)
@@ -47,6 +47,11 @@ export function recheckBusinessHistory(db) {
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok')
   assert.equal(db.prepare('PRAGMA foreign_key_check').get(),undefined,'Foreign-key violations in recovery candidate')
   const sourceVersion = version(db)
+  if (sourceVersion>=50) {
+    assert.equal(n(db,'SELECT count(*) AS n FROM booking_vacancy_acceptance_gate'),0,'Uncommitted vacancy marker in snapshot')
+    assert.equal(n(db,`SELECT count(*) AS n FROM appointment_automation_jobs j JOIN appointment_workflow_events e ON e.event_id=j.event_id
+      WHERE j.business_id<>e.business_id`),0,'Workflow event and job tenant disagree')
+  }
   assert.equal(n(db,`SELECT count(*) AS n FROM queue_entries e JOIN appointments a
     ON a.business_id=e.business_id AND a.id=e.appointment_id
     WHERE (e.status='completed' AND a.status<>'completed') OR (e.status='serving' AND a.status<>'serving')`),0,

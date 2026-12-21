@@ -3,6 +3,9 @@ import { Rejected } from '../identity/protocol'
 import { query, type Query, type Store } from '../persistence/d1/store'
 import { appointmentGuard } from './operational-permissions'
 import { integer } from './operations-input'
+import { schedulingAssert } from './scheduling'
+
+export interface AppointmentActionFence { gate:Query; receipt:Query }
 
 export const attendanceStatus = `coalesce((SELECT CASE
   WHEN r.response IS NOT NULL THEN r.response
@@ -33,17 +36,23 @@ export async function requestAttendance(store:Store,business:string,appointment:
   return {attendanceStatus:'awaiting'}
 }
 
-export async function respondToAttendance(store:Store,customerScope:Query,input:Record<string,unknown>) {
+export async function respondToAttendance(store:Store,customerScope:Query,input:Record<string,unknown>,action?:AppointmentActionFence) {
   const response=input.response
   if (response!=='confirmed' && response!=='declined') throw new Rejected(400,'invalid_attendance_response')
   const revision=integer(input.revision,1,Number.MAX_SAFE_INTEGER)
-  const scope=and(customerScope,activeWorkflow,query('a.version=?',revision))
+  const scope=and(customerScope,activeWorkflow,query('a.version=?',revision),action?.gate ?? query('1'))
   const authorized=`EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=r.business_id
     AND a.id=r.appointment_id AND ${scope.text})`
-  const result=await store.first<{response:string}>(query(
+  const update=query(
     `UPDATE appointment_attendance AS r SET response=?,responded_at=${DB_NOW}
      WHERE r.revision=? AND r.response IS NULL AND r.expires_at>${DB_NOW} AND ${authorized} RETURNING response`,
-  response,revision,...scope.values))
+  response,revision,...scope.values)
+  if(action) {
+    const results=await store.batch([update,action.receipt,schedulingAssert(query('changes()=1'))])
+    if(results[0]?.results.length!==1) throw conflict()
+    return {attendanceStatus:response}
+  }
+  const result=await store.first<{response:string}>(update)
   if (!result && !await store.first(query(`SELECT 1 FROM appointment_attendance r
     WHERE r.revision=? AND r.response=? AND ${authorized}`,revision,response,...scope.values))) throw conflict()
   return {attendanceStatus:response}

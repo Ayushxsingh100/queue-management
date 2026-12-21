@@ -4,6 +4,7 @@ import { Button, Message, Status } from './components'
 import { ApiFailure, call, describeError, write } from './identity-client'
 import { getRuntimeCapabilities, type RuntimeCapabilities } from './turnstile-client'
 import { useQueueLive } from './use-queue-live'
+import { VisitNotifications } from './communications'
 
 type VisitKind = 'appointment' | 'queue'
 type GuestVisit = {
@@ -81,8 +82,9 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
     } finally { setBusy(false) }
   }
 
-  async function changeAppointment(operation:'cancel'|'reschedule',revision:number|undefined,start?:number) {
-    const payload={operation,revision,start}
+  async function changeAppointment(operation:'cancel'|'reschedule'|'attendance',revision:number|undefined,start?:number,
+    response?:'confirmed'|'declined') {
+    const payload={operation,revision,start,response}
     const request=JSON.stringify([path,payload])
     if(pendingAction.current?.request!==request) {
       const {action}=await write<{action:string}>(path+'/action',payload)
@@ -92,7 +94,7 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
       await write(path,{...payload,action:pendingAction.current.value})
       pendingAction.current=undefined
       setVisit(await call<GuestVisit>(path))
-      setNotice(operation==='cancel'?'Appointment cancelled.':'Appointment rescheduled.')
+      setNotice(operation==='attendance'?'Attendance response recorded.':operation==='cancel'?'Appointment cancelled.':'Appointment rescheduled.')
     } catch(error) {
       if(error instanceof ApiFailure) pendingAction.current=undefined
       throw error
@@ -198,11 +200,8 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
 
           {kind==='appointment' && visit.attendanceStatus==='awaiting' && <div className="booking-actions">
             {(['confirmed','declined'] as const).map(response=><Button key={response} type="button" disabled={busy}
-              onClick={()=>void perform(async()=>{
-                const result=await write<{attendanceStatus:string}>(path,{operation:'attendance',revision:visit.version,response})
-                setVisit({...visit,...result})
-                setNotice('Attendance response recorded.')
-              })}>{response==='confirmed'?'Confirm attendance':'Decline attendance'}</Button>)}
+              onClick={()=>void perform(()=>changeAppointment('attendance',visit.version,undefined,response))}>
+              {response==='confirmed'?'Confirm attendance':'Decline attendance'}</Button>)}
           </div>}
 
           {queueLiveEnabled && <p role="status" className="muted text-sm">Live tracking: {liveQueue.connection}</p>}
@@ -252,6 +251,7 @@ export function GuestExchange({ kind, id }: { kind: VisitKind; id: string }) {
             </details>
           )}
 
+          {kind==='appointment' && <VisitNotifications key={visit.attendanceStatus} path={path+'/communications'} />}
           <details>
             <summary>Switch to another device</summary>
             <form className="booking-form mt-2" onSubmit={event => {

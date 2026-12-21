@@ -1,5 +1,7 @@
 import { pendingNoShows } from './appointment-jobs'
-import { waitlistSlotScope } from './booking'
+import { runAppointmentEventTick } from './appointment-automation'
+import { reconcileReminderPolicyPage } from './reminder-reconciliation'
+import { availableWaitlistVacancy, waitlistPage } from './waitlist-matching'
 import { currentReminder, generateUpcomingTurnNotifications } from './communications'
 import { deliveryUpdate, inAppTransport } from '../domain/notifications'
 import { DB_NOW } from '../identity/authority'
@@ -50,10 +52,7 @@ function dueWorkCheck(capability: SystemJobCapability) {
     case 'waitlist-match':
     case 'waitlist-replace':
       return `EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=g.business_id AND a.branch_id=g.branch_id
-        AND a.status='cancelled' AND a.starts_at>${DB_NOW}+60000 AND a.starts_at<${DB_NOW}+604800000
-        AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=a.business_id AND o.cancelled_id=a.id
-          AND (o.accepted_id IS NOT NULL OR o.expires_at>${DB_NOW}))
-        AND (SELECT count(*) FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id AND h.cancelled_id=a.id)<3)`
+        AND ${availableWaitlistVacancy})`
     case 'upcoming-turn':
       return `EXISTS(SELECT 1 FROM queue_entries e JOIN queue_lanes l ON l.business_id=e.business_id AND l.id=e.lane_id
         JOIN communication_preferences p ON p.business_id=e.business_id AND p.visit_id=coalesce(e.appointment_id,e.id)
@@ -95,7 +94,10 @@ export interface Claim {
 }
 
 export async function claimLocalJob(store: Store, capability?: SystemJobCapability, skipEmpty = true): Promise<Claim | undefined> {
-  const candidates = capability ? [capability] : systemJobCapabilities
+  const previous=capability ? undefined : await store.first<{capability:SystemJobCapability}>(query(
+    'SELECT capability FROM local_system_scheduler_cursor WHERE id=1'))
+  const offset=previous ? systemJobCapabilities.indexOf(previous.capability)+1 : 0
+  const candidates=capability ? [capability] : [...systemJobCapabilities.slice(offset),...systemJobCapabilities.slice(0,offset)]
   for (const cap of candidates) {
     const workClause = skipEmpty ? `AND ${dueWorkCheck(cap)}` : ''
     if (skipEmpty) {
@@ -111,7 +113,8 @@ export async function claimLocalJob(store: Store, capability?: SystemJobCapabili
        WHERE (g.business_id,g.branch_id,g.capability)=(SELECT g.business_id,g.branch_id,g.capability FROM local_system_job_grants g
          WHERE g.capability=? AND ${baseOptedIn(cap)} AND g.next_at<=${DB_NOW}
            AND (g.lease_until IS NULL OR g.lease_until<=${DB_NOW}) ${workClause}
-         ORDER BY g.next_at,g.business_id,g.branch_id LIMIT 1)
+         ORDER BY coalesce((SELECT t.last_claimed FROM appointment_automation_turns t WHERE t.business_id=g.business_id),0),
+           g.next_at,g.business_id,g.branch_id LIMIT 1)
        RETURNING business_id,branch_id,capability,generation,lease`, crypto.randomUUID(), cap))
     if (claim) return claim
   }
@@ -152,41 +155,9 @@ export async function finishLocalJob(store: Store, claim: Claim, outcome: 'compl
            AND ${proof} AND ${activeGrant}`,
         claim.business_id, claim.business_id, claim.branch_id, ...identity, ...identity, claim.lease))
     } else if (cap === 'waitlist-match' || cap === 'waitlist-replace') {
-      const slot = await store.first<{ cancelledId: string; waitlistId: string; startsAt: number }>(query(
-        `SELECT a.id AS cancelledId,w.id AS waitlistId,a.starts_at AS startsAt
-         FROM appointments a
-         JOIN booking_waitlist w ON w.business_id=a.business_id AND w.branch_id=a.branch_id AND w.service_id=a.service_id
-         WHERE a.business_id=? AND a.branch_id=? AND a.status='cancelled'
-           AND a.starts_at>${DB_NOW}+60000 AND a.starts_at<${DB_NOW}+604800000
-           AND w.created_at>${DB_NOW}-604800000 AND ${waitlistSlotScope}
-           AND NOT EXISTS(SELECT 1 FROM booking_waitlist_withdrawals x WHERE x.business_id=w.business_id AND x.waitlist_id=w.id)
-           AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=a.business_id AND o.cancelled_id=a.id
-             AND (o.accepted_id IS NOT NULL OR o.expires_at>${DB_NOW}))
-           AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=w.business_id AND o.waitlist_id=w.id
-             AND (o.accepted_id IS NOT NULL OR o.expires_at>${DB_NOW}))
-           AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id
-             AND h.cancelled_id=a.id AND h.waitlist_id=w.id)
-           AND (SELECT count(*) FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id AND h.cancelled_id=a.id)<3
-         ORDER BY a.starts_at,w.created_at,w.id LIMIT 1`, claim.business_id, claim.branch_id))
-      if (slot) {
-        workQueries.push(query(
-          `INSERT INTO booking_waitlist_offers
-           SELECT a.business_id,a.id,w.id,a.starts_at,min(a.starts_at,${DB_NOW}+900000),NULL
-           FROM appointments a JOIN booking_waitlist w ON w.business_id=a.business_id
-             AND w.branch_id=a.branch_id AND w.service_id=a.service_id
-           WHERE a.business_id=? AND a.id=? AND w.id=? AND a.starts_at=? AND a.status='cancelled'
-             AND a.starts_at>${DB_NOW}+60000 AND w.created_at>${DB_NOW}-604800000 AND ${waitlistSlotScope}
-             AND NOT EXISTS(SELECT 1 FROM booking_waitlist_withdrawals x WHERE x.business_id=w.business_id AND x.waitlist_id=w.id)
-             AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id
-               AND h.cancelled_id=a.id AND h.waitlist_id=w.id)
-             AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=w.business_id AND o.waitlist_id=w.id
-               AND (o.accepted_id IS NOT NULL OR o.expires_at>${DB_NOW}))
-             AND (SELECT count(*) FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id AND h.cancelled_id=a.id)<3
-             AND ${proof} AND ${activeGrant}
-           ON CONFLICT(business_id,cancelled_id) DO UPDATE SET waitlist_id=excluded.waitlist_id,expires_at=excluded.expires_at
-             WHERE booking_waitlist_offers.accepted_id IS NULL AND booking_waitlist_offers.expires_at<=${DB_NOW}`,
-          claim.business_id, slot.cancelledId, slot.waitlistId, slot.startsAt, ...identity, ...identity, claim.lease))
-      }
+      const grantScope=query(activeGrant,...identity,claim.lease)
+      const page=await waitlistPage(store,claim.business_id,claim.branch_id,grantScope)
+      workQueries.push(...page.commands(query(proof,...identity)))
     } else if (cap === 'upcoming-turn') {
       // Check fence before executing upcoming-turn generation
       const fenced = await store.first(query(`SELECT 1 FROM local_system_job_grants g WHERE ${fence} AND ${baseOptedIn(cap)}`,
@@ -297,4 +268,12 @@ export async function runLocalScheduler(store: Store, capability?: SystemJobCapa
     await finishLocalJob(store, claim, 'retry').catch(() => undefined)
     return { claimed: true, capability: claim.capability, completed: false }
   }
+}
+
+export async function runLocalSchedulerTick(store:Store) {
+  await reconcileReminderPolicyPage(store)
+  // Reserve a slot for existing capabilities on every tick.
+  const legacy=await runLocalScheduler(store)
+  const events=await runAppointmentEventTick(store,legacy.claimed ? 4 : 5)
+  return {claimed:Number(legacy.claimed)+events.claimed,completed:Number(legacy.completed)+events.completed}
 }

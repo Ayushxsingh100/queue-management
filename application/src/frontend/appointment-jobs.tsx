@@ -2,11 +2,15 @@ import { useEffect,useState } from 'react'
 import { Button } from './components'
 import { call,describeError,write } from './identity-client'
 
-interface Policy {noShow:number;waitlist:number;reminder24?:number;reminder2?:number}
+interface Policy {noShow:number;waitlist:number;reminder24?:number;reminder2?:number;eventInbox?:number}
+interface RunRecord {id:string;state:string;reason?:string;attempts:number;dueAt:number;replayOf?:string}
 export function AppointmentJobs({path}:{path:string}) {
   const [policy,setPolicy]=useState<Policy>()
   const [feedback,setFeedback]=useState('')
   const [busy,setBusy]=useState(false)
+  const [runs,setRuns]=useState<RunRecord[]>()
+  const [historyOpen,setHistoryOpen]=useState(false)
+  const [loadingHistory,setLoadingHistory]=useState(false)
   useEffect(()=>{
     const abort=new AbortController()
     void call<Policy>(path,{signal:abort.signal}).then(result=>{
@@ -19,10 +23,25 @@ export function AppointmentJobs({path}:{path:string}) {
     setBusy(true);setFeedback('')
     try {
       setPolicy(await write<Policy>(path,{noShow:data.has('noShow'),waitlist:data.has('waitlist'),
-        reminder24:data.has('reminder24'),reminder2:data.has('reminder2')},'PUT'))
+        reminder24:data.has('reminder24'),reminder2:data.has('reminder2'),eventInbox:data.has('eventInbox')},'PUT'))
       setFeedback('Local job policy saved.')
     } catch(error) {setFeedback(describeError(error))}
     finally {setBusy(false)}
+  }
+  async function history() {
+    setHistoryOpen(true);setLoadingHistory(true)
+    try {setRuns(await call<RunRecord[]>(path+'/history'))}
+    catch(error){setFeedback(describeError(error))}
+    finally{setLoadingHistory(false)}
+  }
+  async function replay(jobId:string) {
+    setBusy(true);setFeedback('')
+    try {
+      await write(path+'/history/replay',{jobId})
+      setFeedback('Linked replay queued.')
+      await history()
+    } catch(error){setFeedback(describeError(error))}
+    finally{setBusy(false)}
   }
   async function run() {
     if(!window.confirm('Run the enabled jobs for this branch?'))return
@@ -42,6 +61,7 @@ export function AppointmentJobs({path}:{path:string}) {
     }}>
       <label className="check"><input type="checkbox" name="noShow" defaultChecked={policy.noShow===1} /> Mark missed confirmed appointments after the arrival window</label>
       <label className="check"><input type="checkbox" name="waitlist" defaultChecked={policy.waitlist===1} /> Offer a cancelled slot to an eligible waitlist customer</label>
+      <label className="check"><input type="checkbox" name="eventInbox" defaultChecked={policy.eventInbox===1} /> Allow local automation to place appointment events in the native inbox</label>
       <fieldset>
         <legend>Native appointment reminders</legend>
         <label className="check"><input type="checkbox" name="reminder24" defaultChecked={policy.reminder24===1} /> 24 hours before the appointment</label>
@@ -49,7 +69,19 @@ export function AppointmentJobs({path}:{path:string}) {
         {policy.reminder24===undefined && <p className="muted">Saving replaces the one-hour default for this branch.</p>}
       </fieldset>
       <div className="phase-actions"><Button disabled={busy}>Save job policy</Button>
-        <Button type="button" disabled={busy||!(policy.noShow||policy.waitlist)} onClick={()=>void run()}>Run local appointment jobs</Button></div>
+        <Button type="button" disabled={busy||!(policy.noShow||policy.waitlist||policy.reminder24!==undefined)} onClick={()=>void run()}>Run local appointment jobs</Button></div>
     </form>}
+    {policy && <div className="mt-3">
+      <Button type="button" disabled={loadingHistory} onClick={()=>void history()}>{historyOpen?'Refresh execution history':'Execution history'}</Button>
+      {loadingHistory && <p role="status">Loading execution history…</p>}
+      {historyOpen && runs?.length===0 && <p className="muted">No completed or failed runs yet.</p>}
+      {historyOpen && runs && runs.length>0 && <ul className="queue-events">
+        {runs.map(run=><li key={run.id}>
+          {run.state.replaceAll('_',' ')} · {run.attempts} attempts{run.reason ? ' · '+run.reason.replaceAll('_',' ') : ''}
+          {run.replayOf && ' · Linked replay'}
+          {run.state==='dead_letter' && <Button type="button" disabled={busy} onClick={()=>void replay(run.id)}>Queue replay</Button>}
+        </li>)}
+      </ul>}
+    </div>}
   </div>
 }

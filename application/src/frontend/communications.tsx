@@ -8,6 +8,8 @@ const labels: Record<string, string> = {
   booking_rescheduled: 'Appointment rescheduled',
   booking_cancelled: 'Appointment cancelled',
   appointment_reminder: 'Appointment reminder',
+  attendance_requested: 'Attendance confirmation requested',
+  attendance_responded: 'Attendance response recorded',
   appointment_check_in: 'Check-in recorded',
   token_generated: 'Queue token created',
   turn_called: 'Your token was called',
@@ -42,7 +44,7 @@ type Desk = {
 }
 const date = (value: number) => new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' }).format(value)
 
-export function VisitNotifications({ path, secret, header }: { path: string; secret: string; header: string }) {
+export function VisitNotifications({ path, secret, header }: { path: string; secret?: string; header?: string }) {
   const [data, setData] = useState<Feed>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -52,7 +54,7 @@ export function VisitNotifications({ path, secret, header }: { path: string; sec
   useEffect(() => {
     if (!expanded) return
     const controller = new AbortController()
-    void call<Feed>(path, { headers: { [header]: secret }, signal: controller.signal }).then(result => {
+    void call<Feed>(path, { headers: header && secret ? { [header]: secret } : undefined, signal: controller.signal }).then(result => {
       if (!controller.signal.aborted) { setData(result); setError('') }
     }).catch((reason: unknown) => { if (!controller.signal.aborted) { setData(undefined); setError(describeError(reason)) } })
     return () => controller.abort()
@@ -60,7 +62,7 @@ export function VisitNotifications({ path, secret, header }: { path: string; sec
 
   async function change(enabled: boolean) {
     setBusy(true); setError('')
-    try { setData(await write<Feed>(path, { enabled }, 'PUT', { [header]: secret })) }
+    try { setData(await write<Feed>(path, { enabled }, 'PUT', header && secret ? { [header]: secret } : undefined)) }
     catch (reason) { setError(describeError(reason)) }
     finally { setBusy(false) }
   }

@@ -21,6 +21,7 @@ interface DisplaySettings {
   branding?: { accentColor?: string; headerLabel?: string; showProgress?: boolean }
 }
 type QueueAccess = 'manager' | 'branch-administrator' | 'receptionist' | 'employee'
+type ForecastEvidence = { samples: number; basis: 'historical' | 'configured'; asOf: number }
 interface Lane extends Named {
   arrivalMinutes?: number; earlyMinutes?: number; lateMinutes?: number; fairnessMinutes?: number; burstLimit?: number
   latePolicy?: 'allow-grace' | 'demote-walkin' | 'manual-triage' | 'auto-noshow'
@@ -32,7 +33,7 @@ interface Entry {
   id: string; laneId: string; customerName?: string; source: string; status: string; token: number; day: string
   displayToken?: string | null; originToken?: number | null; position?: number | null; manualOrder?: number | null
   serviceId: string; staffId?: string; version: number; priority?: number; estimate?: { min: number; max: number } | null
-  estimateEvidence?: { samples: number; basis: 'historical' | 'configured'; asOf: number }
+  estimateEvidence?: ForecastEvidence
   servedAt?: number; arrivedAt?: number
 }
 interface QueueBreak { id: string; laneId: string; startsAt: number; endsAt: number; reason: string }
@@ -68,6 +69,26 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 }
 
 function words(value: string) { return value.replaceAll(/[-_]/g, ' ') }
+
+function Forecast({estimate,evidence}:{estimate?:{min:number;max:number}|null;evidence?:ForecastEvidence}) {
+  const [stale,setStale]=useState(false)
+  useEffect(()=>{
+    if(!evidence) return
+    const remaining=evidence.asOf+60_000-Date.now()
+    setStale(remaining<=0)
+    if(remaining>0) {
+      const timer=setTimeout(()=>setStale(true),remaining)
+      return ()=>clearTimeout(timer)
+    }
+  },[evidence])
+  if(!estimate) return <>Wait estimate unavailable</>
+  if(evidence && stale) return <>Wait estimate is stale. Refresh for a current range.</>
+  return <>Estimated wait {estimate.min}–{estimate.max} minutes
+    {evidence && (evidence.basis==='historical' ? ` · Service duration based on ${evidence.samples} observations` :
+      ' · Low confidence, based on configured service duration')}
+    {evidence && <> · {new Date(evidence.asOf).toLocaleTimeString()}</>}
+  </>
+}
 
 function queueTone(status: string): Tone {
   switch (status) {
@@ -416,10 +437,7 @@ function QueueEntry({ entry, lane, data, staffId, busy, submit, access }: {
           </p>
           {entry.status === 'waiting' && entry.estimate !== undefined && (
             <p className="muted">
-              {entry.estimate ? 'Estimated wait ' + entry.estimate.min + '–' + entry.estimate.max + ' minutes' : 'Wait estimate unavailable'}
-              {entry.estimate && entry.estimateEvidence && (entry.estimateEvidence.basis==='historical'
-                ? ` · Service duration based on ${entry.estimateEvidence.samples} observations`
-                : ' · Based on configured service duration')}
+              <Forecast estimate={entry.estimate} evidence={entry.estimateEvidence} />
             </p>
           )}
         </div>

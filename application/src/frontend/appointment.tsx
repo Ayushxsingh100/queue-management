@@ -1475,7 +1475,7 @@ export function Appointments({ id, canCreate = false, policyBranches }: {
   )
 }
 
-type SlotOffer = { id: string; start: number; expiresAt: number; appointmentId?: string | null }
+type SlotOffer = { id: string; start: number; expiresAt: number; appointmentId?: string | null; attempt?:string }
 export function WaitlistPass({ id }: { id: string }) {
   const key = new URLSearchParams(location.hash.slice(1)).get('key') ?? ''
   const path = '/guest/waitlist/' + encodeURIComponent(id)
@@ -1514,12 +1514,12 @@ export function WaitlistPass({ id }: { id: string }) {
     if (busy) return
     const data = new FormData(event.currentTarget)
     const answers = questions.map((_, index) => String(data.get('answer-' + index) ?? '').trim())
-    const fingerprint = JSON.stringify([offer.id, offer.expiresAt, answers])
+    const fingerprint = JSON.stringify([offer.id, offer.attempt, offer.expiresAt, answers])
     const attempt = attempts.current.get(fingerprint) ?? crypto.randomUUID()
     attempts.current.set(fingerprint, attempt)
     setBusy(true); setError('')
     try {
-      await write(path, { offerId: offer.id, expiresAt: offer.expiresAt, answers }, 'POST',
+      await write(path, { offerId: offer.id, attempt:offer.attempt, expiresAt: offer.expiresAt, answers }, 'POST',
         { 'X-Booking-Key': key, 'Idempotency-Key': attempt })
       setRevision(value => value + 1)
     } catch (reason) { setError(bookingError(reason)) }

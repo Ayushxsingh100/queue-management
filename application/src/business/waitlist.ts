@@ -1,9 +1,10 @@
-import { createBooking, waitlistSlotScope } from './booking'
+import { createBooking, waitlistRank, waitlistSlotScope } from './booking'
 import { operationalGuard } from './operational-permissions'
 import { id, integer, text } from './operations-input'
-import { and, DB_NOW, guardedWrite, type Session } from '../identity/authority'
+import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
 import { digest, Rejected, validSecret } from '../identity/protocol'
 import { query, type Store } from '../persistence/d1/store'
+import { waitlistEntryEligible } from './waitlist-matching'
 
 const denied=()=>new Rejected(404,'waitlist_unavailable')
 const conflict=()=>new Rejected(409,'waitlist_changed')
@@ -59,10 +60,12 @@ export async function privateOffers(store:Store,waitlist:string,secret:string|un
   const service=await store.first<{questions:string}>(query(
     'SELECT questions FROM operation_services WHERE business_id=? AND id=? AND '+scope.text,row.business,row.serviceId,...scope.values))
   return {withdrawn:Boolean(row.withdrawn),questions:JSON.parse(service?.questions ?? '[]') as string[],offers:await store.list(query(
-    'SELECT o.cancelled_id AS id,o.starts_at AS start,o.expires_at AS expiresAt,o.accepted_id AS appointmentId'+
+    'SELECT o.cancelled_id AS id,o.starts_at AS start,o.expires_at AS expiresAt,o.accepted_id AS appointmentId,h.attempt_id AS attempt'+
     ' FROM booking_waitlist_offers o JOIN appointments a ON a.business_id=o.business_id AND a.id=o.cancelled_id'+
     ' JOIN booking_waitlist w ON w.business_id=o.business_id AND w.id=o.waitlist_id'+
-    ' WHERE o.business_id=? AND o.waitlist_id=? AND (o.accepted_id IS NOT NULL OR (o.expires_at>'+DB_NOW+
+    ' LEFT JOIN booking_waitlist_offer_receipts h ON h.business_id=o.business_id AND h.cancelled_id=o.cancelled_id'+
+    " AND h.generation=a.version AND h.waitlist_id=o.waitlist_id AND h.state='offered'"+
+    ' WHERE o.business_id=? AND o.waitlist_id=? AND (o.accepted_id IS NOT NULL OR (h.attempt_id IS NOT NULL AND o.expires_at>'+DB_NOW+
     " AND a.status='cancelled' AND NOT "+withdrawn+' AND '+waitlistSlotScope+')) AND '+scope.text+
     ' ORDER BY o.expires_at DESC LIMIT 8',row.business,waitlist,...scope.values))}
 }
@@ -81,15 +84,19 @@ export async function withdrawWaitlist(store:Store,waitlist:string,key:string|un
 export async function acceptOffer(store:Store,waitlist:string,key:string|undefined,data:Record<string,unknown>,requestKey:string) {
   const row=await privateList(store,waitlist,key),offer=id(data.offerId)
   if(row.withdrawn) throw denied()
-  const target=await store.first<{start:number;staffId:string;revision:number;expiresAt:number}>(query(
-    'SELECT a.staff_id AS staffId,o.starts_at AS start,a.version AS revision,o.expires_at AS expiresAt FROM booking_waitlist_offers o JOIN appointments a'+
-    ' ON a.business_id=o.business_id AND a.id=o.cancelled_id WHERE o.business_id=? AND o.waitlist_id=? AND o.cancelled_id=?',
+  const target=await store.first<{start:number;staffId:string;revision:number;expiresAt:number;attempt:string}>(query(
+    'SELECT a.staff_id AS staffId,o.starts_at AS start,a.version AS revision,o.expires_at AS expiresAt,h.attempt_id AS attempt'+
+    ' FROM booking_waitlist_offers o JOIN appointments a ON a.business_id=o.business_id AND a.id=o.cancelled_id'+
+    ' JOIN booking_waitlist_offer_receipts h ON h.business_id=o.business_id AND h.cancelled_id=o.cancelled_id'+
+    " AND h.generation=a.version AND h.waitlist_id=o.waitlist_id AND h.expires_at=o.expires_at AND h.state IN ('offered','accepted')"+
+    ' WHERE o.business_id=? AND o.waitlist_id=? AND o.cancelled_id=?',
     row.business,waitlist,offer))
   if(!target)throw denied()
   if(data.expiresAt!==undefined && data.expiresAt!==target.expiresAt) throw conflict()
+  if(data.attempt!==undefined && data.attempt!==target.attempt) throw conflict()
   return createBooking(store,row.business,{...data,branchId:row.branchId,serviceId:row.serviceId,staffId:target.staffId,
     start:target.start,customerName:row.name,guestKey:key},requestKey,undefined,
-  {cancelledId:offer,waitlistId:waitlist,revision:target.revision,expiresAt:target.expiresAt})
+  {cancelledId:offer,waitlistId:waitlist,revision:target.revision,expiresAt:target.expiresAt,attempt:target.attempt})
 }
 
 export async function waitlistDesk(store:Store,business:string,session:Session,cancelled:string) {
@@ -97,16 +104,34 @@ export async function waitlistDesk(store:Store,business:string,session:Session,c
   const rows=await store.list(query('SELECT w.id,w.customer_name AS name,w.created_at AS enrolledAt'+
     ' FROM appointments a JOIN booking_waitlist w ON w.business_id=a.business_id AND w.branch_id=a.branch_id AND w.service_id=a.service_id'+
     " WHERE a.business_id=? AND a.id=? AND a.status='cancelled' AND a.starts_at>"+DB_NOW+' AND w.created_at>'+DB_NOW+
-    '-604800000 AND NOT '+withdrawn+' AND '+waitlistSlotScope+' AND '+scope.text+' ORDER BY w.created_at,w.id LIMIT 32',business,cancelled,...scope.values))
+    '-604800000 AND '+waitlistEntryEligible+' AND '+scope.text+' ORDER BY '+waitlistRank+' LIMIT 32',business,cancelled,...scope.values))
   return {customers:rows}
+}
+
+export async function setWaitlistPriority(store:Store,business:string,session:Session,input:Record<string,unknown>) {
+  requireFresh(session)
+  const waitlist=id(input.waitlistId),tier=integer(input.tier,0,2)
+  const reason=text(input.reason,160,true)
+  const scope=operationalGuard(session,business,'queue.priority',{branch:query('w.branch_id')},true)
+  const eligible=query(`EXISTS(SELECT 1 FROM booking_waitlist w WHERE w.business_id=? AND w.id=? AND NOT ${withdrawn}
+    AND w.created_at>${DB_NOW}-604800000 AND ${scope.text}) AND NOT EXISTS(SELECT 1 FROM restore_quarantine)`,business,waitlist,...scope.values)
+  const changed=await guardedWrite(store,{type:'appointment.waitlist.priority.'+tier,actor:session.userId,business},eligible,gate=>[
+    query(`INSERT INTO booking_waitlist_priorities SELECT ?,?,?,${DB_NOW} WHERE ${gate.text}
+      ON CONFLICT(business_id,waitlist_id) DO UPDATE SET tier=excluded.tier,updated_at=excluded.updated_at`,
+    business,waitlist,tier,...gate.values),
+    query(`INSERT INTO booking_waitlist_priority_history SELECT ?,?,?,?,?,?,${DB_NOW} WHERE ${gate.text}`,
+    crypto.randomUUID(),business,waitlist,session.userId,tier,reason,...gate.values),
+  ])
+  if(!changed) throw denied()
+  return {tier}
 }
 
 export async function offerCancelledSlot(store:Store,business:string,session:Session,input:Record<string,unknown>) {
   const cancelled=id(input.cancelledId),waitlist=id(input.waitlistId)
   const scope=operationalGuard(session,business,'appointment.create',{branch:query('a.branch_id')},true)
   const eligible=and(scope,query('a.business_id=? AND a.id=? AND w.id=? AND w.created_at>'+DB_NOW+
-    "-604800000 AND NOT "+withdrawn+" AND "+waitlistSlotScope+" AND a.status='cancelled' AND a.starts_at>"+DB_NOW+
-    ' AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id AND h.cancelled_id=a.id AND h.waitlist_id=w.id)'+
+    "-604800000 AND "+waitlistEntryEligible+" AND a.status='cancelled' AND a.starts_at>"+DB_NOW+
+    ' AND w.id=(SELECT w.id FROM booking_waitlist w WHERE '+waitlistEntryEligible+' ORDER BY '+waitlistRank+' LIMIT 1)'+
     ' AND (SELECT count(*) FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id AND h.cancelled_id=a.id)<3'+
     ' AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers old WHERE old.business_id=a.business_id AND old.cancelled_id=a.id'+
     ' AND (old.accepted_id IS NOT NULL OR old.expires_at>'+DB_NOW+'))',business,cancelled,waitlist))

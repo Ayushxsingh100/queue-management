@@ -213,8 +213,12 @@ export const waitlistSlotScope = `EXISTS(SELECT 1 FROM appointment_eligibility e
       AND c.occupied_from<a.occupied_to AND c.occupied_to>a.occupied_from)
   AND NOT EXISTS(SELECT 1 FROM restore_quarantine)`
 
+export const waitlistRank = `max(min(2,CAST((${DB_NOW}-w.created_at)/86400000 AS INTEGER)),
+  coalesce((SELECT z.tier FROM booking_waitlist_priorities z WHERE z.business_id=w.business_id AND z.waitlist_id=w.id),0)) DESC,
+  w.created_at,w.id`
+
 export async function createBooking(store: Store, business: string, data: Record<string,unknown>, requestKey: string, session?: Session,
-  offer?:{ cancelledId:string; waitlistId:string; revision:number; expiresAt:number }) {
+  offer?:{ cancelledId:string; waitlistId:string; revision:number; expiresAt:number; attempt:string }) {
   if (!/^[a-zA-Z0-9-]{16,64}$/.test(requestKey) || !validSecret(data.guestKey)) return invalid()
   const branchId=id(data.branchId), serviceId=id(data.serviceId)
   if (data.allocationMode !== undefined && data.allocationMode !== 'auto') return invalid()
@@ -270,9 +274,12 @@ export async function createBooking(store: Store, business: string, data: Record
     WHERE o.business_id=? AND o.cancelled_id=? AND o.waitlist_id=? AND o.accepted_id IS NULL
     AND o.starts_at=? AND o.expires_at>${DB_NOW} AND w.guest_digest=? AND a.status='cancelled'
     AND a.version=? AND o.expires_at=? AND w.created_at>${DB_NOW}-604800000 AND ${waitlistSlotScope}
+    AND EXISTS(SELECT 1 FROM booking_waitlist_offer_receipts h WHERE h.business_id=o.business_id
+      AND h.cancelled_id=o.cancelled_id AND h.generation=a.version AND h.attempt_id=? AND h.waitlist_id=o.waitlist_id
+      AND h.expires_at=o.expires_at AND h.state='offered')
     AND NOT EXISTS(SELECT 1 FROM booking_waitlist_withdrawals x WHERE x.business_id=w.business_id AND x.waitlist_id=w.id)
     AND a.branch_id=? AND a.service_id=? AND a.staff_id=?)`,
-    business,offer.cancelledId,offer.waitlistId,start,secret,offer.revision,offer.expiresAt,branchId,serviceId,staffId))
+    business,offer.cancelledId,offer.waitlistId,start,secret,offer.revision,offer.expiresAt,offer.attempt,branchId,serviceId,staffId))
     : allocation ? and(gate,allocation.gate) : gate
   const service=await store.first<{questions:string}>(query('SELECT questions FROM operation_services WHERE business_id=? AND id=?',business,serviceId))
   if (!service || (JSON.parse(service.questions) as unknown[]).length !== answers.length) return invalid()
@@ -280,6 +287,8 @@ export async function createBooking(store: Store, business: string, data: Record
   const inserted=query('EXISTS(SELECT 1 FROM appointments WHERE business_id=? AND id=?)',business,appointment)
   try {
     await store.batch([
+      ...(offer ? [query('INSERT INTO booking_vacancy_acceptance_gate VALUES(?,?,?,?)',
+        business,offer.cancelledId,offer.revision,appointment)] : []),
       query(`INSERT INTO appointments(business_id,id,branch_id,service_id,staff_id,starts_at,ends_at,occupied_from,occupied_to,
         local_day,status,customer_name,contact,notes,answers_json,guest_digest,created_at)
         SELECT ?,?,?,?,?,?,?,?,?,?,coalesce((SELECT CASE approval WHEN 'automatic' THEN 'confirmed' ELSE 'pending' END
@@ -301,6 +310,7 @@ export async function createBooking(store: Store, business: string, data: Record
       query(`INSERT INTO booking_receipts SELECT ?,?,?,? WHERE ${inserted.text}`,business,requestKey,fingerprint,appointment,...inserted.values),
       query(`INSERT INTO appointment_events SELECT business_id,id,version,status,?,${DB_NOW}
         FROM appointments WHERE business_id=? AND id=?`,session?.userId ?? null,business,appointment),
+      ...(offer ? [query('DELETE FROM booking_vacancy_acceptance_gate WHERE business_id=? AND appointment_id=?',business,appointment)] : []),
     ])
   } catch (error) {
     if (isConstraint(error,'appointment_')) {
@@ -330,6 +340,8 @@ export async function listBookings(store: Store, business: string, session: Sess
   const limit = rawLimit !== null && rawLimit !== '' ? integer(Number(rawLimit), 1, 50) : 50
   const rows = await store.list<Record<string, unknown>>(query(`${projection},a.customer_name AS customerName,a.notes,a.answers_json AS answersJson,
     ${attendanceStatus} AS attendanceStatus,
+    (SELECT d.delay_minutes FROM appointment_delays d WHERE d.business_id=a.business_id AND d.appointment_id=a.id) AS delayMinutes,
+    (SELECT d.note FROM appointment_delays d WHERE d.business_id=a.business_id AND d.appointment_id=a.id) AS delayNote,
     (SELECT max(ev.at) FROM appointment_events ev WHERE ev.business_id=a.business_id AND ev.appointment_id=a.id AND ev.status='checked-in') AS checkedInAt ${joins}
     WHERE a.business_id=? AND (? IS NULL OR a.starts_at<?) AND ${authority.text}
     ORDER BY a.starts_at DESC,a.id LIMIT ?`, business, before, before, ...authority.values, limit + 1))
@@ -362,14 +374,14 @@ export async function bookingDetails(store: Store, scope: Query) {
   const row=await read(store,scope,`,a.notes,a.answers_json AS answersJson,${attendanceStatus} AS attendanceStatus`)
   if (!row) throw unavailable()
   const {businessId: _businessId,answersJson,...safe} = row
-  const queue=await store.first<{passId:string|null;checkInWindow:number|null;checkedInAt:number|null;delayMinutes:number|null;delayNote:string|null}>(query(`
+  const queue=await store.first<{passId:string|null;checkInWindow:number|null;checkedInAt:number|null;delayMinutes:number|null}>(query(`
     SELECT (SELECT e.id FROM queue_entries e WHERE e.business_id=a.business_id AND e.appointment_id=a.id) AS passId,
       (SELECT coalesce(p.arrival_minutes,30) FROM queue_lanes l LEFT JOIN queue_lane_policies p
         ON p.business_id=l.business_id AND p.lane_id=l.id WHERE l.business_id=a.business_id AND l.branch_id=a.branch_id
         AND (l.service_id IS NULL OR l.service_id=a.service_id) AND (l.staff_id IS NULL OR l.staff_id=a.staff_id) AND l.status<>'closed'
         ORDER BY (l.service_id IS NOT NULL) DESC,(l.staff_id IS NOT NULL) DESC,l.id LIMIT 1) AS checkInWindow,
       (SELECT max(ev.at) FROM appointment_events ev WHERE ev.business_id=a.business_id AND ev.appointment_id=a.id AND ev.status='checked-in') AS checkedInAt,
-      d.delay_minutes AS delayMinutes,d.note AS delayNote
+      d.delay_minutes AS delayMinutes
     FROM appointments a LEFT JOIN appointment_delays d ON d.business_id=a.business_id AND d.appointment_id=a.id
     WHERE a.business_id=? AND a.id=? AND ${scope.text}`,String(_businessId),String(row.id),...scope.values))
   return {
@@ -380,7 +392,6 @@ export async function bookingDetails(store: Store, scope: Query) {
     checkedInAt:queue?.checkedInAt ?? null,
     checkedIn: Boolean(queue?.checkedInAt || queue?.passId),
     delayMinutes: queue?.delayMinutes ?? 0,
-    delayNote: queue?.delayNote ?? '',
   }
 }
 
@@ -411,6 +422,12 @@ export async function delayBooking(
         ON CONFLICT(business_id,appointment_id) DO UPDATE SET
           delay_minutes=excluded.delay_minutes,note=excluded.note,updated_by=excluded.updated_by,updated_at=excluded.updated_at`,
       business, appointmentId, delayMinutes, note, session.userId, ...approved.values),
+      query(`INSERT INTO communication_outbox(business_id,kind,visit_id,origin,event,due_at,created_at)
+        SELECT p.business_id,p.kind,p.visit_id,'appointment-delay:'||d.updated_at,'queue_delayed',${DB_NOW},${DB_NOW}
+        FROM communication_preferences p JOIN appointment_delays d ON d.business_id=p.business_id AND d.appointment_id=p.visit_id
+        WHERE p.business_id=? AND p.kind='appointment' AND p.visit_id=? AND p.enabled=1 AND d.delay_minutes>0
+          AND ${approved.text} AND NOT EXISTS(SELECT 1 FROM restore_quarantine) ON CONFLICT DO NOTHING`,
+      business,appointmentId,...approved.values),
     ],
   )
   if (!ok) throw stale()

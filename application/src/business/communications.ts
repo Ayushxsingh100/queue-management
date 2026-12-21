@@ -23,9 +23,9 @@ export type VisitKind = 'appointment' | 'walk-in'
 const unavailable = () => new Rejected(404,'communication_unavailable')
 const invalidTemplate = (code: string) => new Rejected(400, code)
 
-async function visitAuthority(kind:VisitKind,visitId:string,key:string|undefined) {
+async function visitAuthority(kind:VisitKind,visitId:string,key:string|undefined,verifiedScope?:Query) {
   if(kind==='appointment') {
-    const scope=await guestScope(visitId,key)
+    const scope=verifiedScope ?? await guestScope(visitId,key)
     return query('SELECT a.business_id AS businessId,a.id,a.status,a.version,a.starts_at AS startsAt'+
       ' FROM appointments a WHERE '+scope.text,...scope.values)
   }
@@ -36,9 +36,13 @@ async function visitAuthority(kind:VisitKind,visitId:string,key:string|undefined
 
 type Visit = {businessId:string;id:string;status:string;version:number;startsAt:number|null}
 type VisitPreference = {enabled:number}
+const displayEvent=`CASE
+  WHEN o.origin LIKE 'attendance:request:%' THEN 'attendance_requested'
+  WHEN o.origin LIKE 'attendance:response:%' THEN 'attendance_responded'
+  ELSE o.event END`
 
-export async function guestCommunications(store:Store,kind:VisitKind,visitId:string,key:string|undefined) {
-  const authority=await visitAuthority(kind,visitId,key)
+export async function guestCommunications(store:Store,kind:VisitKind,visitId:string,key:string|undefined,verifiedScope?:Query) {
+  const authority=await visitAuthority(kind,visitId,key,verifiedScope)
   const visit=await store.first<Visit>(authority)
   if(!visit) throw unavailable()
   const current=query('EXISTS(SELECT 1 FROM ('+authority.text+') WHERE businessId=?)',...authority.values,visit.businessId)
@@ -47,15 +51,15 @@ export async function guestCommunications(store:Store,kind:VisitKind,visitId:str
     visit.businessId,kind,visit.id,...current.values))
   const enabled=pref?.enabled===1
   const notices=enabled ? await store.list<{event:string;at:number}>(query(
-    'SELECT o.event,o.recorded_at AS at FROM communication_outbox o JOIN communication_preferences p USING(business_id,kind,visit_id)'+
+    'SELECT '+displayEvent+' AS event,o.recorded_at AS at FROM communication_outbox o JOIN communication_preferences p USING(business_id,kind,visit_id)'+
     " WHERE o.business_id=? AND o.kind=? AND o.visit_id=? AND o.state='recorded' AND p.enabled=1 AND "+current.text+
     ' ORDER BY o.recorded_at DESC,o.created_at DESC LIMIT 20',visit.businessId,kind,visit.id,...current.values)) : []
   return {enabled,notices}
 }
 
-export async function changeCommunicationPreference(store:Store,kind:VisitKind,visitId:string,key:string|undefined,input:Record<string,unknown>) {
+export async function changeCommunicationPreference(store:Store,kind:VisitKind,visitId:string,key:string|undefined,input:Record<string,unknown>,verifiedScope?:Query) {
   const enabled=flag(input.enabled)
-  const authority=await visitAuthority(kind,visitId,key)
+  const authority=await visitAuthority(kind,visitId,key,verifiedScope)
   const visit=await store.first<Visit>(authority)
   if(!visit) throw unavailable()
   const current=query('EXISTS(SELECT 1 FROM ('+authority.text+') WHERE businessId=? AND version=?)',
@@ -85,7 +89,7 @@ export async function changeCommunicationPreference(store:Store,kind:VisitKind,v
   if(!result[0]?.meta.changes && !await store.first(query('SELECT 1 WHERE '+current.text,...current.values))) {
     throw new Rejected(409,'communication_changed')
   }
-  return guestCommunications(store,kind,visitId,key)
+  return guestCommunications(store,kind,visitId,key,verifiedScope)
 }
 
 export async function communicationsDesk(store:Store,business:string,session:Session) {
@@ -93,7 +97,7 @@ export async function communicationsDesk(store:Store,business:string,session:Ses
   if(!await store.first(query('SELECT 1 WHERE '+scope.text,...scope.values))) throw unavailable()
   const [notices, settings, templates] = await Promise.all([
     store.list<{event:string;state:string;dueAt:number;attempts:number}>(query(
-      'SELECT event,state,due_at AS dueAt,attempts FROM communication_outbox WHERE business_id=? AND '+scope.text+
+      'SELECT '+displayEvent+' AS event,state,due_at AS dueAt,attempts FROM communication_outbox o WHERE business_id=? AND '+scope.text+
       ' ORDER BY created_at DESC,event LIMIT 40',business,...scope.values)),
     store.first<{ upcomingTurnThreshold: number; followupEnabled: number; followupDelayMinutes: number; followupMessage: string }>(query(
       `SELECT upcoming_turn_threshold AS upcomingTurnThreshold,followup_enabled AS followupEnabled,
@@ -315,7 +319,12 @@ export const currentReminder = `EXISTS(SELECT 1 FROM appointments a
     AND a.status='confirmed' AND a.starts_at>${DB_NOW}
     AND (o.origin LIKE 'reminder:manual:%' OR (o.origin LIKE 'reminder:24:%' AND p.day_before=1)
       OR (o.origin LIKE 'reminder:2:%' AND p.two_hours_before=1)
+      OR EXISTS(SELECT 1 FROM appointment_attendance r WHERE r.business_id=a.business_id AND r.appointment_id=a.id
+        AND r.revision=a.version AND ((o.origin='attendance:request:'||a.version AND r.expires_at>${DB_NOW} AND r.response IS NULL)
+          OR (o.origin='attendance:response:'||a.version AND r.response IS NOT NULL)))
       OR (o.origin='appointment:'||o.appointment_version AND p.business_id IS NULL))
+    AND NOT EXISTS(SELECT 1 FROM guest_credential_families f WHERE f.business_id=a.business_id AND f.family_kind='appointment'
+      AND f.family_visit_id=a.id AND f.fully_revoked=1)
     AND NOT EXISTS(SELECT 1 FROM restore_quarantine))`
 const currentUpcoming = "EXISTS(SELECT 1 FROM queue_entries e JOIN queue_lanes l ON l.business_id=e.business_id AND l.id=e.lane_id"+
   " WHERE e.business_id=o.business_id AND coalesce(e.appointment_id,e.id)=o.visit_id AND e.status='waiting' AND l.status='open'"+

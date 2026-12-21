@@ -28,8 +28,13 @@ export async function reconcileReminderPolicyPage(store:Store,scope:Query=optedI
     query(`UPDATE communication_outbox AS o SET state='suppressed'
       WHERE business_id=? AND kind='appointment' AND visit_id IN(SELECT value FROM json_each(?)) AND state='pending'
         AND event='appointment_reminder' AND (origin LIKE 'appointment:%' OR origin LIKE 'reminder:24:%' OR origin LIKE 'reminder:2:%')
-        AND NOT EXISTS(SELECT 1 FROM appointment_configured_reminders x
-          WHERE x.business_id=o.business_id AND x.id=o.visit_id AND x.origin=o.origin) AND ${gate}`,
+        AND NOT EXISTS(SELECT 1 FROM appointments a JOIN appointment_reminder_policy p
+          ON p.business_id=a.business_id AND p.branch_id=a.branch_id
+          JOIN communication_preferences c ON c.business_id=a.business_id AND c.kind='appointment' AND c.visit_id=a.id
+          WHERE a.business_id=o.business_id AND a.id=o.visit_id AND a.version=o.appointment_version
+            AND a.status='confirmed' AND a.starts_at>${DB_NOW} AND c.enabled=1
+            AND ((o.origin='reminder:24:'||a.version AND p.day_before=1)
+              OR (o.origin='reminder:2:'||a.version AND p.two_hours_before=1))) AND ${gate}`,
     cursor.business_id,ids,...identity,...scope.values),
     query(`INSERT INTO communication_outbox(business_id,kind,visit_id,origin,event,appointment_version,due_at,created_at)
       SELECT business_id,'appointment',id,origin,'appointment_reminder',version,due,${DB_NOW}

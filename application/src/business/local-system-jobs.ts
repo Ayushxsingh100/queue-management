@@ -271,9 +271,10 @@ export async function runLocalScheduler(store: Store, capability?: SystemJobCapa
 }
 
 export async function runLocalSchedulerTick(store:Store) {
+  const startingStatements=store.usage.statements
   await reconcileReminderPolicyPage(store)
   // Reserve a slot for existing capabilities on every tick.
   const legacy=await runLocalScheduler(store)
-  const events=await runAppointmentEventTick(store,legacy.claimed ? 4 : 5)
+  const events=await runAppointmentEventTick(store,legacy.claimed ? 4 : 5,48-(store.usage.statements-startingStatements))
   return {claimed:Number(legacy.claimed)+events.claimed,completed:Number(legacy.completed)+events.completed}
 }

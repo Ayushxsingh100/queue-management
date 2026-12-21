@@ -77,6 +77,8 @@ test('published local booking reaches persisted guest management and an authoris
       if(!response.ok() || response.request().method()!=='POST' || !response.url().includes('/appointments/')) return
       const operation=(response.request().postDataJSON() as {operation?:string}).operation
       if(operation && ['confirm','cancel','reschedule'].includes(operation))measure('local appointment '+operation,response)
+      if(response.url().endsWith('/attendance'))measure('local attendance request',response)
+      if(operation==='attendance')measure('local attendance response',response)
     })
     await staffPage.goto('/workspace')
     await staffPage.getByRole('button', { name: 'Calendar', exact: true }).click()
@@ -92,7 +94,7 @@ test('published local booking reaches persisted guest management and an authoris
     await expect(staffPage.getByRole('button', { name: 'Save new time' })).toBeHidden()
 
     await staffPage.getByRole('button',{name:'Request attendance confirmation'}).click()
-    await expect(staffPage.getByRole('status').filter({hasText:'Attendance confirmation requested.'})).toBeVisible()
+    await expect(staffPage.getByRole('alert')).toContainText('Attendance confirmation requested.')
     await manageLink.click()
     await expect(page.getByRole('heading', { name: 'Manage appointment' })).toBeVisible()
     await expect(page.getByText('confirmed', { exact: true })).toBeVisible()

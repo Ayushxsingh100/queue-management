@@ -102,9 +102,10 @@ test('published local booking reaches persisted guest management and an authoris
     await expect(page.getByText('declined',{exact:true})).toBeVisible()
     await expect(page.getByText('confirmed',{exact:true})).toBeVisible()
     if(process.env.SAMAYVO_CAPTURE_PHASE16C==='1') for(const appearance of ['light','dark'] as const) {
-      await page.emulateMedia({colorScheme:appearance})
+      await page.emulateMedia({colorScheme:appearance,reducedMotion:'reduce'})
+      await expect(page.locator('html')).toHaveAttribute('data-appearance',appearance)
       const screenshot=testInfo.outputPath('attendance-'+appearance+'.png')
-      await page.screenshot({path:screenshot})
+      await page.screenshot({path:screenshot,animations:'disabled'})
       await testInfo.attach('attendance-'+appearance,{path:screenshot,contentType:'image/png'})
     }
     const readList = async () => body<{ appointments: { id: string; status: string; start: number; attendanceStatus:string }[] }>(

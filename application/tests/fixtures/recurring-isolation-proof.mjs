@@ -222,6 +222,7 @@ export async function proveRecurringIsolation(app,db,apply,report=()=>undefined)
   assert.equal((await read("SELECT completed FROM communication_fanout WHERE lane_id='fanout'")).completed,1)
   assert.equal(await claim(fanout.capability),undefined)
   report({case:'delay fanout after localized failure and expired lease',healthyBeforeRecovery:43,expectedRecipients:75,notices:75,duplicates:0})
+  await apply("UPDATE communication_preferences SET enabled=0 WHERE business_id='alpha' AND kind='walk-in' AND visit_id='fanout-075';")
 
   await apply(`INSERT INTO appointment_job_policy VALUES('beta','east',1,0);
     INSERT INTO local_system_job_grants(business_id,branch_id,capability,enabled) VALUES
@@ -254,6 +255,11 @@ export async function proveRecurringIsolation(app,db,apply,report=()=>undefined)
   assert.equal((await read("SELECT count(*) AS n FROM appointments WHERE id LIKE 'mixed-%' AND status='no-show'")).n,26)
   assert.ok(samples.some(sample=>sample.claimed===5))
   assert.equal((await read("SELECT count(*) AS n FROM appointment_automation_jobs WHERE business_id='beta' AND state='succeeded'")).n,8)
+  const deliveries=await read(`SELECT count(CASE WHEN state='recorded' THEN 1 END) AS recorded,
+    count(CASE WHEN state='suppressed' THEN 1 END) AS suppressed,max(attempts) AS attempts
+    FROM communication_outbox WHERE event='queue_delayed'`)
+  assert.deepEqual(deliveries,{recorded:74,suppressed:1,attempts:1})
+  report({case:'consent withdrawn after native delay fanout',...deliveries})
   const budgetTest=store()
   const limited=budgetTest.bounded({statements:1,bindingCalls:1})
   await limited.first({text:'SELECT 1',values:[]})

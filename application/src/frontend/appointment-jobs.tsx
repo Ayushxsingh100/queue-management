@@ -86,7 +86,7 @@ export function AppointmentJobs({path}:{path:string}) {
         <label className="check"><input type="checkbox" name="reminder2" defaultChecked={policy.reminder2===1} /> 2 hours before the appointment</label>
         {policy.reminder24===undefined && <p className="muted">Saving replaces the one-hour default for this branch.</p>}
       </fieldset>
-      <div className="phase-actions"><Button disabled={busy}>Save job policy</Button>
+      <div className="phase-actions"><Button type="submit" disabled={busy}>Save job policy</Button>
         <Button type="button" disabled={busy||!(policy.noShow||policy.waitlist||policy.reminder24!==undefined)} onClick={()=>void run()}>Run local appointment jobs</Button></div>
     </form>}
     {policy && <div className="mt-3">
@@ -111,7 +111,7 @@ export function AppointmentJobs({path}:{path:string}) {
             void reconcile(run,String(new FormData(event.currentTarget).get('reason')??''))
           }}>
             <label>Review note <input className="ui-input" name="reason" required maxLength={160} /></label>
-            <Button disabled={busy}>Record historical review</Button>
+            <Button type="submit" disabled={busy}>Record historical review</Button>
           </form>}
         </li>)}
       </ul>}

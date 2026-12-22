@@ -31,7 +31,7 @@ import { changeIntegration, integrationAppointments, integrationView } from '../
 import { appointmentJobPolicy, runAppointmentJobs, updateAppointmentJobs } from '../business/appointment-jobs'
 import { requestAttendance, requestManualReminder, respondToAttendance } from '../business/appointment-workflows'
 import { appointmentAutomationHistory, replayAppointmentEventJob } from '../business/appointment-automation'
-import { recurringJobHistory, replayRecurringJob } from '../business/local-system-jobs'
+import { reconcileLegacyRecurringJob, recurringJobHistory, replayRecurringJob } from '../business/local-system-jobs'
 import { readIndustryTemplate, saveIndustryTemplate } from '../business/industry-templates'
 import { readAssistantConfiguration, saveAssistantConfiguration } from '../business/assistant-configuration'
 import { appointmentGuard } from '../business/operational-permissions'
@@ -449,6 +449,8 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     identifier(c.req.param('branch')),await requireSession(c))))
   app.post(jobs+'/recurring/replay',async c=>c.json(await replayRecurringJob(store,identifier(c.req.param('id')),
     identifier(c.req.param('branch')),await requireSession(c),await input(c)),202))
+  app.post(jobs+'/recurring/reconcile',async c=>c.json(await reconcileLegacyRecurringJob(store,identifier(c.req.param('id')),
+    identifier(c.req.param('branch')),await requireSession(c),await input(c))))
   app.get(jobs,async c=>c.json(await appointmentJobPolicy(store,await requireSession(c),identifier(c.req.param('id')),
     identifier(c.req.param('branch')))))
   app.put(jobs,async c=>c.json(await updateAppointmentJobs(store,await requireSession(c),identifier(c.req.param('id')),

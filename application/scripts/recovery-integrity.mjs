@@ -17,6 +17,7 @@ export function hashFile(file) {
 
 const quoted = name => '"' + name.replaceAll('"', '""') + '"'
 const snapshotTables = /^(appointments|appointment_(events|workflow_events|attendance|reminder_policy|reminder_reconciliation|action_intents|automation_\w+)|booking_series(_members|_occurrences)?|booking_waitlist(_offers|_offer_attempts|_withdrawals|_offer_receipts|_preferences|_priorities|_priority_history)?|booking_vacancy_generations|queue_entries|queue_counters|queue_events|queue_outbox|queue_priority_history|queue_consolidation_\w+|guest_recovery_events|crm_\w+|finance_\w+|platform_\w+|commercial_\w+|integration_\w+|local_webhook_endpoints|local_system_job_runs|communication_\w+|security_events|scheduling_\w+)$/
+const recurringHistoryTables = /^local_system_(job_(cycles|attempts|replays)|cycle_work|work_members|legacy_resolution|replay_resolutions)$/
 
 export function tableFingerprint(db, name, omittedEpoch) {
   const columns = db.prepare('SELECT name FROM pragma_table_info(?) ORDER BY cid').all(name)
@@ -52,6 +53,20 @@ export function recheckBusinessHistory(db) {
     assert.equal(n(db,`SELECT count(*) AS n FROM appointment_automation_jobs j JOIN appointment_workflow_events e ON e.event_id=j.event_id
       WHERE j.business_id<>e.business_id`),0,'Workflow event and job tenant disagree')
   }
+  if (sourceVersion>=53) {
+    assert.equal(n(db,`SELECT count(*) AS n FROM local_system_job_cycles c JOIN local_system_cycle_work w
+      USING(business_id,branch_id,capability,cycle)
+      WHERE c.previous_cycle IS NOT NULL AND NOT EXISTS(SELECT 1 FROM local_system_job_cycles previous
+        JOIN local_system_cycle_work original USING(business_id,branch_id,capability,cycle)
+        WHERE (previous.business_id,previous.branch_id,previous.capability,previous.cycle)=
+          (c.business_id,c.branch_id,c.capability,c.previous_cycle)
+          AND previous.operation=c.operation AND original.work=w.work)`),0,'Recurring replay changed its original identity')
+    assert.equal(n(db,`SELECT count(*) AS n FROM local_system_cycle_work w JOIN local_system_job_cycles c
+      USING(business_id,branch_id,capability,cycle) WHERE json_array_length(w.work)<>
+        (SELECT count(*) FROM local_system_work_members m WHERE
+          (m.business_id,m.branch_id,m.capability,m.operation,m.cycle)=(c.business_id,c.branch_id,c.capability,c.operation,c.cycle)
+          AND m.work_key IN (SELECT value FROM json_each(w.work)))`),0,'Recurring work members disagree with the stored identity')
+  }
   assert.equal(n(db,`SELECT count(*) AS n FROM queue_entries e JOIN appointments a
     ON a.business_id=e.business_id AND a.id=e.appointment_id
     WHERE (e.status='completed' AND a.status<>'completed') OR (e.status='serving' AND a.status<>'serving')`),0,
@@ -80,5 +95,6 @@ export function recheckBusinessHistory(db) {
   const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()
   return { version:sourceVersion,invoiceTenants,
     counts:Object.fromEntries(tables.map(({name})=>[name,n(db,'SELECT count(*) AS n FROM '+quoted(name))])),
-    history:Object.fromEntries(tables.filter(({name})=>snapshotTables.test(name)).map(({name})=>[name,tableFingerprint(db,name)])) }
+    history:Object.fromEntries(tables.filter(({name})=>snapshotTables.test(name) ||
+      (sourceVersion>=53 && recurringHistoryTables.test(name))).map(({name})=>[name,tableFingerprint(db,name)])) }
 }

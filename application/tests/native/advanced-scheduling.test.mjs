@@ -199,7 +199,7 @@ test('Populated v48 backup and quarantined v52 restore retain the scheduling cla
   db.prepare(booking).get(...values('preserved','east','a'))
   const folder=dirname(file)
   const snapshot=join(folder,'backup.sqlite'), restored=join(folder,'restored.sqlite'), record=join(folder,'manifest.json')
-  const result=spawnSync(process.execPath,['scripts/backup-restore.mjs',file,snapshot,restored,record],{encoding:'utf8'})
+  const result=spawnSync(process.execPath,['scripts/backup-restore.mjs',file,snapshot,restored,record,'--target-schema=52'],{encoding:'utf8'})
   assert.equal(result.status,0,result.stderr)
   const manifest=JSON.parse(readFileSync(record,'utf8'))
   assert.equal(manifest.sourceVersion,48)

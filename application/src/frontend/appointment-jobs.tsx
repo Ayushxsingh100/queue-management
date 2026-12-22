@@ -4,7 +4,10 @@ import { call,describeError,write } from './identity-client'
 
 interface Policy {noShow:number;waitlist:number;reminder24?:number;reminder2?:number;eventInbox?:number}
 interface RunRecord {id:string;state:string;reason?:string;attempts:number;dueAt:number;replayOf?:string}
-interface RecurringRun {capability:string;operation:string;cycle:number;attempts:number;state:string;replayOf:number|null;replayable:number}
+interface RecurringRun {
+  capability:string;operation:string;cycle:number;attempts:number;state:string;replayOf:number|null;replayable:number
+  unresolvedLegacy?:number;reviewableLegacy?:number
+}
 export function AppointmentJobs({path}:{path:string}) {
   const [policy,setPolicy]=useState<Policy>()
   const [feedback,setFeedback]=useState('')
@@ -45,6 +48,15 @@ export function AppointmentJobs({path}:{path:string}) {
       if(typeof jobId==='string') await write(path+'/history/replay',{jobId})
       else await write(path+'/recurring/replay',{capability:jobId.capability,cycle:jobId.cycle})
       setFeedback('Linked replay queued.')
+      await history()
+    } catch(error){setFeedback(describeError(error))}
+    finally{setBusy(false)}
+  }
+  async function reconcile(run:RecurringRun,reason:string) {
+    setBusy(true);setFeedback('')
+    try {
+      await write(path+'/recurring/reconcile',{capability:run.capability,cycle:run.cycle,reason})
+      setFeedback('Historical cycle reviewed.')
       await history()
     } catch(error){setFeedback(describeError(error))}
     finally{setBusy(false)}
@@ -92,7 +104,15 @@ export function AppointmentJobs({path}:{path:string}) {
         {recurring.map(run=><li key={run.capability+':'+run.cycle}>
           {run.operation.replaceAll('-',' ')} · {run.state.replaceAll('_',' ')} · {run.attempts} attempts
           {run.replayOf!==null && ' · Linked replay'}
+          {run.unresolvedLegacy===1 && ' · Historical work identity unavailable'}
           {run.replayable===1 && <Button type="button" disabled={busy} onClick={()=>void replay(run)}>Queue recurring job replay</Button>}
+          {run.reviewableLegacy===1 && <form className="booking-form" onSubmit={event=>{
+            event.preventDefault()
+            void reconcile(run,String(new FormData(event.currentTarget).get('reason')??''))
+          }}>
+            <label>Review note <input className="ui-input" name="reason" required maxLength={160} /></label>
+            <Button disabled={busy}>Record historical review</Button>
+          </form>}
         </li>)}
       </ul>}
     </div>}

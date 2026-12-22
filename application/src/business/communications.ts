@@ -264,7 +264,7 @@ export async function testEmailTemplateDelivery(
 }
 
 export async function generateUpcomingTurnNotifications(store: Store, business: string, branchId?: string,
-  commitScope:Query=query('1'),laneId?:string) {
+  commitScope:Query=query('1'),laneId?:string,commands?:Query[]) {
   const settings = await store.first<{ threshold: number }>(query(
     `SELECT upcoming_turn_threshold AS threshold FROM communication_settings WHERE business_id=?`, business))
   const threshold = settings?.threshold ?? 2
@@ -323,6 +323,10 @@ export async function generateUpcomingTurnNotifications(store: Store, business: 
            WHERE e.business_id=? AND e.id=? AND e.status='waiting' AND l.id=? AND l.epoch=? AND l.status='open')
        ON CONFLICT DO NOTHING`,
       business,row.kind,row.visitId,origin,...commitScope.values,business,business,row.kind,row.visitId,business,row.id,lane.id,lane.epoch))
+    if(commands) {
+      commands.push(...stmts)
+      continue
+    }
     const res = await store.batch(stmts)
     queued += res.reduce((sum, item) => sum + (item.meta.changes ?? 0), 0)
   }

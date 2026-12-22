@@ -54,3 +54,40 @@ export async function reconcileReminderPolicyPage(store:Store,scope:Query=optedI
   const results=await store.batch(commands)
   return results[2]?.meta.changes===1
 }
+
+export function reconcileClaimedReminders(business:string,branch:string,members:string,guard:Query) {
+  const subject=query(`SELECT a.id FROM appointment_reminder_reconciliation r JOIN appointments a
+    ON a.business_id=r.business_id AND a.branch_id=r.branch_id
+    WHERE r.business_id=? AND r.branch_id=? AND r.done=0 AND ${live} AND a.status='confirmed'
+      AND a.starts_at>${DB_NOW} AND (a.starts_at,a.id)>(r.starts_after,r.id_after)
+      AND json_array(r.generation,a.id,a.version) IN (SELECT value FROM json_each(?)) AND ${guard.text}`,
+    business,branch,members,...guard.values)
+  return [
+    query(`UPDATE communication_outbox AS o SET state='suppressed'
+      WHERE business_id=? AND kind='appointment' AND visit_id IN(${subject.text}) AND state='pending'
+        AND event='appointment_reminder' AND (origin LIKE 'appointment:%' OR origin LIKE 'reminder:24:%' OR origin LIKE 'reminder:2:%')
+        AND NOT EXISTS(SELECT 1 FROM appointments a JOIN appointment_reminder_policy p
+          ON p.business_id=a.business_id AND p.branch_id=a.branch_id
+          JOIN communication_preferences c ON c.business_id=a.business_id AND c.kind='appointment' AND c.visit_id=a.id
+          WHERE a.business_id=o.business_id AND a.id=o.visit_id AND a.version=o.appointment_version
+            AND a.status='confirmed' AND a.starts_at>${DB_NOW} AND c.enabled=1
+            AND ((o.origin='reminder:24:'||a.version AND p.day_before=1)
+              OR (o.origin='reminder:2:'||a.version AND p.two_hours_before=1)))`,business,...subject.values),
+    query(`INSERT INTO communication_outbox(business_id,kind,visit_id,origin,event,appointment_version,due_at,created_at)
+      SELECT business_id,'appointment',id,origin,'appointment_reminder',version,due,${DB_NOW}
+      FROM appointment_configured_reminders WHERE business_id=? AND branch_id=? AND id IN(${subject.text})
+      ON CONFLICT(business_id,kind,visit_id,origin,event) DO UPDATE SET state='pending'
+        WHERE communication_outbox.state IN ('suppressed','stale') AND communication_outbox.recorded_at IS NULL`,
+    business,branch,...subject.values),
+    query(`UPDATE appointment_reminder_reconciliation AS r SET done=1 WHERE r.business_id=? AND r.branch_id=?
+      AND r.done=0 AND ${live} AND ${guard.text}
+      AND EXISTS(SELECT 1 FROM json_each(?) member WHERE json_extract(member.value,'$[0]')=r.generation)
+      AND NOT EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=r.business_id AND a.branch_id=r.branch_id
+        AND a.status='confirmed' AND a.starts_at>${DB_NOW} AND (a.starts_at,a.id)>(r.starts_after,r.id_after)
+        AND NOT EXISTS(SELECT 1 FROM local_system_work_members m JOIN local_system_job_cycles c
+          USING(business_id,branch_id,capability,cycle) WHERE m.business_id=r.business_id AND m.branch_id=r.branch_id
+          AND m.capability='notification-dispatch' AND m.operation='reminder-reconciliation'
+          AND m.work_key=json_array(r.generation,a.id,a.version) AND c.state='succeeded'))`,
+    business,branch,...guard.values,members),
+  ]
+}

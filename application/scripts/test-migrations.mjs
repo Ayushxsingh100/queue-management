@@ -249,7 +249,8 @@ try {
     (SELECT count(*) FROM evaluation_activation) AS activations`), [{ sessions: 1, uses: 1, activations: 0 }])
   console.log('Local D1 v45 to v46 fenced prior sessions and invitations while preserving history.')
   for (const file of ['0047_advanced_scheduling.sql','0048_scheduling_integrity.sql','0049_native_appointment_workflows.sql',
-    '0050_workflow_vacancy_fences.sql','0051_verified_waitlist_history.sql','0052_bounded_scheduler_cycles.sql']) {
+    '0050_workflow_vacancy_fences.sql','0051_verified_waitlist_history.sql','0052_bounded_scheduler_cycles.sql',
+    '0053_recurring_work_identity.sql']) {
     copyFileSync(join('migrations',file),join(migrations,file))
     console.log(run(['migrations','apply','DB']).trim())
     const expected=Number(file.slice(0,4))

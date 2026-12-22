@@ -5,8 +5,10 @@ import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { hashFile, recheckBusinessHistory, tableFingerprint } from './recovery-integrity.mjs'
 
-const [sourceArg, backupArg, restoreArg, manifestArg] = process.argv.slice(2)
-if (!sourceArg || !backupArg || !restoreArg) throw new Error('Usage: node scripts/backup-restore.mjs synthetic-source.sqlite backup.sqlite isolated-restore.sqlite [manifest.json]')
+const [sourceArg, backupArg, restoreArg, manifestArg, targetArg] = process.argv.slice(2)
+if (!sourceArg || !backupArg || !restoreArg || (targetArg && !/^--target-schema=[1-9][0-9]{0,3}$/.test(targetArg))) {
+  throw new Error('Usage: node scripts/backup-restore.mjs synthetic-source.sqlite backup.sqlite isolated-restore.sqlite [manifest.json] [--target-schema=N]')
+}
 const source = realpathSync(sourceArg)
 const destination = value => join(realpathSync(dirname(resolve(value))), resolve(value).split(/[\\/]/).at(-1))
 const backup = destination(backupArg), restored = destination(restoreArg)
@@ -42,7 +44,12 @@ try {
     target.exec('PRAGMA foreign_keys=ON')
     const version=target.prepare("SELECT version FROM foundation_config WHERE key='schema_version'").get().version
     const directory=new URL('../migrations/',import.meta.url)
-    const pending=readdirSync(directory).filter(name=>/^\d{4}_[a-z0-9_]+\.sql$/.test(name)&&Number(name.slice(0,4))>version).sort()
+    const files=readdirSync(directory).filter(name=>/^\d{4}_[a-z0-9_]+\.sql$/.test(name)).sort()
+    const targetVersion=targetArg ? Number(targetArg.split('=')[1]) : Number(files.at(-1).slice(0,4))
+    if(targetVersion<version || !files.some(name=>Number(name.slice(0,4))===targetVersion)) {
+      throw new Error('Restore target must be an available schema at or above the snapshot version')
+    }
+    const pending=files.filter(name=>Number(name.slice(0,4))>version && Number(name.slice(0,4))<=targetVersion)
     const schedulingChanges = version === 47 && pending.some(name=>name.startsWith('0048_')) ?
       target.prepare(`SELECT
         coalesce(sum(a.status IN ('cancelled','completed','no-show')),0) AS terminal,

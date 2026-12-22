@@ -259,7 +259,7 @@ export async function proveRecurringIsolation(app,db,apply,report=()=>undefined)
   await limited.first({text:'SELECT 1',values:[]})
   await assert.rejects(limited.batch([{text:'SELECT 1',values:[]}]),/budget exhausted/)
   assert.equal(budgetTest.usage.bindingCalls,1)
-  const size=await db.batch([db.prepare('SELECT 1')])
+  const size=await db.batch([db.prepare('SELECT 1').bind()])
   report({case:'mixed scheduler load',tenants:2,schedulerRequests:samples.length,httpRequests:0,
     databaseBytes:size[0]?.meta.size_after??null,samples})
   assert.deepEqual((await db.prepare('PRAGMA foreign_key_check').all()).results,[])

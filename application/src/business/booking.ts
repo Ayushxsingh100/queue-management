@@ -183,7 +183,7 @@ async function replay(store: Store, business: string, key: string, fingerprint: 
 }
 
 
-async function exactSlot(store: Store, business: string, branchId: string, serviceId: string,
+export async function exactSlot(store: Store, business: string, branchId: string, serviceId: string,
   staffId: string, start: number, authority: Query, except?: string) {
   const revision = await store.first<{version:number}>(query('SELECT version FROM business_schedule_revision WHERE business_id=?',business))
   const to = start + 480 * minute
@@ -196,21 +196,27 @@ async function exactSlot(store: Store, business: string, branchId: string, servi
   return {slot,gate,localDay:bookingDay(slot.branchZone,start)}
 }
 
+export const verifiedWaitlistVacancy = `EXISTS(SELECT 1 FROM booking_vacancy_generations v
+  WHERE v.business_id=a.business_id AND v.appointment_id=a.id AND v.generation=a.version
+    AND v.state='available' AND v.branch_id=a.branch_id AND v.staff_id=a.staff_id AND v.starts_at=a.starts_at
+    AND v.occupied_from=a.occupied_from AND v.occupied_to=a.occupied_to)`
+
+export const vacantWaitlistCapacity = `NOT EXISTS(SELECT 1 FROM appointments rival
+  WHERE rival.business_id=a.business_id AND rival.staff_id=a.staff_id
+    AND rival.status IN ('pending','confirmed','checked-in','waiting','serving')
+    AND rival.occupied_from<a.occupied_to AND rival.occupied_to>a.occupied_from)
+  AND NOT EXISTS(SELECT 1 FROM scheduling_requirements r
+    JOIN scheduling_claims c ON c.business_id=r.business_id AND c.resource_id=r.resource_id
+    WHERE r.business_id=a.business_id AND r.branch_id=a.branch_id AND r.service_id=a.service_id
+      AND c.occupied_from<a.occupied_to AND c.occupied_to>a.occupied_from)`
+
 // The appointment alias supplies the actual UTC instant for the preferred window.
 export const waitlistSlotScope = `EXISTS(SELECT 1 FROM appointment_eligibility e
   WHERE e.business_id=a.business_id AND e.branch_id=a.branch_id AND e.service_id=a.service_id AND e.staff_id=a.staff_id)
   AND NOT EXISTS(SELECT 1 FROM booking_waitlist_preferences p WHERE p.business_id=w.business_id AND p.waitlist_id=w.id
     AND ((p.staff_id IS NOT NULL AND p.staff_id<>a.staff_id) OR (p.local_day IS NOT NULL AND p.local_day<>a.local_day)
       OR (p.preferred_from IS NOT NULL AND (a.starts_at<p.preferred_from OR a.starts_at>=p.preferred_until))))
-  AND NOT EXISTS(SELECT 1 FROM booking_vacancy_generations v WHERE v.business_id=a.business_id AND v.appointment_id=a.id
-    AND v.generation=a.version AND v.state<>'available')
-  AND NOT EXISTS(SELECT 1 FROM appointments rival WHERE rival.business_id=a.business_id AND rival.staff_id=a.staff_id
-    AND rival.status IN ('pending','confirmed','checked-in','waiting','serving')
-    AND rival.occupied_from<a.occupied_to AND rival.occupied_to>a.occupied_from)
-  AND NOT EXISTS(SELECT 1 FROM scheduling_requirements r JOIN scheduling_claims c
-    ON c.business_id=r.business_id AND c.resource_id=r.resource_id
-    WHERE r.business_id=a.business_id AND r.branch_id=a.branch_id AND r.service_id=a.service_id
-      AND c.occupied_from<a.occupied_to AND c.occupied_to>a.occupied_from)
+  AND ${verifiedWaitlistVacancy} AND ${vacantWaitlistCapacity}
   AND NOT EXISTS(SELECT 1 FROM restore_quarantine)`
 
 export const waitlistRank = `max(min(2,CAST((${DB_NOW}-w.created_at)/86400000 AS INTEGER)),

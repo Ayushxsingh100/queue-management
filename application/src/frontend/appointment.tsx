@@ -3,7 +3,7 @@ import { ArrowRight, CalendarDays, Download, RefreshCw, X } from 'lucide-react'
 import { Button, EmptyState, Input, Message, SkeletonRows, Status, type Tone } from './components'
 import { ApiFailure, call, describeError, write } from './identity-client'
 import { AppointmentCheckInQr } from './queue-qr'
-import { VisitNotifications } from './communications'
+import { VisitNotifications, waitlistEventLabels } from './communications'
 import { GuestPayment } from './payment'
 import { AppointmentJobs } from './appointment-jobs'
 import { AdvancedScheduling } from './advanced-scheduling'
@@ -1480,6 +1480,7 @@ export function WaitlistPass({ id }: { id: string }) {
   const key = new URLSearchParams(location.hash.slice(1)).get('key') ?? ''
   const path = '/guest/waitlist/' + encodeURIComponent(id)
   const [offers, setOffers] = useState<SlotOffer[]>()
+  const [history, setHistory] = useState<{ event: string; at: number; attempt: string }[]>([])
   const [withdrawn, setWithdrawn] = useState(false)
   const [confirmWithdrawal, setConfirmWithdrawal] = useState(false)
   const [questions, setQuestions] = useState<string[]>([])
@@ -1491,13 +1492,25 @@ export function WaitlistPass({ id }: { id: string }) {
   useEffect(() => {
     if (!key) return
     const controller = new AbortController()
-    void call<{ offers: SlotOffer[]; questions: string[]; withdrawn: boolean }>(path, { signal: controller.signal, headers: { 'X-Booking-Key': key } })
+    void call<{ offers: SlotOffer[]; questions: string[]; withdrawn: boolean; history: typeof history }>(path, { signal: controller.signal, headers: { 'X-Booking-Key': key } })
       .then(result => {
-        if (!controller.signal.aborted) { setOffers(result.offers); setQuestions(result.questions); setWithdrawn(result.withdrawn); setError('') }
+        if (!controller.signal.aborted) {
+          setOffers(result.offers); setQuestions(result.questions); setWithdrawn(result.withdrawn); setHistory(result.history); setError('')
+        }
       })
-      .catch((reason: unknown) => { if (!controller.signal.aborted) { setOffers(undefined); setError(bookingError(reason)) } })
+      .catch((reason: unknown) => { if (!controller.signal.aborted) { setOffers(undefined); setHistory([]); setError(bookingError(reason)) } })
     return () => controller.abort()
   }, [path, key, revision])
+
+  useEffect(() => {
+    const expiry = Math.min(...(offers ?? []).filter(offer => !offer.appointmentId).map(offer => offer.expiresAt))
+    if (!Number.isFinite(expiry)) return
+    const timer = setTimeout(() => {
+      setOffers(current => current?.filter(offer => offer.appointmentId || offer.expiresAt > Date.now()))
+      setRevision(value => value + 1)
+    }, Math.max(0, expiry - Date.now()))
+    return () => clearTimeout(timer)
+  }, [offers])
 
   async function withdraw() {
     if (busy || withdrawn) return
@@ -1563,17 +1576,32 @@ export function WaitlistPass({ id }: { id: string }) {
           )}
         </div>
       ))}
+      {history.length > 0 && (
+        <details className="mt-3">
+          <summary>Offer history</summary>
+          <ul className="queue-events">
+            {history.map(({ event, at, attempt }) => (
+              <li key={attempt + ':' + event}>{waitlistEventLabels[event] ?? event} · {formattedDate(at)}</li>
+            ))}
+          </ul>
+        </details>
+      )}
     </section>
   )
 }
 
 function WaitlistDesk({ endpoint, appointment }: { endpoint: string; appointment: Appointment }) {
   const [result, setResult] = useState<{ id: string; name: string }[]>()
+  const [canReconcile, setCanReconcile] = useState(false)
   const [feedback, setFeedback] = useState('')
   const [busy, setBusy] = useState(false)
   async function load() {
     setBusy(true)
-    try { setResult((await call<{ customers: { id: string; name: string }[] }>(endpoint + '/waitlist/' + encodeURIComponent(appointment.id))).customers) }
+    try {
+      const data = await call<{ customers: { id: string; name: string }[]; canReconcile: boolean }>(
+        endpoint + '/waitlist/' + encodeURIComponent(appointment.id))
+      setResult(data.customers); setCanReconcile(data.canReconcile)
+    }
     catch (error) { setFeedback(bookingError(error)) }
     finally { setBusy(false) }
   }
@@ -1586,12 +1614,29 @@ function WaitlistDesk({ endpoint, appointment }: { endpoint: string; appointment
     } catch (error) { setFeedback(bookingError(error)) }
     finally { setBusy(false) }
   }
+  async function reconcile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const reason = String(new FormData(event.currentTarget).get('reason') ?? '').trim()
+    setBusy(true); setFeedback('')
+    try {
+      await write(endpoint + '/waitlist/reconcile', { cancelledId: appointment.id, reason })
+      await load()
+      setFeedback('Availability verified. You can now post an offer to an eligible visitor.')
+    } catch (error) { setFeedback(bookingError(error)) }
+    finally { setBusy(false) }
+  }
   return (
     <details className="mt-3">
       <summary>Offer this cancelled slot</summary>
       <div className="booking-actions mt-2"><Button type="button" disabled={busy} onClick={() => void load()}>Find opted-in visitors</Button></div>
       {feedback && <p role="status" className="mt-2">{feedback}</p>}
       {result?.length === 0 && <p className="mt-2 muted">No matching waitlist entries.</p>}
+      {canReconcile && <form className="booking-form mt-2" onSubmit={event => void reconcile(event)}>
+        <Field label="Reason for verifying this historical vacancy">
+          <input className="ui-input" name="reason" required maxLength={160} />
+        </Field>
+        <div><Button disabled={busy} size="compact">Verify historical vacancy</Button></div>
+      </form>}
       {result?.length ? (
         <ul className="phase-rows mt-2">
           {result.map(customer => (

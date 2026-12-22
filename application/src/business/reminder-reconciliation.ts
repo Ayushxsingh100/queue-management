@@ -8,12 +8,12 @@ const optedIn = query(`EXISTS(SELECT 1 FROM local_system_job_grants g JOIN busin
   WHERE g.business_id=r.business_id AND g.branch_id=r.branch_id AND g.capability='notification-dispatch' AND g.enabled=1
     AND t.slug LIKE 'synthetic-%')`)
 
-export async function reconcileReminderPolicyPage(store:Store,scope:Query=optedIn) {
+export async function prepareReminderPolicyPage(store:Store,scope:Query=optedIn) {
   const cursor=await store.first<{business_id:string;branch_id:string;generation:number;starts_after:number;id_after:string}>(query(
     `SELECT r.business_id,r.branch_id,r.generation,r.starts_after,r.id_after FROM appointment_reminder_reconciliation r
     WHERE r.done=0 AND ${live} AND ${scope.text}
     ORDER BY (r.id_after<>''),r.generation,r.business_id,r.branch_id LIMIT 1`,...scope.values))
-  if(!cursor) return false
+  if(!cursor) return []
   const identity=[cursor.business_id,cursor.branch_id,cursor.generation,cursor.starts_after,cursor.id_after] as const
   const page=await store.list<{id:string;starts_at:number}>(query(
     `SELECT id,starts_at FROM appointments WHERE business_id=? AND branch_id=? AND status='confirmed'
@@ -24,7 +24,7 @@ export async function reconcileReminderPolicyPage(store:Store,scope:Query=optedI
   const gate=`EXISTS(SELECT 1 FROM appointment_reminder_reconciliation r WHERE ${guard})`
   const ids=JSON.stringify(page.map(row=>row.id))
   const end=page.at(-1)
-  const results=await store.batch([
+  return [
     query(`UPDATE communication_outbox AS o SET state='suppressed'
       WHERE business_id=? AND kind='appointment' AND visit_id IN(SELECT value FROM json_each(?)) AND state='pending'
         AND event='appointment_reminder' AND (origin LIKE 'appointment:%' OR origin LIKE 'reminder:24:%' OR origin LIKE 'reminder:2:%')
@@ -45,6 +45,12 @@ export async function reconcileReminderPolicyPage(store:Store,scope:Query=optedI
     cursor.business_id,cursor.branch_id,ids,...identity,...scope.values),
     query(`UPDATE appointment_reminder_reconciliation AS r SET starts_after=?,id_after=?,done=? WHERE ${guard}`,
     end?.starts_at??cursor.starts_after,end?.id??cursor.id_after,Number(page.length<12),...identity,...scope.values),
-  ])
+  ]
+}
+
+export async function reconcileReminderPolicyPage(store:Store,scope:Query=optedIn) {
+  const commands=await prepareReminderPolicyPage(store,scope)
+  if(!commands.length) return false
+  const results=await store.batch(commands)
   return results[2]?.meta.changes===1
 }

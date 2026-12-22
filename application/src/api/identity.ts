@@ -31,11 +31,12 @@ import { changeIntegration, integrationAppointments, integrationView } from '../
 import { appointmentJobPolicy, runAppointmentJobs, updateAppointmentJobs } from '../business/appointment-jobs'
 import { requestAttendance, requestManualReminder, respondToAttendance } from '../business/appointment-workflows'
 import { appointmentAutomationHistory, replayAppointmentEventJob } from '../business/appointment-automation'
+import { recurringJobHistory, replayRecurringJob } from '../business/local-system-jobs'
 import { readIndustryTemplate, saveIndustryTemplate } from '../business/industry-templates'
 import { readAssistantConfiguration, saveAssistantConfiguration } from '../business/assistant-configuration'
 import { appointmentGuard } from '../business/operational-permissions'
 import { admit, localAdmission, type AdmissionAction, type AdmissionVerifier } from './public-admission'
-import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, setWaitlistPriority, waitlistDesk, withdrawWaitlist } from '../business/waitlist'
+import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, reconcileCancelledSlot, setWaitlistPriority, waitlistDesk, withdrawWaitlist } from '../business/waitlist'
 import { changeOperations, decideStaffLeave, listOperations, requestStaffLeave, saveServiceCalendar, setStaffAvailabilityStatus } from '../business/operations'
 import { candidateAppointmentCommunications, candidateGuestPass, candidateLinkedQueue, changeCandidateAppointment, consumeCandidateExchange, issueCandidateAppointmentAction, issueCandidateExchange,
   issueStaffGuestRecovery, listGuestRecoveryEvents, restoreStaffGuestAccess, revokeCandidateGuest, revokeStaffGuestRecovery, type GuestVisit } from '../business/candidate-guest-access'
@@ -444,6 +445,10 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     identifier(c.req.param('branch')),await requireSession(c))))
   app.post(jobs+'/history/replay',async c=>c.json(await replayAppointmentEventJob(store,identifier(c.req.param('id')),
     identifier(c.req.param('branch')),await requireSession(c),(await input(c)).jobId),202))
+  app.get(jobs+'/recurring',async c=>c.json(await recurringJobHistory(store,identifier(c.req.param('id')),
+    identifier(c.req.param('branch')),await requireSession(c))))
+  app.post(jobs+'/recurring/replay',async c=>c.json(await replayRecurringJob(store,identifier(c.req.param('id')),
+    identifier(c.req.param('branch')),await requireSession(c),await input(c)),202))
   app.get(jobs,async c=>c.json(await appointmentJobPolicy(store,await requireSession(c),identifier(c.req.param('id')),
     identifier(c.req.param('branch')))))
   app.put(jobs,async c=>c.json(await updateAppointmentJobs(store,await requireSession(c),identifier(c.req.param('id')),
@@ -471,6 +476,8 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.post('/workspaces/:id/waitlist',async c=>c.json(await offerCancelledSlot(store,identifier(c.req.param('id')),
     await requireSession(c,true),await input(c))))
   app.post('/workspaces/:id/waitlist/priority',async c=>c.json(await setWaitlistPriority(store,identifier(c.req.param('id')),
+    await requireSession(c,true),await input(c))))
+  app.post('/workspaces/:id/waitlist/reconcile',async c=>c.json(await reconcileCancelledSlot(store,identifier(c.req.param('id')),
     await requireSession(c,true),await input(c))))
   app.post('/workspaces/:id/appointments/:appointmentId/delay', async c =>
     c.json(await delayBooking(

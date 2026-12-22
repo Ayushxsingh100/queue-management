@@ -14,7 +14,7 @@ import {
   type TemplateVariable,
 } from '../domain/notifications'
 import { rankWaitingCandidates, type QueueCandidate, type QueuePolicy } from '../domain/queue'
-import { guestScope } from './booking'
+import { guestScope, vacantWaitlistCapacity, verifiedWaitlistVacancy } from './booking'
 import { guestAccess } from './queue'
 import { flag, integer, text } from './operations-input'
 import { workspaceGuard, workspaceReadGuard } from './profile'
@@ -95,7 +95,7 @@ export async function changeCommunicationPreference(store:Store,kind:VisitKind,v
 export async function communicationsDesk(store:Store,business:string,session:Session) {
   const scope=workspaceReadGuard(session,business,true)
   if(!await store.first(query('SELECT 1 WHERE '+scope.text,...scope.values))) throw unavailable()
-  const [notices, settings, templates] = await Promise.all([
+  const [notices, settings, templates, waitlistHistory] = await Promise.all([
     store.list<{event:string;state:string;dueAt:number;attempts:number}>(query(
       'SELECT '+displayEvent+' AS event,state,due_at AS dueAt,attempts FROM communication_outbox o WHERE business_id=? AND '+scope.text+
       ' ORDER BY created_at DESC,event LIMIT 40',business,...scope.values)),
@@ -109,9 +109,28 @@ export async function communicationsDesk(store:Store,business:string,session:Ses
        JOIN communication_template_revisions r ON r.business_id=t.business_id AND r.channel=t.channel
          AND r.event_type=t.event_type AND r.version=t.active_version
        WHERE t.business_id=? AND ${scope.text} ORDER BY t.channel,t.event_type`, business, ...scope.values)),
+    store.list<{attempt:string;event:string;at:number;source:string;publishedAt:number|null;closedAt:number|null;active:number}>(query(
+      `SELECT h.attempt_id AS attempt,h.event,h.at,h.source,n.published_at AS publishedAt,n.closed_at AS closedAt,
+         CASE WHEN h.event='available' AND n.closed_at IS NULL AND n.published_at IS NOT NULL
+           AND r.state='offered' AND r.expires_at>${DB_NOW} AND a.status='cancelled'
+           AND ${verifiedWaitlistVacancy} AND ${vacantWaitlistCapacity}
+           AND EXISTS(SELECT 1 FROM business_profiles p WHERE p.business_id=h.business_id AND p.published=1)
+           AND EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=h.business_id
+             AND o.cancelled_id=h.cancelled_id AND o.waitlist_id=h.waitlist_id AND o.accepted_id IS NULL
+             AND o.expires_at=r.expires_at)
+           AND NOT EXISTS(SELECT 1 FROM restore_quarantine)
+           AND NOT EXISTS(SELECT 1 FROM booking_waitlist_withdrawals w
+             WHERE w.business_id=h.business_id AND w.waitlist_id=h.waitlist_id)
+           THEN 1 ELSE 0 END AS active
+       FROM communication_waitlist_events h
+       JOIN booking_waitlist_offer_receipts r USING(business_id,cancelled_id,generation,attempt_id)
+       JOIN appointments a ON a.business_id=h.business_id AND a.id=h.cancelled_id
+       LEFT JOIN communication_waitlist_native n ON n.business_id=h.business_id AND n.attempt_id=h.attempt_id
+       WHERE h.business_id=? AND ${scope.text} ORDER BY h.at DESC,h.attempt_id,h.event LIMIT 40`,business,...scope.values)),
   ])
   return {
     notices,
+    waitlistHistory,
     settings: settings ? { ...settings, followupEnabled: Boolean(settings.followupEnabled) }
       : { upcomingTurnThreshold: 2, followupEnabled: false, followupDelayMinutes: 60, followupMessage: '' },
     templates,
@@ -244,7 +263,8 @@ export async function testEmailTemplateDelivery(
   }
 }
 
-export async function generateUpcomingTurnNotifications(store: Store, business: string, branchId?: string,commitScope:Query=query('1')) {
+export async function generateUpcomingTurnNotifications(store: Store, business: string, branchId?: string,
+  commitScope:Query=query('1'),laneId?:string) {
   const settings = await store.first<{ threshold: number }>(query(
     `SELECT upcoming_turn_threshold AS threshold FROM communication_settings WHERE business_id=?`, business))
   const threshold = settings?.threshold ?? 2
@@ -256,8 +276,9 @@ export async function generateUpcomingTurnNotifications(store: Store, business: 
        coalesce(p.early_minutes,10) AS earlyMinutes,coalesce(p.late_minutes,15) AS lateMinutes,
        coalesce(p.fairness_minutes,40) AS fairnessMinutes,coalesce(p.burst_limit,2) AS burstLimit
      FROM queue_lanes l LEFT JOIN queue_lane_policies p ON p.business_id=l.business_id AND p.lane_id=l.id
-     WHERE l.business_id=? AND l.status='open' AND (? IS NULL OR l.branch_id=?) LIMIT 16`,
-    business, branchId ?? null, branchId ?? null))
+     WHERE l.business_id=? AND l.status='open' AND (? IS NULL OR l.branch_id=?)
+       AND (? IS NULL OR l.id=?) ORDER BY l.id LIMIT 16`,
+    business, branchId ?? null, branchId ?? null,laneId??null,laneId??null))
   if (!lanes.length) return 0
   let queued = 0
   const now = Date.now()

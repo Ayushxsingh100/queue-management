@@ -1,6 +1,6 @@
 import { and, DB_NOW } from '../identity/authority'
 import { query, type Query, type Store } from '../persistence/d1/store'
-import { waitlistRank, waitlistSlotScope } from './booking'
+import { verifiedWaitlistVacancy, waitlistRank, waitlistSlotScope } from './booking'
 
 export const waitlistEntryEligible = `w.business_id=a.business_id AND w.branch_id=a.branch_id AND w.service_id=a.service_id
   AND w.created_at>${DB_NOW}-604800000 AND ${waitlistSlotScope}
@@ -12,8 +12,7 @@ export const waitlistEntryEligible = `w.business_id=a.business_id AND w.branch_i
 
 export const availableWaitlistVacancy = `a.status='cancelled' AND a.starts_at>${DB_NOW}+60000
   AND a.starts_at<${DB_NOW}+604800000
-  AND NOT EXISTS(SELECT 1 FROM booking_vacancy_generations v WHERE v.business_id=a.business_id AND v.appointment_id=a.id
-    AND v.generation=a.version AND v.state<>'available')
+  AND ${verifiedWaitlistVacancy}
   AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=a.business_id AND o.cancelled_id=a.id
     AND (o.accepted_id IS NOT NULL OR o.expires_at>${DB_NOW}))
   AND (SELECT count(*) FROM booking_waitlist_offer_attempts h WHERE h.business_id=a.business_id AND h.cancelled_id=a.id)<3`

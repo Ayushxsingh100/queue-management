@@ -1,4 +1,4 @@
-import { createBooking, waitlistRank, waitlistSlotScope } from './booking'
+import { createBooking, exactSlot, vacantWaitlistCapacity, waitlistRank, waitlistSlotScope } from './booking'
 import { operationalGuard } from './operational-permissions'
 import { id, integer, text } from './operations-input'
 import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
@@ -49,17 +49,18 @@ async function privateList(store:Store,waitlist:string,secret:string|undefined) 
   const row=await store.first<{business:string;branchId:string;serviceId:string;name:string;withdrawn:number}>(query(
     `SELECT w.business_id AS business,w.branch_id AS branchId,w.service_id AS serviceId,w.customer_name AS name,${withdrawn} AS withdrawn FROM booking_waitlist w`+
     " JOIN businesses b ON b.id=w.business_id AND b.status='active' JOIN business_profiles p ON p.business_id=b.id AND p.published=1"+
-    ' WHERE w.id=? AND w.guest_digest=? AND w.created_at>'+DB_NOW+'-604800000',waitlist,await digest(secret)))
+    ' WHERE w.id=? AND w.guest_digest=? AND w.created_at>'+DB_NOW+'-604800000'+
+    ' AND NOT EXISTS(SELECT 1 FROM restore_quarantine)',waitlist,await digest(secret)))
   if(!row)throw denied()
   return row
 }
 
 export async function privateOffers(store:Store,waitlist:string,secret:string|undefined) {
   const row=await privateList(store,waitlist,secret)
-  const scope=published(row.business)
+  const scope=and(published(row.business),query('NOT EXISTS(SELECT 1 FROM restore_quarantine)'))
   const service=await store.first<{questions:string}>(query(
     'SELECT questions FROM operation_services WHERE business_id=? AND id=? AND '+scope.text,row.business,row.serviceId,...scope.values))
-  return {withdrawn:Boolean(row.withdrawn),questions:JSON.parse(service?.questions ?? '[]') as string[],offers:await store.list(query(
+  const [offers, history]=await Promise.all([store.list(query(
     'SELECT o.cancelled_id AS id,o.starts_at AS start,o.expires_at AS expiresAt,o.accepted_id AS appointmentId,h.attempt_id AS attempt'+
     ' FROM booking_waitlist_offers o JOIN appointments a ON a.business_id=o.business_id AND a.id=o.cancelled_id'+
     ' JOIN booking_waitlist w ON w.business_id=o.business_id AND w.id=o.waitlist_id'+
@@ -67,13 +68,57 @@ export async function privateOffers(store:Store,waitlist:string,secret:string|un
     " AND h.generation=a.version AND h.waitlist_id=o.waitlist_id AND h.state='offered'"+
     ' WHERE o.business_id=? AND o.waitlist_id=? AND (o.accepted_id IS NOT NULL OR (h.attempt_id IS NOT NULL AND o.expires_at>'+DB_NOW+
     " AND a.status='cancelled' AND NOT "+withdrawn+' AND '+waitlistSlotScope+')) AND '+scope.text+
-    ' ORDER BY o.expires_at DESC LIMIT 8',row.business,waitlist,...scope.values))}
+    ' ORDER BY o.expires_at DESC LIMIT 8',row.business,waitlist,...scope.values)),
+  store.list<{event:string;at:number;attempt:string}>(query(
+    `SELECT h.event,h.at,h.attempt_id AS attempt FROM communication_waitlist_events h
+      WHERE h.business_id=? AND h.waitlist_id=? AND ${scope.text}
+      ORDER BY h.at DESC,h.attempt_id,h.event LIMIT 24`,row.business,waitlist,...scope.values))])
+  return {withdrawn:Boolean(row.withdrawn),questions:JSON.parse(service?.questions ?? '[]') as string[],offers,history}
+}
+
+export async function reconcileCancelledSlot(store:Store,business:string,session:Session,input:Record<string,unknown>) {
+  requireFresh(session)
+  const cancelled=id(input.cancelledId),reason=text(input.reason,160,true)
+  const scope=operationalGuard(session,business,'queue.configure',{branch:query('a.branch_id')},true)
+  const eligible=and(scope,published(business),query(`a.business_id=? AND a.id=? AND a.status='cancelled'
+    AND a.starts_at>${DB_NOW}+60000 AND a.starts_at<${DB_NOW}+604800000 AND ${vacantWaitlistCapacity}
+    AND NOT EXISTS(SELECT 1 FROM restore_quarantine)
+    AND NOT EXISTS(SELECT 1 FROM booking_vacancy_generations v WHERE v.business_id=a.business_id
+      AND v.appointment_id=a.id AND v.generation=a.version)
+    AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=a.business_id
+      AND o.cancelled_id=a.id AND o.accepted_id IS NOT NULL)`,business,cancelled))
+  const row=await store.first<{branch_id:string;service_id:string;staff_id:string;starts_at:number;version:number}>(query(
+    `SELECT a.branch_id,a.service_id,a.staff_id,a.starts_at,a.version FROM appointments a WHERE ${eligible.text}`,
+    ...eligible.values))
+  if(!row) throw denied()
+  const authority=query(`EXISTS(SELECT 1 FROM appointments a WHERE ${eligible.text} AND a.version=?)`,
+    ...eligible.values,row.version)
+  const {slot,gate}=await exactSlot(store,business,row.branch_id,row.service_id,row.staff_id,row.starts_at,authority)
+  const geometry=and(eligible,query('a.version=? AND a.occupied_from=? AND a.occupied_to=?',
+    row.version,slot.start-slot.before*60000,slot.end+slot.after*60000))
+  const ready=and(gate,query(`EXISTS(SELECT 1 FROM appointments a WHERE ${geometry.text})`,...geometry.values))
+  const receipt=crypto.randomUUID()
+  const committed=await guardedWrite(store,{type:'appointment.vacancy.reconciled',actor:session.userId,business},ready,approved=>[
+    query(`INSERT INTO booking_vacancy_reconciliations SELECT ?,?,?,?,?,?,${DB_NOW} WHERE ${approved.text}`,
+      receipt,business,cancelled,row.version,session.userId,reason,...approved.values),
+    query(`INSERT INTO appointment_workflow_events
+      SELECT id,business_id,appointment_id,generation,1,'initial','vacancy-reconciled',reconciled_at
+      FROM booking_vacancy_reconciliations WHERE id=? ON CONFLICT(business_id,appointment_id,revision) DO NOTHING`,receipt),
+    query(`INSERT INTO booking_vacancy_generations
+      SELECT a.business_id,a.id,a.version,a.branch_id,a.staff_id,a.starts_at,a.occupied_from,a.occupied_to,e.event_id,'available'
+      FROM booking_vacancy_reconciliations r JOIN appointments a ON a.business_id=r.business_id AND a.id=r.appointment_id
+      JOIN appointment_workflow_events e ON e.business_id=a.business_id AND e.appointment_id=a.id AND e.revision=r.generation
+      WHERE r.id=?`,receipt),
+  ])
+  if(!committed) throw conflict()
+  return {id:cancelled,generation:row.version}
 }
 
 export async function withdrawWaitlist(store:Store,waitlist:string,key:string|undefined) {
   if(!validSecret(key)) throw denied()
   const proof = await digest(key)
   const active = 'w.id=? AND w.guest_digest=? AND w.created_at>'+DB_NOW+'-604800000 AND '+
+    'NOT EXISTS(SELECT 1 FROM restore_quarantine) AND '+
     "EXISTS(SELECT 1 FROM businesses b WHERE b.id=w.business_id AND b.status='active')"
   const applied=await store.batch([query(`INSERT INTO booking_waitlist_withdrawals SELECT w.business_id,w.id,${DB_NOW}
     FROM booking_waitlist w WHERE ${active} ON CONFLICT DO NOTHING`,waitlist,proof)])
@@ -101,11 +146,20 @@ export async function acceptOffer(store:Store,waitlist:string,key:string|undefin
 
 export async function waitlistDesk(store:Store,business:string,session:Session,cancelled:string) {
   const scope=operationalGuard(session,business,'appointment.read',{branch:query('a.branch_id')})
+  const management=operationalGuard(session,business,'queue.configure',{branch:query('a.branch_id')},true)
   const rows=await store.list(query('SELECT w.id,w.customer_name AS name,w.created_at AS enrolledAt'+
     ' FROM appointments a JOIN booking_waitlist w ON w.business_id=a.business_id AND w.branch_id=a.branch_id AND w.service_id=a.service_id'+
     " WHERE a.business_id=? AND a.id=? AND a.status='cancelled' AND a.starts_at>"+DB_NOW+' AND w.created_at>'+DB_NOW+
     '-604800000 AND '+waitlistEntryEligible+' AND '+scope.text+' ORDER BY '+waitlistRank+' LIMIT 32',business,cancelled,...scope.values))
-  return {customers:rows}
+  const historical=await store.first(query(`SELECT 1 FROM appointments a WHERE a.business_id=? AND a.id=?
+    AND a.status='cancelled' AND a.starts_at>${DB_NOW}+60000 AND a.starts_at<${DB_NOW}+604800000
+    AND NOT EXISTS(SELECT 1 FROM restore_quarantine)
+    AND NOT EXISTS(SELECT 1 FROM booking_vacancy_generations v WHERE v.business_id=a.business_id
+      AND v.appointment_id=a.id AND v.generation=a.version)
+    AND NOT EXISTS(SELECT 1 FROM booking_waitlist_offers o WHERE o.business_id=a.business_id AND o.cancelled_id=a.id
+      AND o.accepted_id IS NOT NULL)
+    AND ${management.text}`,business,cancelled,...management.values))
+  return {customers:rows,canReconcile:Boolean(historical)}
 }
 
 export async function setWaitlistPriority(store:Store,business:string,session:Session,input:Record<string,unknown>) {

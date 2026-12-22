@@ -75,15 +75,16 @@ export async function finishAppointmentEventJob(store:Store,claim:EventJobClaim,
   return result[2]?.results.length===1
 }
 
-export async function runAppointmentEventTick(store:Store,limit:number,statementBudget=48) {
+export async function runAppointmentEventTick(store:Store,limit:number,statementBudget=48,bindingBudget=48) {
   if(!Number.isInteger(limit) || limit<1 || limit>5) throw new Rejected(400,'invalid_job_limit')
   let claimed=0
   let completed=0
-  const startingStatements=store.usage.statements
+  const starting={...store.usage}
   for(let index=0;index<limit;index++) {
     // Two claim statements, four completion statements and a possible
     // retry receipt fit within this remaining allocation.
-    if(store.usage.statements-startingStatements+7>statementBudget) break
+    if(store.usage.statements-starting.statements+7>statementBudget ||
+      store.usage.bindingCalls-starting.bindingCalls+4>bindingBudget) break
     const job=await claimAppointmentEventJob(store)
     if(!job) break
     claimed++

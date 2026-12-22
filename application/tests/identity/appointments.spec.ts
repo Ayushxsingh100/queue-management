@@ -203,11 +203,28 @@ test('published local booking reaches persisted guest management and an authoris
     expect(offer.status()).toBe(200)
     const waitPath='/guest/waitlist/'+wait.id
     expect((await get(otherCustomer.request,waitPath)).status()).toBe(404)
+    await page.setViewportSize({width:390,height:844})
+    await page.goto('/waitlist-pass/'+wait.id+'#key='+waitKey)
+    await expect(page.getByRole('button',{name:'Accept this appointment'})).toBeEnabled()
+    const history=page.getByText('Offer history',{exact:true})
+    await history.focus()
+    await page.keyboard.press('Enter')
+    await expect(page.getByText(/Offer posted/)).toBeVisible()
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true)
     const accepted=await Promise.all([customer.request,otherCustomer.request].map(request=>post(request,waitPath,
       {offerId:id,answers:['']},{'X-Booking-Key':waitKey,'Idempotency-Key':crypto.randomUUID()})))
     expect(accepted.map(item=>item.status()).sort()).toEqual([201,409])
     const confirmed=await body<{status:string}>(accepted.find(item=>item.status()===201)!,201)
     expect(confirmed.status).toBe('confirmed')
+    await page.getByRole('button',{name:'Check for offers'}).click()
+    await expect(page.getByRole('link',{name:'Manage accepted appointment'})).toBeVisible()
+    await expect(page.getByRole('button',{name:'Accept this appointment'})).toHaveCount(0)
+    await expect(page.getByText(/Offer accepted/)).toBeVisible()
+    const communications=await body<{waitlistHistory:{event:string;active:number;attempt:string}[]}>(
+      await get(owner.request,workspace+'/communications'))
+    const receipt=communications.waitlistHistory.find(item=>item.event==='accepted')
+    expect(receipt).toBeTruthy()
+    expect(communications.waitlistHistory.filter(item=>item.attempt===receipt?.attempt).map(item=>item.active)).toEqual([0,0,0])
   } finally {
     await Promise.all([owner.context.close(), customer.close(), otherCustomer.close()])
   }

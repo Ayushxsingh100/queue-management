@@ -36,11 +36,16 @@ type CommsSettings = {
   followupMessage: string
 }
 type TemplateItem = { channel: 'in-app' | 'email'; eventType: string; version: number; subject: string; body: string }
+export const waitlistEventLabels: Record<string, string> = {
+  created: 'Offer created', available: 'Offer posted', expired: 'Offer expired', withdrawn: 'Recipient withdrew',
+  revoked: 'Offer revoked', accepted: 'Offer accepted', forwarded: 'Offer forwarded',
+}
 type Desk = {
   notices: { event: string; state: string; dueAt: number; attempts: number }[]
   settings?: CommsSettings
   templates?: TemplateItem[]
   approvedEvents?: string[]
+  waitlistHistory?: { event: string; at: number; source: string; publishedAt: number | null; closedAt: number | null; active: number }[]
 }
 const date = (value: number) => new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' }).format(value)
 
@@ -216,6 +221,19 @@ export function CommunicationsDesk({ business }: { business: string }) {
           </ul>
         )}
       </section>
+
+      {data?.waitlistHistory && data.waitlistHistory.length > 0 && (
+        <section className="panel" aria-labelledby="waitlist-communications-heading">
+          <h3 id="waitlist-communications-heading" className="phase-section-heading">Waitlist notification history</h3>
+          <ul className="queue-events">
+            {data.waitlistHistory.map(({ event, at, source }, index) => (
+              <li key={event + ':' + at + ':' + index}>
+                {waitlistEventLabels[event] ?? event} · {date(at)}{source === 'upgrade' && ' · imported status'}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {data?.settings && (
         <section className="panel" aria-labelledby="comms-settings-heading">

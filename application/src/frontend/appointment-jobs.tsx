@@ -4,11 +4,13 @@ import { call,describeError,write } from './identity-client'
 
 interface Policy {noShow:number;waitlist:number;reminder24?:number;reminder2?:number;eventInbox?:number}
 interface RunRecord {id:string;state:string;reason?:string;attempts:number;dueAt:number;replayOf?:string}
+interface RecurringRun {capability:string;operation:string;cycle:number;attempts:number;state:string;replayOf:number|null;replayable:number}
 export function AppointmentJobs({path}:{path:string}) {
   const [policy,setPolicy]=useState<Policy>()
   const [feedback,setFeedback]=useState('')
   const [busy,setBusy]=useState(false)
   const [runs,setRuns]=useState<RunRecord[]>()
+  const [recurring,setRecurring]=useState<RecurringRun[]>()
   const [historyOpen,setHistoryOpen]=useState(false)
   const [loadingHistory,setLoadingHistory]=useState(false)
   useEffect(()=>{
@@ -30,14 +32,18 @@ export function AppointmentJobs({path}:{path:string}) {
   }
   async function history() {
     setHistoryOpen(true);setLoadingHistory(true)
-    try {setRuns(await call<RunRecord[]>(path+'/history'))}
+    try {
+      const [events,cycles]=await Promise.all([call<RunRecord[]>(path+'/history'),call<RecurringRun[]>(path+'/recurring')])
+      setRuns(events);setRecurring(cycles)
+    }
     catch(error){setFeedback(describeError(error))}
     finally{setLoadingHistory(false)}
   }
-  async function replay(jobId:string) {
+  async function replay(jobId:string | RecurringRun) {
     setBusy(true);setFeedback('')
     try {
-      await write(path+'/history/replay',{jobId})
+      if(typeof jobId==='string') await write(path+'/history/replay',{jobId})
+      else await write(path+'/recurring/replay',{capability:jobId.capability,cycle:jobId.cycle})
       setFeedback('Linked replay queued.')
       await history()
     } catch(error){setFeedback(describeError(error))}
@@ -74,12 +80,19 @@ export function AppointmentJobs({path}:{path:string}) {
     {policy && <div className="mt-3">
       <Button type="button" disabled={loadingHistory} onClick={()=>void history()}>{historyOpen?'Refresh execution history':'Execution history'}</Button>
       {loadingHistory && <p role="status">Loading execution history…</p>}
-      {historyOpen && runs?.length===0 && <p className="muted">No completed or failed runs yet.</p>}
+      {historyOpen && runs?.length===0 && recurring?.length===0 && <p className="muted">No completed or failed runs yet.</p>}
       {historyOpen && runs && runs.length>0 && <ul className="queue-events">
         {runs.map(run=><li key={run.id}>
           {run.state.replaceAll('_',' ')} · {run.attempts} attempts{run.reason ? ' · '+run.reason.replaceAll('_',' ') : ''}
           {run.replayOf && ' · Linked replay'}
           {run.state==='dead_letter' && <Button type="button" disabled={busy} onClick={()=>void replay(run.id)}>Queue replay</Button>}
+        </li>)}
+      </ul>}
+      {historyOpen && recurring && recurring.length>0 && <ul className="queue-events" aria-label="Recurring job history">
+        {recurring.map(run=><li key={run.capability+':'+run.cycle}>
+          {run.operation.replaceAll('-',' ')} · {run.state.replaceAll('_',' ')} · {run.attempts} attempts
+          {run.replayOf!==null && ' · Linked replay'}
+          {run.replayable===1 && <Button type="button" disabled={busy} onClick={()=>void replay(run)}>Queue recurring job replay</Button>}
         </li>)}
       </ul>}
     </div>}

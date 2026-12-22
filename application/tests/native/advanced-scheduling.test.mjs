@@ -37,6 +37,37 @@ function setup(db) {
 function rules(db) {
   db.exec("INSERT INTO scheduling_requirements VALUES('alpha','east','service','chair'),('alpha','east','service','scanner'),('alpha','west','service','scanner')")
 }
+
+test('v48, v49 and v50 unknown vacancy history only permits a new recorded cancellation',async t=>{
+  const historicalStart=begin+120*60000
+  for(const version of [48,49,50]) await t.test('upgrade from v'+version,child=>{
+    const {db}=database(child,version)
+    setup(db);rules(db)
+    const cancel=(id)=>{
+      db.prepare("UPDATE appointments SET status='cancelled',version=2 WHERE id=?").run(id)
+      db.prepare("INSERT INTO appointment_events VALUES('alpha',?,2,'cancelled',NULL,?)").run(id,Date.now())
+    }
+    db.prepare(booking).get(...values('ambiguous','east','a',120))
+    cancel('ambiguous')
+    db.prepare(booking).get(...values('competing','west','c',120))
+    cancel('competing')
+    db.prepare(booking).get(...values('legacy-winner','east','a',120))
+    db.exec(`INSERT INTO booking_waitlist VALUES('alpha','legacy-wait','east','service',printf('%043d',1),'Synthetic',0);
+      INSERT INTO booking_waitlist_offers VALUES('alpha','ambiguous','legacy-wait',${historicalStart},${Date.now()+600000},NULL);
+      UPDATE booking_waitlist_offers SET accepted_id='legacy-winner' WHERE cancelled_id='ambiguous';`)
+    for(const name of readdirSync(migrations).filter(file=>Number(file.slice(0,4))>version).sort()) {
+      db.exec(readFileSync(new URL(name,migrations),'utf8'))
+    }
+    assert.equal(db.prepare("SELECT count(*) AS n FROM booking_vacancy_generations WHERE appointment_id='ambiguous'").get().n,0)
+    assert.equal(db.prepare("SELECT state FROM booking_waitlist_offer_receipts WHERE cancelled_id='ambiguous'").get().state,'accepted')
+    assert.equal(db.prepare("SELECT accepted_id FROM booking_waitlist_offers WHERE cancelled_id='ambiguous'").get().accepted_id,'legacy-winner')
+    cancel('legacy-winner')
+    assert.equal(db.prepare("SELECT state FROM booking_vacancy_generations WHERE appointment_id='legacy-winner'").get().state,'available')
+    db.exec("INSERT INTO appointment_job_policy VALUES('alpha','east',0,1)")
+    assert.equal(db.prepare("SELECT count(*) AS n FROM booking_vacancy_generations WHERE appointment_id='ambiguous'").get().n,0)
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+  })
+})
 async function independent(file, operations) {
   const workers=operations.map(operation=>{
     const child=fork(new URL('./connection-worker.mjs',import.meta.url),[file],{silent:true})
@@ -162,7 +193,7 @@ test('independent move and booking serialize replacement ownership across branch
   assert.equal(db.prepare("SELECT replacement_id FROM scheduling_resource_replacements WHERE appointment_id='moving'").get().replacement_id,'spare')
 })
 
-test('Populated v48 backup and quarantined v50 restore retain the scheduling claims',t=>{
+test('Populated v48 backup and quarantined v52 restore retain the scheduling claims',t=>{
   const {db,file}=database(t)
   setup(db);rules(db)
   db.prepare(booking).get(...values('preserved','east','a'))
@@ -172,8 +203,8 @@ test('Populated v48 backup and quarantined v50 restore retain the scheduling cla
   assert.equal(result.status,0,result.stderr)
   const manifest=JSON.parse(readFileSync(record,'utf8'))
   assert.equal(manifest.sourceVersion,48)
-  assert.equal(manifest.targetVersion,50)
-  assert.equal(manifest.appliedMigrations,2)
+  assert.equal(manifest.targetVersion,52)
+  assert.equal(manifest.appliedMigrations,4)
   assert.equal(manifest.quarantined,true)
   const copy=new DatabaseSync(restored)
   try {

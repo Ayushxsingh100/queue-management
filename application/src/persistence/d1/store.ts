@@ -6,7 +6,7 @@ export function query(text: string, ...values: Value[]): Query {
 }
 
 export class Store {
-  readonly usage = { statements: 0, rowsRead: 0, rowsWritten: 0, metadataStatements: 0 }
+  readonly usage = { statements: 0, bindingCalls: 0, rowsRead: 0, rowsWritten: 0, metadataStatements: 0 }
 
   constructor(private readonly db: D1Database) {}
 
@@ -16,7 +16,6 @@ export class Store {
 
   private record(results: readonly D1Result<unknown>[]): void {
     for (const result of results) {
-      this.usage.statements++
       if (typeof result.meta.rows_read === 'number' && typeof result.meta.rows_written === 'number') {
         this.usage.rowsRead += result.meta.rows_read
         this.usage.rowsWritten += result.meta.rows_written
@@ -26,6 +25,8 @@ export class Store {
   }
 
   async list<T>(statement: Query): Promise<T[]> {
+    this.usage.statements++
+    this.usage.bindingCalls++
     const result = await this.prepare(statement).all<T>()
     this.record([result])
     return result.results
@@ -36,6 +37,8 @@ export class Store {
   }
 
   async batch(statements: readonly Query[]): Promise<readonly D1Result<unknown>[]> {
+    this.usage.statements+=statements.length
+    this.usage.bindingCalls++
     const result = await this.db.batch(statements.map(statement => this.prepare(statement)))
     this.record(result)
     return result

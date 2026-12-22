@@ -151,6 +151,8 @@ test('bounded appointment jobs use branch opt-in, grace and private offers', asy
         insert.bind(businessId,'unmatched-'+index,unmatched.id,staff.id,early,early+1800000,early,early+1800000),
         db.prepare("UPDATE appointments SET status='cancelled',version=version+1 WHERE business_id=? AND id=?")
           .bind(businessId,'unmatched-'+index),
+        db.prepare("INSERT INTO appointment_events SELECT business_id,id,version,status,NULL,CAST(unixepoch('subsec')*1000 AS INTEGER)"
+          +" FROM appointments WHERE business_id=? AND id=?").bind(businessId,'unmatched-'+index),
       ])
     }
     const late=await makeBooking(7200000)

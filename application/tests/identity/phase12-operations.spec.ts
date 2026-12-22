@@ -146,7 +146,7 @@ test('bounded appointment jobs use branch opt-in, grace and private offers', asy
     const insert=db.prepare(`INSERT INTO appointments VALUES(?,?,'main',?,?,?,?,?,?,'2026-12-14',
       'confirmed','Synthetic early visitor','','','{}',printf('%043d',0),0,1)`)
     for(let index=0;index<13;index++) {
-      const early=start-7_200_000+index*60_000
+      const early=start-8*3_600_000+index*35*60_000
       await db.batch([
         insert.bind(businessId,'unmatched-'+index,unmatched.id,staff.id,early,early+1800000,early,early+1800000),
         db.prepare("UPDATE appointments SET status='cancelled',version=version+1 WHERE business_id=? AND id=?")

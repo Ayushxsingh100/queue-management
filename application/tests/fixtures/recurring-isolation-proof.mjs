@@ -258,7 +258,7 @@ export async function proveRecurringIsolation(app,db,apply,report=()=>undefined)
   const deliveries=await read(`SELECT count(CASE WHEN state='recorded' THEN 1 END) AS recorded,
     count(CASE WHEN state='suppressed' THEN 1 END) AS suppressed,max(attempts) AS attempts
     FROM communication_outbox WHERE event='queue_delayed'`)
-  assert.deepEqual(deliveries,{recorded:74,suppressed:1,attempts:1})
+  assert.deepEqual({...deliveries},{recorded:74,suppressed:1,attempts:1})
   report({case:'consent withdrawn after native delay fanout',...deliveries})
   const budgetTest=store()
   const limited=budgetTest.bounded({statements:1,bindingCalls:1})

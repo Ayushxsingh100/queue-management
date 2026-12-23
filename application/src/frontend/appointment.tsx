@@ -1121,6 +1121,18 @@ function RescheduleForm({ appointment, busy, save, close }: {
   )
 }
 
+const guestReviewCopy={
+  en:{cancelTitle:'Review cancellation',moveTitle:'Review new appointment time',cancel:'Confirm cancellation',
+    move:'Confirm reschedule',back:'Back',cancelled:'Cancellation confirmed.',moved:'New appointment time confirmed.',
+    changed:'The reviewed change expired or is no longer available.',denied:'This appointment is unavailable.'},
+  hi:{cancelTitle:'रद्द करने की समीक्षा',moveTitle:'नए समय की समीक्षा',cancel:'रद्द करने की पुष्टि करें',
+    move:'नए समय की पुष्टि करें',back:'वापस',cancelled:'अपॉइंटमेंट रद्द कर दी गई।',moved:'नए समय की पुष्टि हो गई।',
+    changed:'इस बदलाव की समय सीमा समाप्त हो गई है या यह अब उपलब्ध नहीं है।',denied:'यह अपॉइंटमेंट उपलब्ध नहीं है।'},
+  hinglish:{cancelTitle:'Cancellation check karein',moveTitle:'Naya time check karein',cancel:'Cancellation confirm karein',
+    move:'Naya time confirm karein',back:'Wapas',cancelled:'Appointment cancel ho gayi.',moved:'Naya time confirm ho gaya hai.',
+    changed:'Reviewed change expire ho gaya hai ya ab available nahi hai.',denied:'Yeh appointment available nahi hai.'},
+}
+
 export function GuestAppointment({ id }: { id: string }) {
   const [key, setKey] = useState(() => new URLSearchParams(location.hash.slice(1)).get('key') ?? '')
   const [detail, setDetail] = useState<Appointment>()
@@ -1129,8 +1141,13 @@ export function GuestAppointment({ id }: { id: string }) {
   const [confirm, setConfirm] = useState<'cancel' | 'reschedule'>()
   const [assistantReview,setAssistantReview]=useState<{operation:'cancel'|'reschedule';revision:number;action:string;start?:number}>()
   const [receipt,setReceipt]=useState('')
-  const assistantIntent= new URLSearchParams(location.search).get('assistant')
+  const query=new URLSearchParams(location.search)
+  const assistantIntent=query.get('assistant')
+  const language=query.get('lang')
+  const reviewCopy=language==='hi'||language==='hinglish'?guestReviewCopy[language]:guestReviewCopy.en
   const fromAssistant=assistantIntent==='cancel' || assistantIntent==='reschedule'
+  const reviewError=(error:unknown)=>error instanceof ApiFailure && error.status===409?reviewCopy.changed:
+    error instanceof ApiFailure && [401,403,404,410].includes(error.status)?reviewCopy.denied:bookingError(error)
   const path = '/guest/appointments/' + encodeURIComponent(id)
   const checkInKey = useRef<string | undefined>(undefined)
 
@@ -1162,9 +1179,14 @@ export function GuestAppointment({ id }: { id: string }) {
           if(!controller.signal.aborted) setAssistantReview({...review,action})
         }
       })
-      .catch((error: unknown) => { if (!controller.signal.aborted) setFeedback(bookingError(error)) })
+      .catch((error: unknown) => {
+        if(controller.signal.aborted) return
+        if(fromAssistant && error instanceof ApiFailure && error.status===409) setFeedback(reviewCopy.changed)
+        else if(fromAssistant && error instanceof ApiFailure && [401,403,404,410].includes(error.status)) setFeedback(reviewCopy.denied)
+        else setFeedback(bookingError(error))
+      })
     return () => controller.abort()
-  }, [key, path, fromAssistant, assistantIntent])
+  }, [key, path, fromAssistant, assistantIntent,reviewCopy])
 
   async function prepareAssistantReview(operation:'cancel'|'reschedule',start?:number) {
     if(detail?.version===undefined || busy) return
@@ -1173,7 +1195,7 @@ export function GuestAppointment({ id }: { id: string }) {
       const review={operation,revision:detail.version,start}
       const {action}=await write<{action:string}>(path+'/assistant/review',review,'POST',{'X-Booking-Key':key})
       setAssistantReview({...review,action})
-    } catch(error) {setFeedback(bookingError(error))}
+    } catch(error) {setFeedback(reviewError(error))}
     finally {setBusy(false)}
   }
 
@@ -1184,10 +1206,10 @@ export function GuestAppointment({ id }: { id: string }) {
     try {
       await write(path+'/assistant/confirm',assistantReview,'POST',headers)
       setAssistantReview(undefined);setConfirm(undefined)
-      setReceipt(assistantReview.operation==='cancel'?'Cancellation confirmed.':'New appointment time confirmed.')
+      setReceipt(assistantReview.operation==='cancel'?reviewCopy.cancelled:reviewCopy.moved)
       setDetail(await call<Appointment>(path,{headers}))
     } catch(error) {
-      setFeedback(bookingError(error))
+      setFeedback(reviewError(error))
       if(error instanceof ApiFailure && error.status<500) setAssistantReview(undefined)
     } finally {setBusy(false)}
   }
@@ -1294,13 +1316,13 @@ export function GuestAppointment({ id }: { id: string }) {
         )}
       </div>
       {detail && assistantReview && <ConfirmDialog open onOpenChange={open=>{if(!open && !busy)setAssistantReview(undefined)}}
-        title={assistantReview.operation==='cancel'?'Review cancellation':'Review new appointment time'}
+        title={assistantReview.operation==='cancel'?reviewCopy.cancelTitle:reviewCopy.moveTitle}
         description={[detail.serviceName,detail.branchName,
           formattedDate(detail.start,detail.timeZone),'→',
-          assistantReview.start===undefined?'Cancel appointment':formattedDate(assistantReview.start,detail.timeZone),
+          assistantReview.start===undefined?reviewCopy.cancel:formattedDate(assistantReview.start,detail.timeZone),
         ].filter(Boolean).join(' · ')}
-        confirmLabel={assistantReview.operation==='cancel'?'Confirm cancellation':'Confirm reschedule'}
-        cancelLabel="Back" tone={assistantReview.operation==='cancel'?'danger':'primary'} busy={busy} onConfirm={commitAssistantReview} />}
+        confirmLabel={assistantReview.operation==='cancel'?reviewCopy.cancel:reviewCopy.move}
+        cancelLabel={reviewCopy.back} tone={assistantReview.operation==='cancel'?'danger':'primary'} busy={busy} onConfirm={commitAssistantReview} />}
       {detail?.status === 'confirmed' && key && <AppointmentCheckInQr privateLink={guestHref(id, key)} />}
       {detail && key && <VisitNotifications path={path + '/communications'} secret={key} header="X-Booking-Key" />}
       {detail && key && <VisitDocuments key={id} path={path+'/documents'} secret={key} />}

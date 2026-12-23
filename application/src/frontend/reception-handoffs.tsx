@@ -39,7 +39,13 @@ export function GuestHandoff({path,secret}:{path:string;secret:string}) {
 }
 
 type Handoff={requestId:string;cursor:number;visitId:string;reason:string;revision:number;state:string}
-type ConversationHandoff={id:string;cursor:number;revision:number;state:string}
+type ConversationHandoff={id:string;cursor:number;revision:number;state:string;intent?:string;requestedDate?:string}
+const intentLabels:Record<string,string>={
+  booking:'Book an appointment',cancel:'Cancel an appointment',reschedule:'Reschedule an appointment',
+  availability:'Check available times',visit:'View an appointment',waitlist:'Join the waitlist',
+  queue:'Check queue status',family:'Family appointment help',reception:'Reception help',
+  price:'Service price',hours:'Opening hours',branch:'Branch information',recommend:'Find a service',policy:'Booking policy',
+}
 export function ReceptionInbox({business,branches}:{business:string;branches:{id:string;name:string}[]}) {
   const [branch,setBranch]=useState('')
   const [rows,setRows]=useState<Handoff[]>()
@@ -81,6 +87,7 @@ export function ReceptionInbox({business,branches}:{business:string;branches:{id
         onClick={()=>void refresh(undefined,rows.at(-1)?.cursor)}>Load older requests</Button>}
       {conversations?.map(row=><div key={row.id} className="booking-notice">
         <p>Pre-booking assistance · {row.state}</p>
+        {row.intent && <p>{intentLabels[row.intent]}{row.requestedDate ? ' · '+row.requestedDate : ''}</p>}
         {row.state==='pending' && <Button disabled={busy} onClick={()=>void conversationAction(row,'acknowledged')}>Acknowledge assistance</Button>}
         {row.state==='acknowledged' && <Button disabled={busy} onClick={()=>void conversationAction(row,'resolved')}>Resolve assistance</Button>}
       </div>)}

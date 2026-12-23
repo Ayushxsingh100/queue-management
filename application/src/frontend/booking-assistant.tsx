@@ -246,7 +246,9 @@ export function BookingAssistant({ branches, services, staff, zone, submit, busy
             <Button disabled={dialogueBusy} onClick={()=>void conversation('renew')}>{copy.renew}</Button>
             {saved && draft?.state!=='committed' && <Button disabled={dialogueBusy} onClick={()=>void conversation('close')}>{copy.close}</Button>}
           </div>
-          {saved && <label><input type="checkbox" checked={consent} onChange={event=>setConsent(event.target.checked)} /> {prompts[locale].consent}</label>}
+          {saved && <label><input type="checkbox" checked={consent} onChange={event=>setConsent(event.target.checked)} /> {prompts[locale].consent}
+            {(draft?.selection.intent || draft?.selection.date) && <span> ({[draft.selection.intent,draft.selection.date].filter(Boolean).join(' · ')})</span>}
+          </label>}
           {saved && (draft?.handoff && ['pending','acknowledged'].includes(draft.handoff.state)
             ? <Button disabled={dialogueBusy} onClick={()=>void conversation('withdraw-handoff')}>Withdraw reception request</Button>
             : <Button disabled={dialogueBusy||!consent} onClick={()=>void conversation('handoff')}>{prompts[locale].assist}</Button>)}

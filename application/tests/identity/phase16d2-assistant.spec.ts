@@ -35,8 +35,12 @@ test('saved multilingual turns bind booking review and finish native visit actio
     const turn=async(revision:number,message:string)=>body<Draft>(await post(guest.request,draftPath,{operation:'message',revision,message},proof))
     const cancel=await turn(created.revision,'मेरी अपॉइंटमेंट रद्द कर दो।')
     expect(cancel.selection.intent).toBe('cancel')
+    const handoff=await body<{handoff:{id:string}}>(await post(guest.request,draftPath,
+      {operation:'handoff',revision:cancel.revision,consent:true},proof))
     const move=await turn(cancel.revision,'Meri appointment Friday ko shift kar do.')
     expect(move.selection.intent).toBe('reschedule')
+    const inbox=await body<{id:string;intent:string}[]>(await get(owner.request,workspace+'/conversation-handoffs/main'))
+    expect(inbox.find(row=>row.id===handoff.handoff.id)?.intent).toBe('cancel')
     const startOfSearch=Math.ceil(Date.now()/86400000)*86400000+86400000
     const {slots}=await body<{slots:{start:number}[]}>(await get(owner.request,workspace+'/booking/slots?'+
       new URLSearchParams({branchId:'main',serviceId,staffId,from:String(startOfSearch),to:String(startOfSearch+86400000)})))

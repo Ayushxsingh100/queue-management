@@ -3,7 +3,7 @@ import { digest, randomSecret, Rejected, validSecret } from '../identity/protoco
 import { query, type Store } from '../persistence/d1/store'
 import { businessDate, interpretConversation, matchBookingNames, normaliseMessage, parseBookingRequest } from '../domain/booking-assistant'
 import { catalog, createBooking, exactSlot, guestScope } from './booking'
-import { familyCustomerBookingScope } from './customer-family-authority'
+import { activeCustomerGrant, familyCustomerBookingScope } from './customer-family-authority'
 import { id, integer, invalid, items, nullableId, object, text } from './operations-input'
 import { operationalGuard } from './operational-permissions'
 
@@ -139,14 +139,21 @@ export async function assistantConversation(store:Store,business:string,key:stri
   }
   if(input.operation==='handoff') {
     if(input.consent!==true) return invalid()
-    const result=await store.first(query(`INSERT INTO assistant_conversation_handoffs
+    const handoffId=crypto.randomUUID()
+    const [result]=await store.batch([query(`INSERT INTO assistant_conversation_handoffs
       SELECT d.business_id,d.branch_id,?,d.id,'pending',1,${DB_NOW},min(d.expires_at,${DB_NOW}+1800000)
       FROM assistant_conversation_drafts d WHERE ${guarded.text}
       AND NOT EXISTS(SELECT 1 FROM assistant_conversation_handoffs h WHERE h.business_id=d.business_id
         AND h.conversation_id=d.id AND h.state IN ('pending','acknowledged') AND h.expires_at>${DB_NOW})
       AND (SELECT count(*) FROM assistant_conversation_handoffs h WHERE h.business_id=d.business_id AND h.conversation_id=d.id)<8
-      RETURNING id`,crypto.randomUUID(),...guarded.values))
-    if(!result) throw conflict()
+      `,handoffId,...guarded.values),
+    query(`INSERT INTO assistant_conversation_handoff_summaries
+      SELECT h.business_id,h.id,json_extract(d.structured,'$.intent'),json_extract(d.structured,'$.date'),
+        json_extract(d.structured,'$.grantId')
+      FROM assistant_conversation_handoffs h JOIN assistant_conversation_drafts d
+        ON d.business_id=h.business_id AND d.id=h.conversation_id
+      WHERE h.business_id=? AND h.id=? AND changes()=1`,business,handoffId)])
+    if(result?.meta.changes!==1) throw conflict()
     return assistantConversation(store,business,key,session,{},conversation)
   }
   if(input.operation==='withdraw-handoff') {
@@ -193,8 +200,13 @@ export async function conversationHandoffInbox(store:Store,business:string,branc
   const scope=and(operationalGuard(session,business,'appointment.confirm',{branch:query('?',branch)},true),query(live),
     query('h.business_id=? AND h.branch_id=?',business,branch))
   const source=`FROM assistant_conversation_handoffs h JOIN assistant_conversation_drafts d
-    ON d.business_id=h.business_id AND d.id=h.conversation_id AND d.branch_id=h.branch_id`
+    ON d.business_id=h.business_id AND d.id=h.conversation_id AND d.branch_id=h.branch_id
+    LEFT JOIN assistant_conversation_handoff_summaries summary ON summary.business_id=h.business_id AND summary.handoff_id=h.id`
   const current=`d.expires_at>${DB_NOW} AND h.expires_at>${DB_NOW} AND d.state<>'cancelled'
+    AND (summary.grant_id IS NULL OR EXISTS(SELECT 1 FROM customer_family_grants g
+      JOIN crm_customers c ON c.business_id=g.business_id AND c.id=g.beneficiary_id
+      WHERE g.business_id=h.business_id AND g.id=summary.grant_id AND g.branch_id=h.branch_id AND g.actor_id=d.actor_id
+      AND ${activeCustomerGrant}))
     AND (d.actor_id IS NULL OR EXISTS(SELECT 1 FROM users u JOIN sessions s ON s.user_id=u.id
       WHERE u.id=d.actor_id AND u.status='active' AND s.public_id=d.session_id AND s.revoked_at IS NULL
       AND s.idle_until>${DB_NOW} AND s.expires_at>${DB_NOW}))`
@@ -210,6 +222,8 @@ export async function conversationHandoffInbox(store:Store,business:string,branc
         WHERE business_id=? AND branch_id=? AND id=? AND ${gate.text}`,state,business,branch,request,...gate.values)])) throw conflict()
   }
   return store.list(query(`SELECT h.id,h.revision,h.rowid AS cursor,CASE WHEN h.state IN ('pending','acknowledged')
-    AND NOT (${current}) THEN 'expired' ELSE h.state END AS state,h.expires_at AS expiresAt ${source}
+    AND NOT (${current}) THEN 'expired' ELSE h.state END AS state,h.expires_at AS expiresAt,
+    CASE WHEN h.state IN ('pending','acknowledged') AND ${current} THEN summary.intent END AS intent,
+    CASE WHEN h.state IN ('pending','acknowledged') AND ${current} THEN summary.requested_date END AS requestedDate ${source}
     WHERE ${scope.text} AND h.rowid<? ORDER BY h.rowid DESC LIMIT 32`,...scope.values,before))
 }

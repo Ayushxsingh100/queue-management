@@ -3,6 +3,7 @@ import { Rejected } from '../identity/protocol'
 import { query, type Store } from '../persistence/d1/store'
 import { flag, integer } from './operations-input'
 import { operationalGuard } from './operational-permissions'
+import { branchBound, contactKey } from './customer-merge'
 
 export async function retentionPreview(store:Store,business:string,branch:string,session:Session,input?:Record<string,unknown>) {
   const scope=and(query('NOT EXISTS(SELECT 1 FROM restore_quarantine)'),
@@ -53,12 +54,12 @@ export async function retentionPreview(store:Store,business:string,branch:string
       WHERE i.business_id=? AND a.branch_id=? AND i.expires_at<=?`,[...key,policy.cutoff]),
     bounded(`assistant_reception_requests WHERE business_id=? AND branch_id=? AND state IN ('pending','acknowledged') AND expires_at<=${DB_NOW}`),
     bounded(`assistant_conversation_handoffs WHERE business_id=? AND branch_id=? AND state IN ('pending','acknowledged') AND expires_at<=${DB_NOW}`),
-    bounded(`crm_customers c WHERE c.business_id=? AND c.archived=0 AND length(trim(c.contact))>=7
-      AND EXISTS(SELECT 1 FROM crm_visit_links l JOIN crm_operational_visits v USING(business_id,kind,visit_id)
-        WHERE l.business_id=c.business_id AND l.customer_id=c.id AND v.branch_id=?)
+    bounded(`crm_customers c WHERE c.business_id=? AND c.archived=0 AND length(${contactKey('c.contact')})>=7
+      AND ${branchBound('c')}
       AND EXISTS(SELECT 1 FROM crm_customers other WHERE other.business_id=c.business_id AND other.id>c.id
-        AND other.contact=c.contact AND other.archived=0 AND NOT EXISTS(SELECT 1 FROM crm_active_merges m
-          WHERE m.business_id=c.business_id AND m.source_id IN(c.id,other.id)))`),
+        AND ${contactKey('other.contact')}=${contactKey('c.contact')} AND other.archived=0 AND ${branchBound('other')}
+        AND NOT EXISTS(SELECT 1 FROM crm_active_merges m WHERE m.business_id=c.business_id AND m.source_id IN(c.id,other.id)))`,
+    [business,branch,branch,branch,branch]),
   ])
   return {days:policy.days,held:Boolean(policy.held),expiredCount:visitReviews?.n??0,eligibleCount:policy.held?0:(visitReviews?.n??0),
     limit:16,bookingReviews:bookingReviews?.n??0,expiredIntents:intents?.n??0,

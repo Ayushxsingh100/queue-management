@@ -5,8 +5,8 @@ import { id, integer, invalid } from './operations-input'
 import { workspaceGuard } from './profile'
 import { operationalGuard } from './operational-permissions'
 
-const contactKey=(column:string)=>`lower(replace(replace(replace(replace(replace(trim(${column}),' ',''),'-',''),'(',''),')',''),'+',''))`
-const branchBound=(customer:string)=>`EXISTS(SELECT 1 FROM crm_visit_links l JOIN crm_operational_visits v
+export const contactKey=(column:string)=>`lower(replace(replace(replace(replace(replace(trim(${column}),' ',''),'-',''),'(',''),')',''),'+',''))`
+export const branchBound=(customer:string)=>`EXISTS(SELECT 1 FROM crm_visit_links l JOIN crm_operational_visits v
   USING(business_id,kind,visit_id) WHERE l.business_id=${customer}.business_id AND l.customer_id=${customer}.id
   AND v.branch_id=?) AND NOT EXISTS(SELECT 1 FROM crm_visit_links l JOIN crm_operational_visits v
   USING(business_id,kind,visit_id) WHERE l.business_id=${customer}.business_id AND l.customer_id=${customer}.id AND v.branch_id<>?)`

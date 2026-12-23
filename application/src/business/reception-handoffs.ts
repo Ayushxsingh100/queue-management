@@ -20,11 +20,13 @@ export async function guestHandoff(store:Store,visit:string,key:string|undefined
   const principal=verified?.requesterDigest??null
   if(input) {
     if(input.operation==='revoke') {
+      const request=input.requestId===undefined?null:id(input.requestId)
       const changed=await store.first(query(`UPDATE assistant_reception_requests AS h SET state='revoked',revision=revision+1
         WHERE EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=h.business_id AND a.id=h.appointment_id
           AND a.branch_id=h.branch_id AND ${active} AND ${guest.text})
-        AND h.requester_digest IS ? AND (? IS NULL OR h.id=?) RETURNING revision`,...guest.values,principal,
-      input.requestId===undefined?null:id(input.requestId),input.requestId===undefined?null:id(input.requestId)))
+        AND h.requester_digest IS ? AND (h.id=? OR (? IS NULL AND NOT EXISTS(SELECT 1 FROM assistant_reception_requests previous
+          WHERE previous.business_id=h.business_id AND previous.appointment_id=h.appointment_id AND previous.id<>h.id)))
+        RETURNING revision`,...guest.values,principal,request,request))
       if(!changed) throw conflict()
     } else {
       const reason=input.reason

@@ -30,7 +30,7 @@ export async function familyCustomerInvitations(store:Store,business:string,bran
         WHERE x.business_id=? AND x.branch_id=? AND x.actor_id=u.id
           AND x.state IN ('invited','active') AND x.expires_at>${DB_NOW})<8`,login,...key)
     if(!await guardedWrite(store,{type:guardian?'family.customer.guardian-verified':'family.customer.invited',
-      actor:session.userId,business,subject:grant},
+      actor:session.userId,business,eventId:grant},
       and(scope,eligible,query(`EXISTS(${account.text})`,...account.values)),gate=>[
         query(`INSERT INTO customer_family_grants SELECT ?,?,?,r.id,?,?,?,?,?,'invited',${DB_NOW}+?,${DB_NOW}
           FROM (${account.text}) r WHERE ${gate.text}`,business,grant,branch,beneficiary,session.userId,proof,
@@ -42,7 +42,7 @@ export async function familyCustomerInvitations(store:Store,business:string,bran
     if(input.operation!=='revoke') return invalid()
     requireFresh(session)
     const grant=id(input.id)
-    if(!await guardedWrite(store,{type:'family.customer.revoked',actor:session.userId,business,subject:grant},
+    if(!await guardedWrite(store,{type:'family.customer.revoked',actor:session.userId,business},
       and(scope,query(`EXISTS(SELECT 1 FROM customer_family_grants WHERE business_id=? AND branch_id=? AND id=?
         AND state IN ('invited','active'))`,...key,grant)),gate=>[
         query(`UPDATE customer_family_grants SET state='revoked',changed_at=${DB_NOW}

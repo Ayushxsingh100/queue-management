@@ -27,6 +27,8 @@ test('saved multilingual turns bind booking review and finish native visit actio
     for(const [scope,scopeId] of [['business',''],['branch','main'],['staff',staffId]]) {
       expect((await post(owner.request,workspace+'/operations',{kind:'schedule',scope,scopeId,week,overrides:[],blocked:[]})).status()).toBe(200)
     }
+    await body(await post(owner.request,workspace+'/booking-policy',
+      {branchId:'main',approval:'automatic',cancellationNotice:0,reschedulingNotice:0}))
     const proof={'X-Conversation-Key':secret()}
     const created=await body<Draft>(await post(guest.request,publicBooking+'/conversation',{locale:'hi',branchId:'main'},proof),201)
     const draftPath=publicBooking+'/conversation/'+created.id
@@ -91,10 +93,36 @@ test('saved multilingual turns bind booking review and finish native visit actio
       await page.screenshot({path:testInfo.outputPath('review-'+width+'.png'),animations:'disabled'})
     }
     await dialog.getByRole('button',{name:'Confirm cancellation'}).press('Enter')
-    await expect(page.getByRole('status')).toContainText('Cancellation confirmed.')
+    await expect(page.getByRole('status').filter({hasText:'Cancellation confirmed.'})).toBeVisible()
     const stored=await db.prepare('SELECT structured FROM assistant_conversation_drafts WHERE business_id=? AND id=?')
       .bind(businessId,created.id).first<{structured:string}>()
     expect(stored?.structured).not.toContain('Synthetic visitor')
     expect(stored?.structured).not.toContain(booking.guestKey)
+
+    const historyProof=secret()
+    const {id:historyVisit}=await body<{id:string}>(await post(owner.request,workspace+'/appointments',
+      {...booking,guestKey:historyProof},{'Idempotency-Key':crypto.randomUUID()}),201)
+    for(const phase of ['checked-in','waiting','serving','completed']) {
+      await db.prepare('UPDATE appointments SET status=?,version=version+1 WHERE business_id=? AND id=?')
+        .bind(phase,businessId,historyVisit).run()
+    }
+    const rebookDraft=await body<Draft>(await post(guest.request,publicBooking+'/conversation',{locale:'hinglish',branchId:'main'},proof),201)
+    const rebookPath=publicBooking+'/conversation/'+rebookDraft.id
+    const rebookTurn=await body<Draft>(await post(guest.request,rebookPath,
+      {operation:'message',revision:rebookDraft.revision,message:'Kal doctor ki appointment chahiye.'},proof))
+    expect(rebookTurn.selection.dateIssue).toBe('ambiguous')
+    const rebookSelection=await body<Draft>(await post(guest.request,rebookPath,
+      {operation:'selection',revision:rebookTurn.revision,serviceId,staffId,date:day},proof))
+    const replacementBooking={...booking,start:replacement,guestKey:secret(),customerName:'Synthetic return booking'}
+    const rebookOperation={operation:'review-booking',revision:rebookSelection.revision,booking:replacementBooking,historyVisit,historyProof}
+    const reviewed=await body<{revision:number;confirmation:string}>(await post(guest.request,rebookPath,rebookOperation,proof))
+    const commit={...rebookOperation,...reviewed,operation:'confirm-booking'}
+    const denied=await post(guest.request,rebookPath,{...commit,historyProof:secret()},proof)
+    expect(denied.status()).toBe(409)
+    const rebooked=await post(guest.request,rebookPath,commit,proof)
+    measure('Phase 16D.2 verified rebooking',rebooked)
+    const newVisit=await body<{id:string}>(rebooked)
+    expect(newVisit.id).not.toBe(historyVisit)
+    expect((await body<{id:string}>(await post(guest.request,rebookPath,commit,proof))).id).toBe(newVisit.id)
   } finally {await Promise.allSettled([guest.close(),owner.context.close()])}
 })

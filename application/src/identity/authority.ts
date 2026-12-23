@@ -79,10 +79,10 @@ export function afterEvent(id: string): Query {
 }
 
 export async function guardedWrite(
-  store: Store, detail: { type: string; actor: string; business?: string; subject?: string },
+  store: Store, detail: { type: string; actor: string; business?: string; subject?: string; eventId?: string },
   guard: Query, commands: (gate: Query) => readonly Query[],
 ): Promise<boolean> {
-  const id = crypto.randomUUID()
+  const id = detail.eventId ?? crypto.randomUUID()
   const result = await store.batch([
     audit(id, detail.type, detail.actor, detail.business ?? null, detail.subject ?? null, guard),
     ...commands(afterEvent(id)),

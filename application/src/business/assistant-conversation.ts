@@ -91,7 +91,7 @@ export async function assistantConversation(store:Store,business:string,key:stri
   }
   const guarded=and(current,grantScope,query(`d.revision=? AND d.turns<24 AND d.state NOT IN ('confirmed','committed')`,revision))
   if(input.operation==='review-booking') {
-    if(!['select','review'].includes(row.state) || selectionState.intent!=='booking') throw conflict()
+    if(!['select','clarify','review'].includes(row.state) || selectionState.intent!=='booking') throw conflict()
     const fields=bookingFields(input,row.branchId)
     if((selectionState.date && selectionState.date!==businessDate(fields.start,row.zone)) ||
       (selectionState.serviceId && selectionState.serviceId!==fields.serviceId) ||

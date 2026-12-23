@@ -1,7 +1,7 @@
 import { and, DB_NOW, guardedWrite, requireFresh, sessionGuard, type Session } from '../identity/authority'
 import { digest, randomSecret, Rejected, validSecret } from '../identity/protocol'
 import { query, type Store } from '../persistence/d1/store'
-import { interpretAdministrativeRequest, matchBookingNames, parseBookingRequest } from '../domain/booking-assistant'
+import { businessDate, interpretConversation, matchBookingNames, normaliseMessage, parseBookingRequest } from '../domain/booking-assistant'
 import { catalog, createBooking, exactSlot } from './booking'
 import { familyCustomerBookingScope } from './customer-family-authority'
 import { id, integer, invalid, items, nullableId, object, text } from './operations-input'
@@ -13,6 +13,7 @@ const live=`NOT EXISTS(SELECT 1 FROM restore_quarantine) AND EXISTS(SELECT 1 FRO
   JOIN businesses t ON t.id=b.business_id AND t.status='active' JOIN business_profiles p ON p.business_id=t.id AND p.published=1
   WHERE b.business_id=d.business_id AND b.id=d.branch_id AND b.active=1)`
 const deadline=`min(d.absolute_expires_at,${DB_NOW}+1800000)`
+const reviewIntent=`json_extract(d.structured,'$.intent')='booking'`
 type Draft={id:string;branchId:string;locale:string;state:string;revision:number;turns:number;expiresAt:number;structured:string;zone:string;now:number}
 const projection=`d.id,d.branch_id AS branchId,d.locale,d.state,d.revision,d.turns,d.expires_at AS expiresAt,d.structured,
   (SELECT b.time_zone FROM operation_branches b WHERE b.business_id=d.business_id AND b.id=d.branch_id) AS zone,${DB_NOW} AS now`
@@ -43,13 +44,19 @@ export async function assistantConversation(store:Store,business:string,key:stri
       SELECT d.business_id,d.branch_id,?,?,?,?,?,'identify','{}',1,0,${DB_NOW}+1800000,${DB_NOW}+7200000
       FROM (SELECT ? AS business_id,? AS branch_id) d WHERE ${live} AND ${account.text}
       AND (SELECT count(*) FROM (SELECT 1 FROM assistant_conversation_drafts x WHERE x.business_id=d.business_id
-        AND x.branch_id=d.branch_id AND x.proof_digest=? AND x.expires_at>${DB_NOW} AND x.state<>'cancelled' LIMIT 4))<4
+        AND x.branch_id=d.branch_id AND x.proof_digest=? AND x.expires_at>${DB_NOW} AND x.state NOT IN ('cancelled','committed') LIMIT 4))<4
       RETURNING id`,draft,proof,session?.userId??null,session?.id??null,locale,business,branch,...account.values,proof))
     if(!result) throw conflict()
     return assistantConversation(store,business,key,session,{},draft)
   }
   const row=await store.first<Draft>(query(`SELECT ${projection} FROM assistant_conversation_drafts d WHERE ${current.text}`,...current.values))
   if(!row) throw absent()
+  const selectionState=project(row).selection
+  const currentGrant=typeof selectionState.grantId==='string' ? selectionState.grantId : undefined
+  const grantScope=currentGrant
+    ? session ? familyCustomerBookingScope(business,row.branchId,currentGrant,session) : query('0')
+    : query('1')
+  if(currentGrant && input.operation!=='cancel' && !await store.first(query(`SELECT 1 WHERE ${grantScope.text}`,...grantScope.values))) throw absent()
   if(input.operation===undefined) {
     const handoff=await store.first(query(`SELECT h.id,h.revision,CASE WHEN h.state IN ('pending','acknowledged')
       AND h.expires_at<=${DB_NOW} THEN 'expired' ELSE h.state END AS state
@@ -57,31 +64,42 @@ export async function assistantConversation(store:Store,business:string,key:stri
       ORDER BY h.consent_at DESC,h.rowid DESC LIMIT 1`,business,conversation))
     const projected=project(row)
     if(row.state==='review'||row.state==='committed') {
-      const {serviceId,staffId,start,reviewExpires,appointmentId}=projected.selection
-      return {...projected,selection:{serviceId,staffId,start,reviewExpires,appointmentId},handoff:handoff??null}
+      const {intent,serviceId,staffId,start,reviewExpires,appointmentId}=projected.selection
+      return {...projected,selection:{intent,serviceId,staffId,start,reviewExpires,appointmentId},handoff:handoff??null}
     }
     return {...projected,handoff:handoff??null}
   }
   const revision=integer(input.revision,1,Number.MAX_SAFE_INTEGER)
-  const guarded=and(current,query(`d.revision=? AND d.turns<24 AND d.state NOT IN ('confirmed','committed')`,revision))
+  if(input.operation==='cancel') {
+    const closed=await store.first(query(`UPDATE assistant_conversation_drafts AS d
+      SET state='cancelled',structured='{}',revision=revision+1
+      WHERE ${current.text} AND d.revision=? AND d.state NOT IN ('confirmed','committed') RETURNING revision`,...current.values,revision))
+    if(!closed) throw conflict()
+    return {id:conversation,state:'cancelled',revision:revision+1}
+  }
+  const guarded=and(current,grantScope,query(`d.revision=? AND d.turns<24 AND d.state NOT IN ('confirmed','committed')`,revision))
   if(input.operation==='review-booking') {
-    if(row.state!=='select' && row.state!=='clarify' && row.state!=='review') throw conflict()
+    if(!['select','review'].includes(row.state) || selectionState.intent!=='booking') throw conflict()
     const fields=bookingFields(input,row.branchId)
+    if((selectionState.date && selectionState.date!==businessDate(fields.start,row.zone)) ||
+      (selectionState.serviceId && selectionState.serviceId!==fields.serviceId) ||
+      (selectionState.staffId && selectionState.staffId!==fields.staffId)) throw conflict()
     const grant=fields.dependentGrantId
-    if(grant && !session) throw conflict()
-    const allowed=and(query(`EXISTS(SELECT 1 FROM assistant_conversation_drafts d WHERE ${guarded.text})`,...guarded.values),
+    if((grant && !session) || (row.state==='review' && (grant??undefined)!==currentGrant)) throw conflict()
+    const allowed=and(query(`EXISTS(SELECT 1 FROM assistant_conversation_drafts d WHERE ${guarded.text} AND ${reviewIntent})`,...guarded.values),
       grant && session ? familyCustomerBookingScope(business,row.branchId,grant,session) : query('1'),
       query(`EXISTS(SELECT 1 FROM business_profiles WHERE business_id=? AND published=1
         AND coalesce(json_extract(profile_json,'$.operatingStatus'),'open')='open')`,business))
     const {gate}=await exactSlot(store,business,row.branchId,fields.serviceId,fields.staffId,fields.start,allowed)
     const proof=randomSecret()
     const {serviceId,staffId,start}=fields
-    const selection=JSON.stringify({serviceId,staffId,start,proof:await digest(proof),fingerprint:await digest(JSON.stringify(fields)),
+    const selection=JSON.stringify({intent:'booking',serviceId,staffId,start,grantId:grant??undefined,
+      date:selectionState.date,proof:await digest(proof),fingerprint:await digest(JSON.stringify(fields)),
       reviewExpires:row.now+300000})
     const written=await store.first(query(`UPDATE assistant_conversation_drafts AS d SET structured=json_set(?,'$.scheduleRevision',
       coalesce((SELECT version FROM business_schedule_revision WHERE business_id=d.business_id),0)),
       state='review',turns=turns+1,revision=revision+1,expires_at=${deadline}
-      WHERE ${guarded.text} AND ${gate.text} RETURNING id`,selection,...guarded.values,...gate.values))
+      WHERE ${guarded.text} AND ${reviewIntent} AND ${gate.text} RETURNING id`,selection,...guarded.values,...gate.values))
     if(!written) throw conflict()
     return {...await assistantConversation(store,business,key,session,{},conversation),confirmation:proof}
   }
@@ -90,7 +108,7 @@ export async function assistantConversation(store:Store,business:string,key:stri
     const fields=bookingFields(input,row.branchId),grant=fields.dependentGrantId
     if(grant && !session) throw conflict()
     const proof=await digest(input.confirmation),fingerprint=await digest(JSON.stringify(fields))
-    const bound=and(current,query(`d.state IN ('review','committed') AND d.revision IN (?,?)
+    const bound=and(current,grantScope,query(`(${reviewIntent} OR d.state='committed') AND d.state IN ('review','committed') AND d.revision IN (?,?)
       AND json_extract(d.structured,'$.proof')=? AND json_extract(d.structured,'$.fingerprint')=?
       AND json_extract(d.structured,'$.reviewExpires')>${DB_NOW}`,revision,revision+1,proof,fingerprint))
     if(!await store.first(query(`SELECT 1 FROM assistant_conversation_drafts d WHERE ${bound.text}`,...bound.values))) throw conflict()
@@ -127,34 +145,29 @@ export async function assistantConversation(store:Store,business:string,key:stri
   let selection:Record<string,unknown>
   if(input.operation==='message') {
     const message=text(input.message,500,true)
-    const parsed=interpretAdministrativeRequest(message,row.zone,row.now)
-    const extended=/(?:\bwaitlist\b|\bwaiting list\b|प्रतीक्षा सूची)/iu.test(message)?'waitlist':
-      /(?:\bbeneficiary\b|\bfamily\b|परिवार)/iu.test(message)?'family':
-      /(?:\breception(?:ist)?\b|रिसेप्शन)/iu.test(message)?'reception':
-      /(?:\bmy appointments\b|\bvisit status\b|मेरी अपॉइंटमेंट)/iu.test(message)?'visit':undefined
+    const parsed=interpretConversation(message,row.zone,row.now)
     const catalogResult=await catalog(store,business,row.branchId)
-    const name=message.normalize('NFKC').toLocaleLowerCase()
+    const name=normaliseMessage(message)
     const choices=matchBookingNames(name,catalogResult.services,'service').slice(0,8).map(item=>({id:item.id,name:item.name}))
-    selection={...parsed,intent:parsed.issue==='clinic-personnel'?undefined:extended??parsed.intent,choices,
-      serviceId:choices.length===1?choices[0]?.id:undefined}
-    state=(parsed.dateIssue || !selection.intent || choices.length>1)?'clarify':'select'
+    const providers=matchBookingNames(name,catalogResult.staff,'staff').slice(0,8).map(item=>({id:item.id,name:item.name}))
+    selection={...parsed,choices,providers}
+    const needsSlot=['booking','availability','waitlist'].includes(parsed.intent??'')
+    state=(!parsed.intent || (needsSlot && (parsed.dateIssue || parsed.timeIssue || choices.length>1 || providers.length>1)))?'clarify':'select'
   } else if(input.operation==='selection') {
-    const existing=JSON.parse(row.structured) as {intent?:string}
-    if(!existing.intent || (row.state!=='select' && row.state!=='clarify')) return invalid()
-    const service=id(input.serviceId),date=text(input.date,10,true)
-    const parsed=parseBookingRequest('availability '+date,row.zone,row.now)
+    if(!['booking','availability','waitlist'].includes(String(selectionState.intent)) ||
+      !['select','clarify','review'].includes(row.state)) return invalid()
+    const service=id(input.serviceId),staff=nullableId(input.staffId),date=text(input.date,10,selectionState.intent!=='waitlist')
+    const parsed=date ? parseBookingRequest('availability '+date,row.zone,row.now) : undefined
     const branchCatalog=await catalog(store,business,row.branchId)
-    if(!parsed.date || !branchCatalog.services.some(item=>item.id===service)) return invalid()
-    selection={intent:existing.intent,serviceId:service,date:parsed.date}
+    if((date && !parsed?.date) || !branchCatalog.services.some(item=>item.id===service) ||
+      (staff && !branchCatalog.staff.some(item=>item.id===staff && item.serviceIds.includes(service)))) return invalid()
+    selection={intent:selectionState.intent,serviceId:service,staffId:staff??undefined,date:parsed?.date}
     state='select'
-  } else if(input.operation==='cancel') {
-    state='cancelled';selection={}
   } else return invalid()
   const updated=await store.first(query(`UPDATE assistant_conversation_drafts AS d
     SET state=?,structured=?,turns=turns+1,revision=revision+1,expires_at=${deadline}
     WHERE ${guarded.text} RETURNING id`,state,JSON.stringify(selection),...guarded.values))
   if(!updated) throw conflict()
-  if(state==='cancelled') return {id:conversation,state,revision:revision+1}
   return assistantConversation(store,business,key,session,{},conversation)
 }
 

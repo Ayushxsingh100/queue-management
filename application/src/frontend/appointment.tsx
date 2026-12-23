@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowRight, CalendarDays, Download, RefreshCw, X } from 'lucide-react'
-import { Button, EmptyState, Input, Message, SkeletonRows, Status, type Tone } from './components'
+import { Button, ConfirmDialog, EmptyState, Input, Message, SkeletonRows, Status, type Tone } from './components'
 import { ApiFailure, call, describeError, write } from './identity-client'
 import { AppointmentCheckInQr } from './queue-qr'
 import { VisitNotifications, waitlistEventLabels } from './communications'
@@ -175,6 +175,8 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, r
   const pending = useRef<{ fingerprint: string; key: string; guestKey?: string; review?:string; confirmation?:string;
     conversation?:SavedConversation }>(undefined)
   const confirmationRef = useRef<HTMLDivElement>(null)
+  const waitlistFormRef = useRef<HTMLDetailsElement>(null)
+  const [assistantWaitlist,setAssistantWaitlist]=useState<AssistantSelection>()
   const statusRef = useRef<HTMLParagraphElement>(null)
   const branch = catalog?.branches.find(item => item.id === branchId)
   const services = catalog?.services.filter(item => item.branchIds.includes(branchId)) ?? []
@@ -212,6 +214,13 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, r
       confirmationRef.current?.scrollIntoView({ behavior: 'auto', block: 'center' })
     }
   }, [confirmation])
+
+  useEffect(()=>{
+    if(assistantWaitlist && waitlistFormRef.current) {
+      waitlistFormRef.current.open=true
+      waitlistFormRef.current.querySelector('summary')?.focus()
+    }
+  },[assistantWaitlist])
 
   useEffect(() => {
     if (status) {
@@ -582,6 +591,11 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, r
           queueLink={assistantQueueLink}
           conversationPath={endpoint+'/conversation'} onConversation={setConversation}
           submit={selection => void loadSlots(selection)}
+          chooseWaitlist={selection=>{
+            resetSlots()
+            setBranch(selection.branchId);setService(selection.serviceId);setStaff(selection.staffId);setDate(selection.date)
+            setAssistantWaitlist(selection)
+          }}
         />
       )}
 
@@ -689,12 +703,13 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, r
         {nextBranch && <Button type="button" disabled={busy} onClick={()=>void findAlternatives(nextBranch)}>Check more branches</Button>}
       </div>}
       {!confirmation && guest && branch && service && !waitlistLink && (
-        <details>
+        <details ref={waitlistFormRef}>
           <summary>Join the waitlist for this service</summary>
           <form className="booking-form mt-2" onSubmit={event => void joinWaitlist(event)}>
             <Field label="Waitlist name"><input name="waitlist-name" className="ui-input" required maxLength={120} /></Field>
             {staffId && <label className="check"><input name="waitlist-provider" type="checkbox" /> Only offer times with my selected provider</label>}
-            <Field label={"Preferred date ("+branch.timeZone+")"}><input name="waitlist-day" type="date" className="ui-input" /></Field>
+            <Field label={"Preferred date ("+branch.timeZone+")"}><input name="waitlist-day" type="date" className="ui-input"
+              key={assistantWaitlist?.date} defaultValue={assistantWaitlist?.branchId===branchId && assistantWaitlist.serviceId===serviceId ? assistantWaitlist.date : ''} /></Field>
             <div className="booking-grid">
               <Field label="Preferred time from"><input name="waitlist-from" type="time" className="ui-input" /></Field>
               <Field label="Preferred time until"><input name="waitlist-until" type="time" className="ui-input" /></Field>
@@ -1079,6 +1094,10 @@ export function GuestAppointment({ id }: { id: string }) {
   const [feedback, setFeedback] = useState('')
   const [busy, setBusy] = useState(false)
   const [confirm, setConfirm] = useState<'cancel' | 'reschedule'>()
+  const [assistantReview,setAssistantReview]=useState<{operation:'cancel'|'reschedule';revision:number;action:string;start?:number}>()
+  const [receipt,setReceipt]=useState('')
+  const assistantIntent= new URLSearchParams(location.search).get('assistant')
+  const fromAssistant=assistantIntent==='cancel' || assistantIntent==='reschedule'
   const path = '/guest/appointments/' + encodeURIComponent(id)
   const checkInKey = useRef<string | undefined>(undefined)
 
@@ -1088,6 +1107,8 @@ export function GuestAppointment({ id }: { id: string }) {
       setDetail(undefined)
       setFeedback('')
       setConfirm(undefined)
+      setAssistantReview(undefined)
+      setReceipt('')
     }
     window.addEventListener('hashchange', updateKey)
     return () => window.removeEventListener('hashchange', updateKey)
@@ -1097,15 +1118,46 @@ export function GuestAppointment({ id }: { id: string }) {
     if (!key) return
     const controller = new AbortController()
     void call<Appointment>(path, { signal: controller.signal, headers: { 'X-Booking-Key': key } })
-      .then(result => {
+      .then(async result => {
         if (controller.signal.aborted) return
         setDetail(result)
-        const requested = new URLSearchParams(location.search).get('assistant')
-        if (canCancel(result) && (requested === 'cancel' || (requested === 'reschedule' && result.start > Date.now()))) setConfirm(requested)
+        if (!fromAssistant || !canCancel(result) || result.start<=Date.now() || result.version===undefined) return
+        if(assistantIntent==='reschedule') setConfirm('reschedule')
+        else {
+          const review={operation:'cancel' as const,revision:result.version}
+          const {action}=await write<{action:string}>(path+'/assistant/review',review,'POST',{'X-Booking-Key':key})
+          if(!controller.signal.aborted) setAssistantReview({...review,action})
+        }
       })
       .catch((error: unknown) => { if (!controller.signal.aborted) setFeedback(bookingError(error)) })
     return () => controller.abort()
-  }, [key, path])
+  }, [key, path, fromAssistant, assistantIntent])
+
+  async function prepareAssistantReview(operation:'cancel'|'reschedule',start?:number) {
+    if(detail?.version===undefined || busy) return
+    setBusy(true);setFeedback('');setReceipt('')
+    try {
+      const review={operation,revision:detail.version,start}
+      const {action}=await write<{action:string}>(path+'/assistant/review',review,'POST',{'X-Booking-Key':key})
+      setAssistantReview({...review,action})
+    } catch(error) {setFeedback(bookingError(error))}
+    finally {setBusy(false)}
+  }
+
+  async function commitAssistantReview() {
+    if(!assistantReview || busy) return
+    setBusy(true);setFeedback('')
+    const headers={'X-Booking-Key':key}
+    try {
+      await write(path+'/assistant/confirm',assistantReview,'POST',headers)
+      setAssistantReview(undefined);setConfirm(undefined)
+      setReceipt(assistantReview.operation==='cancel'?'Cancellation confirmed.':'New appointment time confirmed.')
+      setDetail(await call<Appointment>(path,{headers}))
+    } catch(error) {
+      setFeedback(bookingError(error))
+      if(error instanceof ApiFailure && error.status<500) setAssistantReview(undefined)
+    } finally {setBusy(false)}
+  }
 
   async function update(operation: 'cancel' | 'reschedule', start?: number) {
     if (!detail || busy) return
@@ -1160,6 +1212,7 @@ export function GuestAppointment({ id }: { id: string }) {
         {!key && <Message tone="warning">Open the complete private link from your booking confirmation.</Message>}
         {key && !detail && !feedback && <p role="status" className="muted">Loading appointment…</p>}
         {feedback && <p role="alert" className="booking-notice">{feedback}</p>}
+        {receipt && <p role="status" className="booking-notice">{receipt}</p>}
         {detail && (
           <>
             <AppointmentDetail appointment={detail} hideStatus />
@@ -1185,11 +1238,15 @@ export function GuestAppointment({ id }: { id: string }) {
                 <Button type="button" disabled={busy} onClick={() => setConfirm('reschedule')}>Reschedule appointment</Button>
               )}
               {canCancel(detail) && !confirm && (
-                <Button type="button" variant="danger" disabled={busy} onClick={() => setConfirm('cancel')}>Cancel appointment</Button>
+                <Button type="button" variant="danger" disabled={busy} onClick={() => {
+                  if(fromAssistant) void prepareAssistantReview('cancel')
+                  else setConfirm('cancel')
+                }}>Cancel appointment</Button>
               )}
             </div>
             {confirm === 'reschedule' && (
-              <RescheduleForm appointment={detail} busy={busy} close={() => setConfirm(undefined)} save={start => void update('reschedule', start)} />
+              <RescheduleForm appointment={detail} busy={busy} close={() => setConfirm(undefined)}
+                save={start => void (fromAssistant?prepareAssistantReview('reschedule',start):update('reschedule',start))} />
             )}
             {confirm === 'cancel' && (
               <div className="booking-notice">
@@ -1203,6 +1260,14 @@ export function GuestAppointment({ id }: { id: string }) {
           </>
         )}
       </div>
+      {detail && assistantReview && <ConfirmDialog open onOpenChange={open=>{if(!open && !busy)setAssistantReview(undefined)}}
+        title={assistantReview.operation==='cancel'?'Review cancellation':'Review new appointment time'}
+        description={[detail.serviceName,detail.branchName,
+          formattedDate(detail.start,detail.timeZone),'→',
+          assistantReview.start===undefined?'Cancel appointment':formattedDate(assistantReview.start,detail.timeZone),
+        ].filter(Boolean).join(' · ')}
+        confirmLabel={assistantReview.operation==='cancel'?'Confirm cancellation':'Confirm reschedule'}
+        cancelLabel="Back" tone={assistantReview.operation==='cancel'?'danger':'primary'} busy={busy} onConfirm={commitAssistantReview} />}
       {detail?.status === 'confirmed' && key && <AppointmentCheckInQr privateLink={guestHref(id, key)} />}
       {detail && key && <VisitNotifications path={path + '/communications'} secret={key} header="X-Booking-Key" />}
       {detail && key && <VisitDocuments key={id} path={path+'/documents'} secret={key} />}

@@ -92,7 +92,7 @@ export async function catalog(store: Store, business: string, branchFilter?: str
     services: services.map(s=>({...s,id:String(s.id),name:String(s.name),hasPhoto:Boolean(s.hasPhoto),branchIds:JSON.parse(String(s.branchIds)),
       questions:JSON.parse(String(s.questions)),aliases:JSON.parse(String(s.aliases))}))
       .filter(s => !cleanBranch || s.branchIds.includes(cleanBranch)),
-    staff: staff.map(s=>({...s,hasPublicPhoto:Boolean(s.hasPublicPhoto),specialisations:JSON.parse(String(s.specialisations)),
+    staff: staff.map(s=>({...s,id:String(s.id),name:String(s.name),hasPublicPhoto:Boolean(s.hasPublicPhoto),specialisations:JSON.parse(String(s.specialisations)),
       branchIds:JSON.parse(String(s.branchIds)),serviceIds:JSON.parse(String(s.serviceIds))}))
       .filter(s => !cleanBranch || s.branchIds.includes(cleanBranch)),
   }

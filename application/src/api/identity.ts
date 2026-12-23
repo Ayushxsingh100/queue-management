@@ -49,7 +49,8 @@ import { appointmentGuard } from '../business/operational-permissions'
 import { admit, localAdmission, type AdmissionAction, type AdmissionVerifier } from './public-admission'
 import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, reconcileCancelledSlot, setWaitlistPriority, waitlistDesk, withdrawWaitlist } from '../business/waitlist'
 import { changeOperations, decideStaffLeave, listOperations, requestStaffLeave, saveServiceCalendar, setStaffAvailabilityStatus } from '../business/operations'
-import { candidateAppointmentCommunications, candidateGuestPass, candidateLinkedQueue, changeCandidateAppointment, consumeCandidateExchange, issueCandidateAppointmentAction, issueCandidateExchange,
+import { candidateAppointmentCommunications, candidateGuestPass, candidateLinkedQueue, changeCandidateAppointment, consumeCandidateExchange,
+  executeGuestAppointmentAction, issueGuestAppointmentAction, issueCandidateAppointmentAction, issueCandidateExchange,
   issueStaffGuestRecovery, listGuestRecoveryEvents, restoreStaffGuestAccess, revokeCandidateGuest, revokeStaffGuestRecovery,
   verifiedAppointmentProof, type GuestVisit } from '../business/candidate-guest-access'
 import { query, Store } from '../persistence/d1/store'
@@ -477,6 +478,16 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   })
   app.get('/guest/appointments/:id', async c =>
     c.json(await bookingDetails(store,await guestScope(identifier(c.req.param('id')),c.req.header('X-Booking-Key')))))
+  app.post('/guest/appointments/:id/assistant/:step',async c=>{
+    const step=c.req.param('step')
+    if(step!=='review' && step!=='confirm') throw new Rejected(404,'not_found')
+    const visit=identifier(c.req.param('id')),key=c.req.header('X-Booking-Key')
+    const scope=await guestScope(visit,key)
+    const details=await input(c)
+    if(details.operation!=='cancel' && details.operation!=='reschedule') throw new Rejected(400,'invalid_operation_details')
+    const perform=step==='review'?issueGuestAppointmentAction:executeGuestAppointmentAction
+    return c.json(await perform(store,scope,'guest-assistant:'+key,details))
+  })
   app.get('/guest/appointments/:id/documents',async c=>c.json(await customerDocuments(store,
     identifier(c.req.param('id')),c.req.header('X-Booking-Key'))))
   app.post('/guest/appointments/:id/documents/access',async c=>c.json(await requestDocumentIntent(store,

@@ -1,6 +1,7 @@
 const day=86_400_000
 export const messageLimit=240
 export type Intent='booking'|'cancel'|'reschedule'|'availability'|'price'|'hours'|'branch'|'queue'|'recommend'|'policy'
+export type ConversationIntent=Intent|'visit'|'waitlist'|'family'|'reception'
 export type Preference={minute:number}|{period:'morning'|'afternoon'|'evening'}
 const weekdays=[
   ['sunday','ravivar','रविवार'],['monday','somvar','सोमवार'],['tuesday','mangalvar','मंगलवार'],
@@ -17,7 +18,7 @@ const medicalSafetyTerms = [
 
 export function normaliseMessage(input:string) {
   return input.normalize('NFKC').toLocaleLowerCase('en').replace(/[०-९]/g,c=>String(c.charCodeAt(0)-0x966))
-    .replace(/[^\p{L}\p{M}\p{N}:/.\-@+]+/gu,' ').trim().replace(/\s+/g,' ')
+    .replace(/[^\p{L}\p{M}\p{N}:/.\-@+]+/gu,' ').replace(/\.(?!\d)/g,' ').trim().replace(/\s+/g,' ')
 }
 const has=(message:string,term:string)=>(' '+message+' ').includes(' '+term+' ')
 const includes=(message:string,terms:readonly string[])=>terms.some(term=>has(message,term))
@@ -183,7 +184,7 @@ function readBookingRequest(input:string,zone:string,now:number):ParsedRequest {
   const intents:readonly [Intent,readonly string[]][]=[
     ['recommend',['recommend','suggest','which service','best service','sujhav','konsa','सुझाव','कौन सा']],
     ['policy',['policy','rule','rules','late','contact','phone','support','help','niyam','नियम','संपर्क']],
-    ['reschedule',['reschedule','shift','change appointment','बदलना','बदल दो']],
+    ['reschedule',['reschedule','shift','move my appointment','change appointment','बदलनी है','बदलना','बदल दो']],
     ['cancel',['cancel','रद्द','कैंसल']],
     ['price',['price','cost','rate','kitna','कितना','कीमत','charges']],
     ['hours',['open','opening hours','hours','खुला','khula']],
@@ -207,6 +208,22 @@ export function interpretAdministrativeRequest(input:string,zone:string,now:numb
   const request=readBookingRequest(input,zone,now)
   if(request.issue) return {issue:request.issue}
   return {intent:request.intent,date:request.date,dateIssue:request.dateIssue,preference:request.preference,timeIssue:request.timeIssue}
+}
+
+export function interpretConversation(input:string,zone:string,now:number) {
+  const parsed=interpretAdministrativeRequest(input,zone,now)
+  if(parsed.issue==='length' || parsed.issue==='clinic-personnel') return {...parsed,intent:undefined}
+  if(parsed.intent==='cancel' || parsed.intent==='reschedule') return parsed
+  const message=normaliseMessage(input)
+  if(parsed.intent==='booking' && terms(message,['book','booking','बुक'])) return parsed
+  const routes:readonly [ConversationIntent,readonly string[]][]=[
+    ['waitlist',['waitlist','waiting list','प्रतीक्षा सूची']],
+    ['reception',['reception','receptionist','रिसेप्शन']],
+    ['family',['beneficiary','family','परिवार']],
+    ['visit',['my appointment','my appointments','visit status','मेरी अपॉइंटमेंट']],
+  ]
+  const route=routes.find(([,words])=>terms(message,words))?.[0]
+  return route ? {intent:route,date:parsed.date,dateIssue:parsed.dateIssue,preference:parsed.preference,timeIssue:parsed.timeIssue,issue:undefined} : parsed
 }
 
 function oneEdit(a:string,b:string) {

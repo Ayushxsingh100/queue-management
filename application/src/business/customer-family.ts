@@ -13,20 +13,24 @@ const conflict=()=>new Rejected(409,'family_authority_changed')
 export async function familyCustomerInvitations(store:Store,business:string,branch:string,session:Session,input?:Record<string,unknown>) {
   const scope=and(safe,operationalGuard(session,business,'queue.configure',{branch:query('?',branch)},Boolean(input)))
   const key=[business,branch] as const
-  if(input?.operation==='invite') {
+  if(input?.operation==='invite' || input?.operation==='invite-verified-guardian') {
     requireFresh(session)
+    const guardian=input.operation==='invite-verified-guardian'
+    if(guardian && input.identityDecision!=='staff-verified') return invalid()
     const beneficiary=id(input.beneficiaryId),login=text(input.loginName,64,true).normalize('NFKC').toLowerCase()
     const hours=integer(input.hours,1,168),mayCancel=flag(input.mayCancel),mayReschedule=flag(input.mayReschedule)
     const code=randomSecret(),grant=crypto.randomUUID(),proof=await digest(code)
     const eligible=query(`EXISTS(SELECT 1 FROM crm_customers c JOIN crm_visit_links l
       ON l.business_id=c.business_id AND l.customer_id=c.id AND l.kind='appointment'
       JOIN appointments a ON a.business_id=l.business_id AND a.id=l.appointment_id
-      WHERE c.business_id=? AND c.id=? AND c.archived=0 AND a.branch_id=?)`,business,beneficiary,branch)
+      WHERE c.business_id=? AND c.id=? AND c.archived=0 AND a.branch_id=?
+      AND NOT EXISTS(SELECT 1 FROM crm_active_merges m WHERE m.business_id=c.business_id AND m.source_id=c.id))`,business,beneficiary,branch)
     const account=query(`SELECT u.id FROM users u JOIN account_profiles p ON p.user_id=u.id
       WHERE p.login_name=? AND u.status='active' AND (SELECT count(*) FROM customer_family_grants x
         WHERE x.business_id=? AND x.branch_id=? AND x.actor_id=u.id
           AND x.state IN ('invited','active') AND x.expires_at>${DB_NOW})<8`,login,...key)
-    if(!await guardedWrite(store,{type:'family.customer.invited',actor:session.userId,business},
+    if(!await guardedWrite(store,{type:guardian?'family.customer.guardian-verified':'family.customer.invited',
+      actor:session.userId,business,subject:grant},
       and(scope,eligible,query(`EXISTS(${account.text})`,...account.values)),gate=>[
         query(`INSERT INTO customer_family_grants SELECT ?,?,?,r.id,?,?,?,?,?,'invited',${DB_NOW}+?,${DB_NOW}
           FROM (${account.text}) r WHERE ${gate.text}`,business,grant,branch,beneficiary,session.userId,proof,
@@ -38,7 +42,7 @@ export async function familyCustomerInvitations(store:Store,business:string,bran
     if(input.operation!=='revoke') return invalid()
     requireFresh(session)
     const grant=id(input.id)
-    if(!await guardedWrite(store,{type:'family.customer.revoked',actor:session.userId,business},
+    if(!await guardedWrite(store,{type:'family.customer.revoked',actor:session.userId,business,subject:grant},
       and(scope,query(`EXISTS(SELECT 1 FROM customer_family_grants WHERE business_id=? AND branch_id=? AND id=?
         AND state IN ('invited','active'))`,...key,grant)),gate=>[
         query(`UPDATE customer_family_grants SET state='revoked',changed_at=${DB_NOW}

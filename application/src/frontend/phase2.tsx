@@ -156,7 +156,7 @@ function WorkspaceScreen({
   const [active, setActive] = useState('')
   const [detail, setDetail] = useState<WorkspaceDetail>()
   const [branch, setBranch] = useState('')
-  const [tab, setTab] = useState<WorkspaceTab>('today')
+  const [tab, setTab] = useState<WorkspaceTab>(()=>location.pathname==='/account'?'account':'today')
   const [settingsSection, setSettingsSection] = useState<'profile' | 'notifications' | 'account'>('profile')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [status, setStatus] = useState('')

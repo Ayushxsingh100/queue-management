@@ -123,7 +123,9 @@ export function CustomerAuthority({business,customer,branches,onMerged}:{busines
           event.preventDefault()
           const form=new FormData(event.currentTarget)
           void perform(async()=>{
-            const result=await write<{code:string}>(customerFamilyPath,{operation:'invite',loginName:form.get('login'),
+            const verified=form.has('guardian-verified')
+            const result=await write<{code:string}>(customerFamilyPath,{operation:verified?'invite-verified-guardian':'invite',
+              identityDecision:verified?'staff-verified':undefined,loginName:form.get('login'),
               beneficiaryId:customer,hours:Number(form.get('hours')),mayCancel:form.has('cancel'),mayReschedule:form.has('reschedule')})
             setCode(result.code);await loadFamily()
           })
@@ -132,6 +134,7 @@ export function CustomerAuthority({business,customer,branches,onMerged}:{busines
           <label>Invitation duration in hours <input name="hours" className="ui-input" type="number" required min={1} max={168} defaultValue={24} /></label>
           <label><input type="checkbox" name="cancel" /> Also allow cancellation</label>
           <label><input type="checkbox" name="reschedule" /> Also allow rescheduling</label>
+          <label><input type="checkbox" name="guardian-verified" /> I verified the guardian’s identity and authority under the branch’s approved process</label>
           <Button type="submit" disabled={busy}>Invite a customer delegate</Button>
         </form>
         {customerInvites.map(item=><div key={item.id}>

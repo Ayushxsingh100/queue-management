@@ -700,7 +700,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.post('/workspaces/:id/family/:branch',async c=>c.json(await changeFamilyInvitation(store,
     identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c),await input(c))))
   app.get('/workspaces/:id/retention/:branch',async c=>c.json(await retentionPreview(store,
-    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c))))
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c),undefined,new URL(c.req.url).searchParams)))
   app.post('/workspaces/:id/retention/:branch',async c=>c.json(await retentionPreview(store,
     identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c),await input(c))))
   app.get('/workspaces/:id/review-destination/:branch',async c=>c.json(await branchReviewDestination(store,

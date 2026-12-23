@@ -31,7 +31,7 @@ export async function changeCustomerMerge(store: Store, business: string, sessio
   if (input.confirmed!==true || (operation!=='merge' && operation!=='reverse')) return invalid()
   const reviewed=input.branchId!==undefined
   if(!reviewed && (input.sourceVersion!==undefined || input.targetVersion!==undefined)) return invalid()
-  if(operation==='reverse' && reviewed) return invalid()
+  const branch=reviewed ? id(input.branchId) : undefined
   const permission=and(workspaceGuard(session,business,'manager'),query('NOT EXISTS(SELECT 1 FROM restore_quarantine)'))
   const auditId=crypto.randomUUID()
   const gate=afterEvent(auditId)
@@ -42,7 +42,6 @@ export async function changeCustomerMerge(store: Store, business: string, sessio
       if (customerId===target) return invalid()
       const base=query('2=(SELECT count(*) FROM crm_customers WHERE business_id=? AND archived=0 AND id IN (?,?))',
         business,customerId,target)
-      const branch=reviewed ? id(input.branchId) : undefined
       const profiles=branch ? and(base,query(`EXISTS(SELECT 1 FROM crm_customers t JOIN crm_customers c
         ON c.business_id=t.business_id WHERE t.business_id=? AND t.id=? AND c.id=? AND t.version=? AND c.version=?
           AND ${branchBound('t')} AND ${branchBound('c')} AND ${contactKey('c.contact')}=${contactKey('t.contact')}
@@ -53,13 +52,19 @@ export async function changeCustomerMerge(store: Store, business: string, sessio
         audit(auditId,'crm.customer.merged',session.userId,business,null,and(permission,profiles)),
         query('INSERT INTO crm_merge_history SELECT ?,?,?,?,? WHERE '+gate.text,
           business,auditId,customerId,target,auditId,...gate.values),
+        ...(branch?[query(`INSERT INTO crm_reviewed_merge_scope SELECT ?,?,? WHERE ${gate.text}`,
+          business,auditId,branch,...gate.values)]:[]),
       ])
     } else {
       const mergeId=id(input.mergeId)
-      const active=query('EXISTS(SELECT 1 FROM crm_active_merges WHERE business_id=? AND target_id=? AND id=?)',
-        business,customerId,mergeId)
+      const active=query(`EXISTS(SELECT 1 FROM crm_active_merges m LEFT JOIN crm_reviewed_merge_scope s
+        ON s.business_id=m.business_id AND s.merge_id=m.id
+        WHERE m.business_id=? AND m.target_id=? AND m.id=? AND s.branch_id IS ?)`,
+      business,customerId,mergeId,branch??null)
+      const reversalScope=branch?and(permission,active,
+        operationalGuard(session,business,'queue.configure',{branch:query('?',branch)},true)):and(permission,active)
       outcome=await store.batch([
-        audit(auditId,'crm.customer.merge-reversed',session.userId,business,null,and(permission,active)),
+        audit(auditId,'crm.customer.merge-reversed',session.userId,business,null,reversalScope),
         query('INSERT INTO crm_merge_reversals SELECT ?,?,? WHERE '+gate.text,business,mergeId,auditId,...gate.values),
       ])
     }

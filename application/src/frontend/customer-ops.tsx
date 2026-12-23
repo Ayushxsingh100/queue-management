@@ -16,7 +16,7 @@ interface Visit { id: string; kind: 'walk-in' | 'appointment'; name?: string; se
 interface TimelineItem { kind: string; at: number; title: string; id: string }
 interface Detail {
   customer: Customer; history: Visit[]; timeline?: TimelineItem[]; completed: number; lastVisit: number | null
-  merges: { id: string; name: string }[]; mergedInto?: string
+  merges: { id: string; name: string;branchId?:string|null }[]; mergedInto?: string
   spending?: { minor: number | null; directMinor?: number | null; mergedAliasMinor?: number | null; currency: string }
 }
 interface CustomerList { customers: Customer[]; next?: string }
@@ -160,11 +160,12 @@ function CustomerMerge({ path, detail, onChange }: { path: string; detail: Detai
     finally { setBusy(false) }
   }
 
-  async function change(operation: 'merge' | 'reverse', target: string, name: string) {
+  async function change(operation: 'merge' | 'reverse', target: string, name: string, branchId?:string|null) {
     if (busy || !window.confirm(operation === 'merge' ? 'Merge this profile into ' + name + '?' : 'Reverse the merge for ' + name + '?')) return
     setBusy(true); setFeedback('')
     try {
-      await write(endpoint, { operation, confirmed: true, ...(operation === 'merge' ? { targetId: target } : { mergeId: target }) })
+      await write(endpoint, { operation, confirmed: true, ...(operation === 'merge' ? { targetId: target } :
+        { mergeId: target,branchId:branchId??undefined }) })
       onChange(operation === 'merge' ? target : detail.customer.id)
     } catch (error) { setFeedback(describeError(error)) }
     finally { setBusy(false) }
@@ -189,8 +190,8 @@ function CustomerMerge({ path, detail, onChange }: { path: string; detail: Detai
           <ul className="customer-list">
             {detail.merges.map(item => (
               <li key={item.id}>
-                <span>{item.name}</span>
-                <Button type="button" size="compact" disabled={busy} onClick={() => void change('reverse', item.id, item.name)}>Reverse merge</Button>
+                <span>{item.name} · {item.branchId?'Branch-reviewed':'Manual manager merge'}</span>
+                <Button type="button" size="compact" disabled={busy} onClick={() => void change('reverse', item.id, item.name,item.branchId)}>Reverse merge</Button>
               </li>
             ))}
           </ul>

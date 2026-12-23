@@ -6,7 +6,8 @@ type Candidate={id:string;name:string;version:number;sourceVersion:number}
 type Invitation={id:string;actorId:string;beneficiaryId:string;state:string}
 type Member={userId:string;loginName:string}
 type Retention={days:number;held:boolean;expiredCount:number;eligibleCount:number;limit:number;bookingReviews:number;expiredIntents:number;
-  expiredHandoffs:number;expiredDrafts:number;eligibleDrafts:number;unresolvedDuplicates:number;holdPending:boolean}
+  expiredHandoffs:number;expiredDrafts:number;eligibleDrafts:number;unresolvedDuplicates:number;holdPending:boolean;
+  nextDraftPage?:{id:string;expiresAt:number}}
 type ReviewDestination={revision:number;destination:string|null;enabled:boolean}
 
 export function CustomerAuthority({business,customer,branches,onMerged}:{business:string;customer:string
@@ -76,6 +77,12 @@ export function CustomerAuthority({business,customer,branches,onMerged}:{busines
         <p>{retention.expiredCount} expired review drafts in this preview · {retention.eligibleCount} eligible</p>
         <p>{retention.bookingReviews} expired booking reviews · {retention.expiredIntents} expired access intents · {retention.expiredHandoffs} expired reception requests</p>
         <p>{retention.expiredDrafts} expired conversation drafts · {retention.unresolvedDuplicates} possible unresolved duplicates</p>
+        {retention.nextDraftPage && <Button disabled={busy} onClick={()=>void perform(async()=>{
+          const next=retention.nextDraftPage
+          if(next) setRetention(await call<Retention>(retentionPath+'?'+new URLSearchParams({
+            after:next.id,expiry:String(next.expiresAt),
+          })))
+        })}>Next batch of expired drafts</Button>}
         {retention.holdPending && <p>Retention hold is keeping expired conversation drafts.</p>}
         <label>Minimum retention days <input name="days" type="number" min={1} max={365} defaultValue={retention.days} required className="ui-input" /></label>
         <label><input name="hold" type="checkbox" defaultChecked={retention.held} /> Hold all records</label>

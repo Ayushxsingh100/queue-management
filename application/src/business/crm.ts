@@ -75,8 +75,9 @@ export async function customerDetails(store:Store,business:string,session:Sessio
     store.first<{completed:number;lastVisit:number|null}>(query(
       'SELECT count(*) AS completed,max(v.happened_at) AS lastVisit'+joined+
       " WHERE v.status='completed' AND "+facts.text,...facts.values)),
-    store.list<{ id:string; name:string }>(query(`SELECT m.id,c.name FROM crm_active_merges m
+    store.list<{ id:string; name:string;branchId:string|null }>(query(`SELECT m.id,c.name,s.branch_id AS branchId FROM crm_active_merges m
       JOIN crm_customers c ON c.business_id=m.business_id AND c.id=m.source_id
+      LEFT JOIN crm_reviewed_merge_scope s ON s.business_id=m.business_id AND s.merge_id=m.id
       WHERE m.business_id=? AND m.target_id=? AND ${scope.text} ORDER BY c.name,m.id LIMIT 20`,business,customerId,...scope.values)),
     store.first<{ id: string }>(query('SELECT target_id AS id FROM crm_active_merges WHERE business_id=? AND source_id=? AND '+scope.text,
       business,customerId,...scope.values)),

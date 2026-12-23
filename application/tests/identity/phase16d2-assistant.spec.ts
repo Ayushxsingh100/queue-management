@@ -1,12 +1,12 @@
 import { expect, test } from './isolated'
-import { body, device, get, measure, onboard, post, profile, put, signup, uniqueSlug } from './helpers'
+import { body, device, get, measure, onboard, origin, post, profile, put, signup, uniqueSlug } from './helpers'
 
 const secret=()=>Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')
 type Draft={id:string;revision:number;state:string;selection:{intent?:string;dateIssue?:string}}
 
 test('saved multilingual turns bind booking review and finish native visit actions',async({browser,isolatedIdentity:db},testInfo)=>{
-  const owner=await device(browser,'synthetic-assistant-owner')
-  const guest=await browser.newContext({baseURL:'http://localhost:8793',viewport:{width:390,height:844}})
+  const owner=await device(browser,'synthetic-assistant')
+  const guest=await browser.newContext({baseURL:origin,viewport:{width:390,height:844}})
   try {
     await signup(owner)
     const slug=uniqueSlug()

@@ -37,6 +37,7 @@ import { reconcileLegacyRecurringJob, recurringJobHistory, replayRecurringJob } 
 import { readIndustryTemplate, saveIndustryTemplate } from '../business/industry-templates'
 import { readAssistantConfiguration, saveAssistantConfiguration } from '../business/assistant-configuration'
 import { confirmVisitReview, createVisitReview, interpretVisitRequest } from '../business/assistant-visit-review'
+import { confirmBookingReview, createBookingReview } from '../business/assistant-booking-review'
 import { changeStaffCare, customerCare, respondCustomerCare, staffFollowups } from '../business/local-care'
 import { retentionPreview } from '../business/administrative-retention'
 import { branchHandoffs, guestHandoff } from '../business/reception-handoffs'
@@ -461,6 +462,10 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     identifier(c.req.param('id')),identifier(c.req.param('visit')),await requireSession(c),await input(c)),201))
   app.post('/workspaces/:id/appointments/:visit/assistant/confirm',async c=>c.json(await confirmVisitReview(store,
     identifier(c.req.param('id')),identifier(c.req.param('visit')),await requireSession(c),await input(c))))
+  app.post('/workspaces/:id/booking/assistant-review',async c=>c.json(await createBookingReview(store,
+    identifier(c.req.param('id')),await requireSession(c),await input(c)),201))
+  app.post('/workspaces/:id/booking/assistant-confirm',async c=>c.json(await confirmBookingReview(store,
+    identifier(c.req.param('id')),await requireSession(c),await input(c)),201))
   app.get('/workspaces/:id/appointments/:visit/care',async c=>c.json(await staffFollowups(store,identifier(c.req.param('id')),
     identifier(c.req.param('visit')),await requireSession(c))))
   app.post('/workspaces/:id/appointments/:visit/care',async c=>c.json(await changeStaffCare(store,identifier(c.req.param('id')),

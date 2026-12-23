@@ -92,10 +92,16 @@ const reviewEnabled=query(`EXISTS(SELECT 1 FROM branch_review_policy p WHERE p.b
 
 export async function customerCare(store:Store,visit:string,key:string|undefined) {
   const scope=await currentGuest(visit,key)
-  const [followup,invite]=await Promise.all([readFollowups(store,scope,false),store.first<{optedOut:number}>(query(
+  const [followup,invite,rebook]=await Promise.all([readFollowups(store,scope,false),store.first<{optedOut:number}>(query(
     `SELECT coalesce(r.opted_out,0) AS optedOut FROM appointments a LEFT JOIN appointment_review_choices r
-      ON r.business_id=a.business_id AND r.appointment_id=a.id WHERE ${scope.text} AND ${reviewEnabled.text}`,...scope.values))])
-  return {followup,reviewAvailable:Boolean(invite && !invite.optedOut)}
+      ON r.business_id=a.business_id AND r.appointment_id=a.id WHERE ${scope.text} AND ${reviewEnabled.text}`,...scope.values)),
+    store.first<{slug:string;branch:string;service:string}>(query(
+      `SELECT b.slug,a.branch_id AS branch,a.service_id AS service FROM appointments a
+        JOIN businesses b ON b.id=a.business_id JOIN business_profiles p ON p.business_id=a.business_id
+        WHERE ${scope.text} AND p.published=1 AND coalesce(json_extract(p.profile_json,'$.operatingStatus'),'open')='open'
+        AND EXISTS(SELECT 1 FROM appointment_eligibility e
+          WHERE e.business_id=a.business_id AND e.branch_id=a.branch_id AND e.service_id=a.service_id)`,...scope.values))])
+  return {followup,reviewAvailable:Boolean(invite && !invite.optedOut),rebook:rebook??null}
 }
 
 export async function respondCustomerCare(store:Store,visit:string,key:string|undefined,data:Record<string,unknown>) {

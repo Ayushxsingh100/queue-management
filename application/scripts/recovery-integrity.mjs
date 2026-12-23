@@ -18,7 +18,7 @@ export function hashFile(file) {
 const quoted = name => '"' + name.replaceAll('"', '""') + '"'
 const snapshotTables = /^(appointments|appointment_(events|workflow_events|attendance|reminder_policy|reminder_reconciliation|action_intents|automation_\w+)|booking_series(_members|_occurrences)?|booking_waitlist(_offers|_offer_attempts|_withdrawals|_offer_receipts|_preferences|_priorities|_priority_history)?|booking_vacancy_generations|queue_entries|queue_counters|queue_events|queue_outbox|queue_priority_history|queue_consolidation_\w+|guest_recovery_events|crm_\w+|finance_\w+|platform_\w+|commercial_\w+|integration_\w+|local_webhook_endpoints|local_system_job_runs|communication_\w+|security_events|scheduling_\w+)$/
 const recurringHistoryTables = /^local_system_(job_(cycles|attempts|replays)|cycle_work|work_members|legacy_resolution|replay_resolutions)$/
-const phase16dHistoryTables = /^(visit_document_(coordination|intents|reminders)|crm_family_invitations|assistant_(visit_reviews|reception_handoffs)|appointment_(followup_(instructions|receipts)|review_choices)|branch_review_policy|administrative_retention_policy)$/
+const phase16dHistoryTables = /^(visit_document_(coordination|intents|reminders)|crm_family_invitations|assistant_(visit_reviews|booking_reviews|reception_handoffs)|appointment_(followup_(instructions|receipts)|review_choices)|branch_review_policy|administrative_retention_policy)$/
 
 export function tableFingerprint(db, name, omittedEpoch) {
   const columns = db.prepare('SELECT name FROM pragma_table_info(?) ORDER BY cid').all(name)

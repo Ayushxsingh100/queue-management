@@ -50,7 +50,7 @@ function readDate(text:string,zone:string,now:number) {
       ? {date:civil} : {dateIssue:'invalid' as const}
   }
   if (terms(text,['yesterday','बीता कल'])) return {dateIssue:'past' as const}
-  if (/(?:^| )\d{1,2}[/.\-]\d{1,2}(?:[/.\-](?:\d{2}|\d{4}))?(?= |$)/.test(text)) return {dateIssue:'ambiguous' as const}
+  if (/(?:^| )\d{1,2}[/.-]\d{1,2}(?:[/.-](?:\d{2}|\d{4}))?(?= |$)/.test(text)) return {dateIssue:'ambiguous' as const}
   if (terms(text,['parson','parso','परसों']) && !terms(text,['आने वाला परसों','aane wala parson'])) return {dateIssue:'ambiguous' as const}
   if (terms(text,['kal','कल']) && !terms(text,['आने वाला कल','aane wala kal'])) return {dateIssue:'ambiguous' as const}
   const weekday=weekdays.findIndex(names=>terms(text,names))

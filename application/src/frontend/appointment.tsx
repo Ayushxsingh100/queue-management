@@ -166,7 +166,9 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
   const [nextCursor, setNextCursor] = useState<string>()
   const [editingStep1, setEditingStep1] = useState(false)
   const [reviewing, setReviewing] = useState(false)
-  const pending = useRef<{ fingerprint: string; key: string; guestKey?: string }>(undefined)
+  const [secureReview,setSecureReview]=useState(false)
+  const [serverReviewed,setServerReviewed]=useState(false)
+  const pending = useRef<{ fingerprint: string; key: string; guestKey?: string; review?:string; confirmation?:string }>(undefined)
   const confirmationRef = useRef<HTMLDivElement>(null)
   const statusRef = useRef<HTMLParagraphElement>(null)
   const branch = catalog?.branches.find(item => item.id === branchId)
@@ -319,7 +321,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
     }
     const repeat = repeatMode
     const customDatesRaw = customDates.trim()
-    const fingerprint = JSON.stringify([payload, repeat, repeatCount, customDatesRaw])
+    const fingerprint = JSON.stringify([payload, repeat, repeatCount, customDatesRaw, secureReview])
     if (pending.current?.fingerprint !== fingerprint) {
       pending.current = { fingerprint, key: crypto.randomUUID(), guestKey: randomKey() }
     }
@@ -357,9 +359,19 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
         onBooked?.()
         return
       }
-      const result = await write<{ id?: string; appointment?: Appointment; status?: string }>(endpoint + '/appointments',
-        { ...payload, ...(submission.guestKey ? { guestKey: submission.guestKey } : {}) },
-        'POST', { 'Idempotency-Key': submission.key })
+      const booking={...payload,guestKey:submission.guestKey}
+      if(!guest && secureReview && !submission.review) {
+        const reviewed=await write<{review:string;confirmation:string}>(endpoint+'/booking/assistant-review',{booking})
+        submission.review=reviewed.review;submission.confirmation=reviewed.confirmation
+        setServerReviewed(true)
+        setStatus('The server checked this selection. Confirm the displayed booking to reserve it.')
+        return
+      }
+      const result = !guest && secureReview
+        ? await write<{ id?: string; appointment?: Appointment; status?: string }>(endpoint+'/booking/assistant-confirm',
+          {booking,review:submission.review,confirmation:submission.confirmation})
+        : await write<{ id?: string; appointment?: Appointment; status?: string }>(endpoint + '/appointments',
+          booking,'POST', { 'Idempotency-Key': submission.key })
       const appointment = result.appointment
       const id = result.id ?? appointment?.id
       if (!id) throw new Error('Missing appointment confirmation')
@@ -370,12 +382,14 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
         summary: `${service.name} · ${branch.name} · ${formattedDate(selectedSlot.start, branch.timeZone)}`,
       })
       pending.current = undefined
+      setServerReviewed(false)
       resetSlots()
       onBooked?.()
     } catch (error) {
       setStatus(bookingError(error))
       if (error instanceof ApiFailure && error.status < 500) {
         pending.current = undefined
+        setServerReviewed(false)
         if (error.status === 409) {
           setSelected('')
           setSlots(undefined)
@@ -679,6 +693,11 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
               {dependents.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
           </Field>}
+          {!guest && selectedSlot && !repeatMode && !reviewing && !automatic && !groupCapacity && !overrideReason && <label className="booking-field">
+            <input type="checkbox" checked={secureReview} onChange={event=>{setSecureReview(event.target.checked);setServerReviewed(false)}} />
+            Use a server-checked booking review
+          </label>}
+          {reviewing && secureReview && serverReviewed && <p role="status">Ready for confirmation</p>}
           {nextCursor && !reviewing && <Button type="button" disabled={busy} onClick={()=>void moreSlots()}>Load more times</Button>}
 
           {!reviewing && (

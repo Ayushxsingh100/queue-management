@@ -23,6 +23,7 @@ try {
     export {duplicateCandidates,changeCustomerMerge} from './src/business/customer-merge'
     export {changeFamilyInvitation,respondFamilyInvitation} from './src/business/family-invitations'
     export {confirmVisitReview,createVisitReview,interpretVisitRequest} from './src/business/assistant-visit-review'
+    export {confirmBookingReview,createBookingReview} from './src/business/assistant-booking-review'
     export {retentionPreview} from './src/business/administrative-retention'
     export {branchHandoffs,guestHandoff} from './src/business/reception-handoffs'
     export {changeStaffCare,customerCare,respondCustomerCare} from './src/business/local-care'
@@ -44,7 +45,7 @@ try {
   await seed('visit-two','east','a',start+7200000)
   await seed('visit-west','west','c',start)
   for(const file of files.slice(53)) await apply(readFileSync('migrations/'+file,'utf8'))
-  assert.equal(await db.prepare("SELECT version FROM foundation_config WHERE key='schema_version'").first('version'),59)
+  assert.equal(await db.prepare("SELECT version FROM foundation_config WHERE key='schema_version'").first('version'),60)
   const login=async userId=>{
     const issued=await app.sessionIssue(userId)
     const statement=issued.statement()
@@ -108,6 +109,14 @@ try {
   await measured('assistant confirmation',s=>app.confirmVisitReview(s,'alpha','visit-two',owner,review))
   assert.deepEqual(await app.confirmVisitReview(store(),'alpha','visit-two',owner,review),{committed:true,revision:2})
   assert.equal((await db.prepare("SELECT count(*) AS n FROM appointment_events WHERE appointment_id='visit-two'").first()).n,1)
+  const booking={branchId:'east',serviceId:'service',staffId:'b',start:start+14400000,
+    customerName:'Synthetic reviewed visitor',guestKey:app.randomSecret()}
+  const bookingReview=await measured('assistant booking review',s=>app.createBookingReview(s,'alpha',owner,{booking}))
+  await assert.rejects(app.confirmBookingReview(store(),'alpha',owner,{...bookingReview,booking:{...booking,start:booking.start+1800000}}),{status:409})
+  const commit=()=>app.confirmBookingReview(store(),'alpha',owner,{...bookingReview,booking})
+  const booked=await commit()
+  assert.ok(booked.id ?? booked.appointment?.id)
+  assert.deepEqual(await commit(),booked)
   await app.createVisitReview(store(),'alpha','visit-one',owner,{operation:'cancel',revision:1})
   await apply("UPDATE assistant_visit_reviews SET expires_at=1 WHERE appointment_id='visit-one';")
   assert.equal((await app.retentionPreview(store(),'alpha','east',owner)).eligibleCount,0)
@@ -125,6 +134,11 @@ try {
   }
   await app.changeStaffCare(store(),'alpha','visit-one',owner,{operation:'review-policy',enabled:true})
   assert.equal((await app.customerCare(store(),'visit-one',key)).reviewAvailable,true)
+  assert.deepEqual((await app.customerCare(store(),'visit-one',key)).rebook,
+    {slug:'synthetic-schedule',branch:'east',service:'service'})
+  await apply("UPDATE business_profiles SET published=0 WHERE business_id='alpha';")
+  assert.equal((await app.customerCare(store(),'visit-one',key)).rebook,null)
+  await apply("UPDATE business_profiles SET published=1 WHERE business_id='alpha';")
   await app.respondCustomerCare(store(),'visit-one',key,{operation:'review-opt-out'})
   assert.equal((await app.customerCare(store(),'visit-one',key)).reviewAvailable,false)
   await app.changeStaffCare(store(),'alpha','visit-one',owner,{operation:'draft',dueAt:Date.now()+3600000})

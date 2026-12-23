@@ -3,7 +3,7 @@ import { Button } from './components'
 import { call, describeError, write } from './identity-client'
 
 type Followup={id:string;revision:number;state:string;dueAt:number}
-type Care={followup:Followup[];reviewAvailable?:boolean}
+type Care={followup:Followup[];reviewAvailable?:boolean;rebook?:{slug:string;branch:string;service:string}|null}
 
 export function VisitCare({path,timeZone,secret}:{path:string;timeZone:string;secret?:string}) {
   const [data,setData]=useState<Care>()
@@ -50,6 +50,8 @@ export function VisitCare({path,timeZone,secret}:{path:string;timeZone:string;se
         {!secret && plan.state==='draft' && <Button disabled={busy} onClick={()=>void run({...plan,operation:'authorize'})}>Authorize follow-up</Button>}
         {!secret && ['draft','authorized','due'].includes(plan.state) && <Button disabled={busy} onClick={()=>void run({...plan,operation:'revoke'})}>Revoke follow-up</Button>}
       </div>)}
+      {data.rebook && <a href={'/profile/'+encodeURIComponent(data.rebook.slug)+'?'+new URLSearchParams({
+        mode:'booking',branch:data.rebook.branch,service:data.rebook.service})}>Check availability for a new visit</a>}
       {data.reviewAvailable && <div className="booking-notice"><p>You can share an honest review of this visit. External review publishing is unavailable here.</p>
         <Button disabled={busy} onClick={()=>void run({operation:'review-opt-out'})}>Hide review invitation</Button></div>}
     </div>}

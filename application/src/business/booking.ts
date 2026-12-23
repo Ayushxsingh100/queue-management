@@ -224,7 +224,7 @@ export const waitlistRank = `max(min(2,CAST((${DB_NOW}-w.created_at)/86400000 AS
   w.created_at,w.id`
 
 export async function createBooking(store: Store, business: string, data: Record<string,unknown>, requestKey: string, session?: Session,
-  offer?:{ cancelledId:string; waitlistId:string; revision:number; expiresAt:number; attempt:string }) {
+  offer?:{ cancelledId:string; waitlistId:string; revision:number; expiresAt:number; attempt:string },review?:Query) {
   if (!/^[a-zA-Z0-9-]{16,64}$/.test(requestKey) || !validSecret(data.guestKey)) return invalid()
   const branchId=id(data.branchId), serviceId=id(data.serviceId)
   if (data.allocationMode !== undefined && data.allocationMode !== 'auto') return invalid()
@@ -286,7 +286,7 @@ export async function createBooking(store: Store, business: string, data: Record
     AND NOT EXISTS(SELECT 1 FROM booking_waitlist_withdrawals x WHERE x.business_id=w.business_id AND x.waitlist_id=w.id)
     AND a.branch_id=? AND a.service_id=? AND a.staff_id=?)`,
     business,offer.cancelledId,offer.waitlistId,start,secret,offer.revision,offer.expiresAt,offer.attempt,branchId,serviceId,staffId))
-    : allocation ? and(gate,allocation.gate) : gate
+    : and(gate,allocation?.gate??query('1'),review??query('1'))
   const service=await store.first<{questions:string}>(query('SELECT questions FROM operation_services WHERE business_id=? AND id=?',business,serviceId))
   if (!service || (JSON.parse(service.questions) as unknown[]).length !== answers.length) return invalid()
   const appointment=crypto.randomUUID()

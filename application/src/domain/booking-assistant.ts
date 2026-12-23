@@ -50,9 +50,11 @@ function readDate(text:string,zone:string,now:number) {
       ? {date:civil} : {dateIssue:'invalid' as const}
   }
   if (terms(text,['yesterday','बीता कल'])) return {dateIssue:'past' as const}
+  if (/(?:^| )\d{1,2}[/.\-]\d{1,2}(?:[/.\-](?:\d{2}|\d{4}))?(?= |$)/.test(text)) return {dateIssue:'ambiguous' as const}
+  if (terms(text,['parson','parso','परसों']) && !terms(text,['आने वाला परसों','aane wala parson'])) return {dateIssue:'ambiguous' as const}
   if (terms(text,['kal','कल']) && !terms(text,['आने वाला कल','aane wala kal'])) return {dateIssue:'ambiguous' as const}
   const weekday=weekdays.findIndex(names=>terms(text,names))
-  const offset=terms(text,['day after tomorrow'])?2:terms(text,['tomorrow','आने वाला कल','aane wala kal'])?1:
+  const offset=terms(text,['day after tomorrow','आने वाला परसों','aane wala parson'])?2:terms(text,['tomorrow','आने वाला कल','aane wala kal'])?1:
     terms(text,['today','aaj','आज'])?0:weekday>=0?(weekday-new Date(date).getUTCDay()+7)%7:null
   return offset===null ? {} : {date:new Date(date+offset*day).toISOString().slice(0,10)}
 }
@@ -176,8 +178,7 @@ type ParsedRequest = {
   timeIssue?:'invalid'|'ambiguous';extracted:ExtractedCustomerDetails;issue?:never
 } | {issue:'length'|'unsupported';intent?:never;message?:never;date?:never;dateIssue?:never;preference?:never;timeIssue?:never;extracted?:never}
 
-export function parseBookingRequest(input:string,zone:string,now=Date.now()):ParsedRequest {
-  if (input.length>messageLimit) return {issue:'length' as const}
+function readBookingRequest(input:string,zone:string,now:number):ParsedRequest {
   const message=normaliseMessage(input)
   const intents:readonly [Intent,readonly string[]][]=[
     ['recommend',['recommend','suggest','which service','best service','sujhav','konsa','सुझाव','कौन सा']],
@@ -194,6 +195,18 @@ export function parseBookingRequest(input:string,zone:string,now=Date.now()):Par
   const intent=intents.find(([,words])=>terms(message,words))?.[0]
   if (!intent) return {issue:'unsupported' as const}
   return {intent,message,...readDate(message,zone,now),...readTime(message),extracted:extractCustomerDetails(input)}
+}
+
+export function parseBookingRequest(input:string,zone:string,now=Date.now()):ParsedRequest {
+  return input.length>messageLimit ? {issue:'length'} : readBookingRequest(input,zone,now)
+}
+
+export function interpretAdministrativeRequest(input:string,zone:string,now:number) {
+  if(input.length>500) return {issue:'length' as const}
+  if(terms(normaliseMessage(input),medicalSafetyTerms)) return {issue:'clinic-personnel' as const}
+  const request=readBookingRequest(input,zone,now)
+  if(request.issue) return {issue:request.issue}
+  return {intent:request.intent,date:request.date,dateIssue:request.dateIssue,preference:request.preference,timeIssue:request.timeIssue}
 }
 
 function oneEdit(a:string,b:string) {

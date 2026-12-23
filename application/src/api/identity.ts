@@ -22,7 +22,9 @@ import { changeCommunicationPreference, communicationNotificationAccess, communi
 import { changeCustomerVisit, customerDetails, listCustomers, saveCustomer, visitCandidates } from '../business/crm'
 import { exportOperationalReport, operationalReport } from '../business/reporting'
 import { recordVisitFeedback } from '../business/visit-feedback'
-import { changeCustomerMerge } from '../business/customer-merge'
+import { changeCustomerMerge, duplicateCandidates } from '../business/customer-merge'
+import { changeFamilyInvitation, familyInvitations, respondFamilyInvitation } from '../business/family-invitations'
+import { changeDocument, customerDocuments, requestDocumentIntent, reviewDocumentIntent, staffDocuments } from '../business/document-coordination'
 import { financeDesk, financeNavigation, financeSettings, guestFinance, manageFinance } from '../business/finance'
 import { invoiceCommand, invoices, subscriptionCommand, subscriptionView } from '../business/billing'
 import { financialReport } from '../business/financial-report'
@@ -34,6 +36,10 @@ import { appointmentAutomationHistory, replayAppointmentEventJob } from '../busi
 import { reconcileLegacyRecurringJob, recurringJobHistory, replayRecurringJob } from '../business/local-system-jobs'
 import { readIndustryTemplate, saveIndustryTemplate } from '../business/industry-templates'
 import { readAssistantConfiguration, saveAssistantConfiguration } from '../business/assistant-configuration'
+import { confirmVisitReview, createVisitReview, interpretVisitRequest } from '../business/assistant-visit-review'
+import { changeStaffCare, customerCare, respondCustomerCare, staffFollowups } from '../business/local-care'
+import { retentionPreview } from '../business/administrative-retention'
+import { branchHandoffs, guestHandoff } from '../business/reception-handoffs'
 import { appointmentGuard } from '../business/operational-permissions'
 import { admit, localAdmission, type AdmissionAction, type AdmissionVerifier } from './public-admission'
 import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, reconcileCancelledSlot, setWaitlistPriority, waitlistDesk, withdrawWaitlist } from '../business/waitlist'
@@ -420,6 +426,18 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   })
   app.get('/guest/appointments/:id', async c =>
     c.json(await bookingDetails(store,await guestScope(identifier(c.req.param('id')),c.req.header('X-Booking-Key')))))
+  app.get('/guest/appointments/:id/documents',async c=>c.json(await customerDocuments(store,
+    identifier(c.req.param('id')),c.req.header('X-Booking-Key'))))
+  app.post('/guest/appointments/:id/documents/access',async c=>c.json(await requestDocumentIntent(store,
+    identifier(c.req.param('id')),c.req.header('X-Booking-Key'),await input(c)),202))
+  app.post('/guest/appointments/:id/family',async c=>c.json(await respondFamilyInvitation(store,
+    identifier(c.req.param('id')),c.req.header('X-Booking-Key'),await input(c))))
+  app.get('/guest/appointments/:id/handoff',async c=>c.json(await guestHandoff(store,identifier(c.req.param('id')),c.req.header('X-Booking-Key'))))
+  app.post('/guest/appointments/:id/handoff',async c=>c.json(await guestHandoff(store,identifier(c.req.param('id')),
+    c.req.header('X-Booking-Key'),await input(c))))
+  app.get('/guest/appointments/:id/care',async c=>c.json(await customerCare(store,identifier(c.req.param('id')),c.req.header('X-Booking-Key'))))
+  app.post('/guest/appointments/:id/care',async c=>c.json(await respondCustomerCare(store,
+    identifier(c.req.param('id')),c.req.header('X-Booking-Key'),await input(c))))
   app.post('/guest/appointments/:id', async c => {
     const appointmentId=identifier(c.req.param('id')), key=c.req.header('X-Booking-Key')
     const data=await input(c)
@@ -431,6 +449,22 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   })
   app.get('/workspaces/:id/appointments', async c =>
     c.json(await listBookings(store,identifier(c.req.param('id')),await requireSession(c,true),new URL(c.req.url).searchParams)))
+  app.get('/workspaces/:id/appointments/:visit/documents',async c=>c.json(await staffDocuments(store,
+    identifier(c.req.param('id')),identifier(c.req.param('visit')),await requireSession(c))))
+  app.post('/workspaces/:id/appointments/:visit/documents',async c=>c.json(await changeDocument(store,
+    identifier(c.req.param('id')),identifier(c.req.param('visit')),await requireSession(c),await input(c))))
+  app.post('/workspaces/:id/appointments/:visit/documents/access',async c=>c.json(await reviewDocumentIntent(store,
+    identifier(c.req.param('id')),identifier(c.req.param('visit')),await requireSession(c),await input(c))))
+  app.post('/workspaces/:id/appointments/:visit/assistant/interpret',async c=>c.json(await interpretVisitRequest(store,
+    identifier(c.req.param('id')),identifier(c.req.param('visit')),await requireSession(c),await input(c))))
+  app.post('/workspaces/:id/appointments/:visit/assistant/review',async c=>c.json(await createVisitReview(store,
+    identifier(c.req.param('id')),identifier(c.req.param('visit')),await requireSession(c),await input(c)),201))
+  app.post('/workspaces/:id/appointments/:visit/assistant/confirm',async c=>c.json(await confirmVisitReview(store,
+    identifier(c.req.param('id')),identifier(c.req.param('visit')),await requireSession(c),await input(c))))
+  app.get('/workspaces/:id/appointments/:visit/care',async c=>c.json(await staffFollowups(store,identifier(c.req.param('id')),
+    identifier(c.req.param('visit')),await requireSession(c))))
+  app.post('/workspaces/:id/appointments/:visit/care',async c=>c.json(await changeStaffCare(store,identifier(c.req.param('id')),
+    identifier(c.req.param('visit')),await requireSession(c),await input(c))))
   app.post('/workspaces/:id/appointments', async c =>
     c.json(await createBooking(store,identifier(c.req.param('id')),await input(c),c.req.header('Idempotency-Key') ?? '',await requireSession(c,true)),201))
   app.get('/workspaces/:id/booking/catalog',async c=>c.json(await authorizedBookingCatalog(store,identifier(c.req.param('id')),await requireSession(c,true))))
@@ -591,6 +625,20 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     await requireSession(c),identifier(c.req.param('customer')),await input(c))))
   app.post('/workspaces/:id/customers/:customer/merge',async c=>c.json(await changeCustomerMerge(store,identifier(c.req.param('id')),
     await requireSession(c),identifier(c.req.param('customer')),await input(c))))
+  app.get('/workspaces/:id/customers/:customer/duplicates/:branch',async c=>c.json(await duplicateCandidates(store,
+    identifier(c.req.param('id')),identifier(c.req.param('customer')),identifier(c.req.param('branch')),await requireSession(c))))
+  app.get('/workspaces/:id/family/:branch',async c=>c.json(await familyInvitations(store,
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c))))
+  app.post('/workspaces/:id/family/:branch',async c=>c.json(await changeFamilyInvitation(store,
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c),await input(c))))
+  app.get('/workspaces/:id/retention/:branch',async c=>c.json(await retentionPreview(store,
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c))))
+  app.post('/workspaces/:id/retention/:branch',async c=>c.json(await retentionPreview(store,
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c),await input(c))))
+  app.get('/workspaces/:id/handoffs/:branch',async c=>c.json(await branchHandoffs(store,
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c))))
+  app.post('/workspaces/:id/handoffs/:branch',async c=>c.json(await branchHandoffs(store,
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c),await input(c))))
   app.get('/workspaces/:id/reports',async c=>c.json(await operationalReport(store,identifier(c.req.param('id')),
     await requireSession(c),new URL(c.req.url).searchParams)))
   app.get('/workspaces/:id/reports/export',async c=>{

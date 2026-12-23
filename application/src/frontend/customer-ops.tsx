@@ -3,6 +3,7 @@ import { Download, Plus, Printer, X } from 'lucide-react'
 import { Button, EmptyState, Message, SkeletonRows, Status } from './components'
 import { call, describeError, write } from './identity-client'
 import { csvDocument } from '../domain/csv'
+import { CustomerAuthority } from './customer-authority'
 import './customer-ops.css'
 
 interface Customer {
@@ -216,7 +217,7 @@ function CustomerMerge({ path, detail, onChange }: { path: string; detail: Detai
   )
 }
 
-export function CustomerScreen({ business }: { business: string }) {
+export function CustomerScreen({ business, branches=[] }: { business: string; branches?: Named[] }) {
   const path = '/workspaces/' + encodeURIComponent(business) + '/customers'
   const [page, setPage] = useState<CustomerList>()
   const [cursor, setCursor] = useState('')
@@ -386,6 +387,8 @@ export function CustomerScreen({ business }: { business: string }) {
               {active && (
                 <CustomerMerge key={active.customer.id + ':' + active.merges.length} path={path} detail={active} onChange={id => { setSelected(id); setReload(value => value + 1) }} />
               )}
+              {active && <CustomerAuthority key={'authority-'+active.customer.id} business={business} customer={active.customer.id}
+                branches={branches} onMerged={id=>{setSelected(id);setReload(value=>value+1)}} />}
             </div>
           </section>
         )}

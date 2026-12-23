@@ -4,6 +4,10 @@ import { Button, EmptyState, Input, Message, SkeletonRows, Status, type Tone } f
 import { ApiFailure, call, describeError, write } from './identity-client'
 import { AppointmentCheckInQr } from './queue-qr'
 import { VisitNotifications, waitlistEventLabels } from './communications'
+import { VisitDocuments } from './visit-documents'
+import { VisitCare } from './visit-care'
+import { GuestHandoff } from './reception-handoffs'
+import { FamilyInvitationResponse } from './customer-authority'
 import { GuestPayment } from './payment'
 import { AppointmentJobs } from './appointment-jobs'
 import { AdvancedScheduling } from './advanced-scheduling'
@@ -922,6 +926,62 @@ function branchTimeCandidates(value: string, timeZone: string) {
   }))].filter(time => civil(time) === value).sort((a, b) => a - b)
 }
 
+function StaffVisitAssistant({path,appointment,onChanged}:{path:string;appointment:Appointment;onChanged:()=>void}) {
+  const [intent,setIntent]=useState<'cancel'|'reschedule'>()
+  const [review,setReview]=useState<{review:string;confirmation:string;operation:string;start:number;zone:string}>()
+  const [message,setMessage]=useState('')
+  const [busy,setBusy]=useState(false)
+  async function interpret(input:string) {
+    setIntent(undefined);setReview(undefined);setMessage('');setBusy(true)
+    try {
+      const result=await write<{intent?:string;issue?:string;dateIssue?:string;timeIssue?:string}>(path+'/interpret',{message:input})
+      if(result.issue==='clinic-personnel') setMessage('Please contact qualified clinic personnel.')
+      else if(result.intent==='cancel' || result.intent==='reschedule') {
+        setIntent(result.intent)
+        if(result.dateIssue||result.timeIssue) setMessage('Select an explicit date and time for review.')
+      } else setMessage('Use this appointment’s assistant to review a cancellation or a new time.')
+    } catch(error){setMessage(bookingError(error))}
+    finally{setBusy(false)}
+  }
+  async function prepare(start?:number) {
+    setBusy(true);setMessage('')
+    try {setReview(await write(path+'/review',{operation:intent,revision:appointment.version,start}))}
+    catch(error){setMessage(bookingError(error))}
+    finally{setBusy(false)}
+  }
+  async function confirm() {
+    if(!review)return
+    setBusy(true);setMessage('')
+    try {
+      await write(path+'/confirm',{review:review.review,confirmation:review.confirmation})
+      setMessage('Appointment change committed.');setReview(undefined);setIntent(undefined);onChanged()
+    } catch(error){setMessage(bookingError(error));setReview(undefined)}
+    finally{setBusy(false)}
+  }
+  return <details className="mt-3">
+    <summary>Appointment assistant</summary>
+    <form className="booking-form" onSubmit={event=>{
+      event.preventDefault()
+      const input=String(new FormData(event.currentTarget).get('request')??'')
+      event.currentTarget.reset()
+      void interpret(input)
+    }}>
+      <Field label="Booking request in English, Hindi or Hinglish"><input name="request" className="ui-input" required maxLength={500} /></Field>
+      <Button type="submit" disabled={busy}>Interpret request</Button>
+    </form>
+    {message && <p role="status">{message}</p>}
+    {intent==='cancel' && !review && <Button disabled={busy} onClick={()=>void prepare()}>Review cancellation</Button>}
+    {intent==='reschedule' && !review && <RescheduleForm appointment={appointment} busy={busy} save={time=>void prepare(time)}
+      close={()=>setIntent(undefined)} />}
+    {review && <div className="booking-notice">
+      <p>{review.operation==='cancel'?'Cancel':'Move'} {appointment.serviceName} at {appointment.branchName} to review time{' '}
+        {new Intl.DateTimeFormat(undefined,{timeZone:review.zone,dateStyle:'medium',timeStyle:'short'}).format(review.start)}.</p>
+      <Button disabled={busy} onClick={()=>void confirm()}>Confirm reviewed change</Button>
+      <Button disabled={busy} onClick={()=>setReview(undefined)}>Back to selection</Button>
+    </div>}
+  </details>
+}
+
 function RescheduleForm({ appointment, busy, save, close }: {
   appointment: Appointment; busy: boolean; save: (start: number) => void; close: () => void
 }) {
@@ -1100,6 +1160,10 @@ export function GuestAppointment({ id }: { id: string }) {
       </div>
       {detail?.status === 'confirmed' && key && <AppointmentCheckInQr privateLink={guestHref(id, key)} />}
       {detail && key && <VisitNotifications path={path + '/communications'} secret={key} header="X-Booking-Key" />}
+      {detail && key && <VisitDocuments key={id} path={path+'/documents'} secret={key} />}
+      {detail && key && <FamilyInvitationResponse path={path+'/family'} secret={key} />}
+      {detail && key && <GuestHandoff path={path+'/handoff'} secret={key} />}
+      {detail?.status==='completed' && key && <VisitCare path={path+'/care'} timeZone={detail.timeZone??'UTC'} secret={key} />}
       {detail && key && <GuestPayment key={id + ':' + key} path={path + '/payment'} secret={key} header="X-Booking-Key" />}
     </section>
   )
@@ -1462,6 +1526,11 @@ export function Appointments({ id, canCreate = false, policyBranches }: {
               </form>
             )}
             {active.status === 'cancelled' && active.start > Date.now() && <WaitlistDesk key={active.id} endpoint={base} appointment={active} />}
+            <VisitDocuments key={'documents-'+active.id} path={path+'/'+encodeURIComponent(active.id)+'/documents'} />
+            {active.status==='completed' && <VisitCare key={'care-'+active.id} path={path+'/'+encodeURIComponent(active.id)+'/care'}
+              timeZone={active.timeZone??'UTC'} />}
+            {canCancel(active) && <StaffVisitAssistant key={'assistant-'+active.id} appointment={active}
+              path={path+'/'+encodeURIComponent(active.id)+'/assistant'} onChanged={()=>setRevision(value=>value+1)} />}
           </section>
         )}
       </div>

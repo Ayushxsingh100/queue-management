@@ -25,6 +25,7 @@ import { BookingWidget } from './booking-widget'
 import { CommunicationsDesk } from './communications'
 import { AppearanceButton, Button, Input, Message, ProductMark, SkeletonRows } from './components'
 import { CustomerScreen, OperationsReport } from './customer-ops'
+import { ReceptionInbox } from './reception-handoffs'
 import { useAppearance } from './design/theme'
 import { EvaluationGateScreen } from './evaluation-gate'
 import { FinanceDesk } from './finance-desk'
@@ -571,6 +572,7 @@ function WorkspaceScreen({
               <div><h1>Calendar</h1><p>Manage scheduled appointments, rescheduling, recurring series, and branch booking policy.</p></div>
             </div>
             <Appointments key={active} id={active} canCreate policyBranches={manager ? detail?.branches : undefined} />
+            <ReceptionInbox key={'reception-'+active} business={active} branches={detail?.branches??[]} />
           </div>
         )}
 
@@ -606,7 +608,7 @@ function WorkspaceScreen({
             <div className="sv-page-head" style={{ paddingInline: 0 }}>
               <div><h1>Customers</h1><p>Search customer profiles, inspect visit history, link visits, and manage merges.</p></div>
             </div>
-            <CustomerScreen key={active} business={active} />
+            <CustomerScreen key={active} business={active} branches={detail?.branches} />
           </div>
         )}
 

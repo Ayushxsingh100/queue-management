@@ -9,6 +9,7 @@ import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identi
 import { Rejected } from '../identity/protocol'
 import { operationalGuard } from './operational-permissions'
 import { integer, text } from './operations-input'
+import { careDispatchSource, careOperation, careWorkKey } from './local-care'
 import { query, type Store } from '../persistence/d1/store'
 import { cycleKey, dispatchBranch, fanoutRecipients, isIsolatedOperation, originalWorkDue, reminderOperation, selectNewWork, workKey } from './recurring-work'
 
@@ -96,10 +97,12 @@ const baseOptedIn = (capability?: SystemJobCapability) =>
 const pendingReplay=`EXISTS(SELECT 1 FROM local_system_job_replays r WHERE r.business_id=c.business_id
   AND r.branch_id=c.branch_id AND r.capability=c.capability AND r.cycle=c.cycle AND r.consumed_at IS NULL)`
 
-function isolatedClaim(cap:Exclude<Parameters<typeof selectNewWork>[0],typeof reminderOperation>,lease:string,skipEmpty:boolean) {
+function isolatedClaim(cap:Exclude<Parameters<typeof selectNewWork>[0],typeof reminderOperation|typeof careOperation>,lease:string,skipEmpty:boolean) {
   const alternate=cap==='notification-dispatch'
   const chosenOperation=alternate
-    ? `CASE WHEN json_array_length(reminders)>0 AND (generation%2=0 OR json_array_length(fresh)=0)
+    ? `CASE WHEN json_array_length(care)>0 AND (generation%3=2 OR (json_array_length(fresh)=0 AND json_array_length(reminders)=0))
+        THEN '${careOperation}'
+      WHEN json_array_length(reminders)>0 AND (generation%2=0 OR json_array_length(fresh)=0)
         THEN '${reminderOperation}' ELSE '${cap}' END`
     : `'${cap}'`
   return query(`WITH candidates AS MATERIALIZED (
@@ -111,17 +114,19 @@ function isolatedClaim(cap:Exclude<Parameters<typeof selectNewWork>[0],typeof re
         ORDER BY (c.state='dead_letter') DESC,w.next_at,c.cycle LIMIT 1) AS resume,
       ${selectNewWork(cap)} AS fresh,
       ${alternate ? selectNewWork(reminderOperation) : "'[]'"} AS reminders,
+      ${alternate ? selectNewWork(careOperation) : "'[]'"} AS care,
       coalesce((SELECT t.last_claimed FROM appointment_automation_turns t WHERE t.business_id=g.business_id),0) AS last_claimed
     FROM local_system_job_grants g WHERE g.capability=? AND ${baseOptedIn(cap)} AND g.next_at<=${DB_NOW}
       AND (g.lease_until IS NULL OR g.lease_until<=${DB_NOW})
   ), picked AS MATERIALIZED (
     SELECT *,${chosenOperation} AS next_operation FROM candidates
-    WHERE ?=0 OR resume IS NOT NULL OR json_array_length(fresh)>0 OR json_array_length(reminders)>0
+    WHERE ?=0 OR resume IS NOT NULL OR json_array_length(fresh)>0 OR json_array_length(reminders)>0 OR json_array_length(care)>0
     ORDER BY last_claimed,next_at,business_id,branch_id LIMIT 1
   ), work AS MATERIALIZED (
     SELECT p.business_id,p.branch_id,p.capability,p.resume,
       coalesce(c.operation,p.next_operation) AS operation,
-      nullif(coalesce(w.work,CASE WHEN p.next_operation='${reminderOperation}' THEN p.reminders ELSE p.fresh END),'[]') AS members,
+      nullif(coalesce(w.work,CASE p.next_operation WHEN '${reminderOperation}' THEN p.reminders
+        WHEN '${careOperation}' THEN p.care ELSE p.fresh END),'[]') AS members,
       coalesce(c.state='dead_letter',0) AS replay,
       coalesce(c.state='dead_letter' OR c.previous_cycle IS NOT NULL,0) AS linked_replay,
       CASE WHEN c.state IN ('leased','retry_due') THEN min(c.deadline,${DB_NOW}+30000) ELSE ${DB_NOW}+30000 END AS until
@@ -284,6 +289,12 @@ export async function finishLocalJob(store: Store, claim: Claim, outcome: 'compl
           AND NOT EXISTS(SELECT 1 ${fanoutRecipients}) AND ${proof} AND ${activeGrant}`,
         claim.business_id,members,...identity,...fenceValues),
       )
+    } else if (cap==='notification-dispatch' && claim.operation===careOperation) {
+      const source=careDispatchSource.replace(/^FROM /,'FROM local_system_job_grants g CROSS JOIN ')
+      workQueries.push(query(`INSERT INTO appointment_followup_receipts
+        SELECT f.business_id,f.appointment_id,f.id,f.revision,${DB_NOW} ${source}
+          AND ${member(careWorkKey)} AND ${fence} AND ${proof} AND ${baseOptedIn(cap)}
+        ON CONFLICT DO NOTHING`,members,...fenceValues,...identity))
     } else if (cap === 'notification-dispatch' || cap === 'customer-followup') {
       const isReconciliation=claim.operation===reminderOperation
       if(isReconciliation) workQueries.push(...reconcileClaimedReminders(claim.business_id,claim.branch_id,members,
@@ -417,17 +428,21 @@ export async function replayRecurringJob(store:Store,business:string,branch:stri
     throw new Rejected(400,'invalid_job_limit')
   }
   const key=[business,branch,cap] as const
-  const eligible=cap==='notification-dispatch'
-    ? `((c.operation='notification-dispatch' AND ${originalWorkDue(cap)})
-        OR (c.operation='${reminderOperation}' AND ${originalWorkDue(reminderOperation)}))`
-    : `c.operation='${cap}' AND ${originalWorkDue(cap)}`
-  const ready=and(cycleAccess(session,business,branch),query(`EXISTS(SELECT 1 FROM local_system_job_grants g
+  const scope=cycleAccess(session,business,branch)
+  const row=await store.first<{operation:string}>(query(`SELECT operation FROM local_system_job_cycles
+    WHERE business_id=? AND branch_id=? AND capability=? AND cycle=? AND ${scope.text}`,...key,cycle,...scope.values))
+  if(!row || !isIsolatedOperation(row.operation) ||
+    (row.operation!==cap && !(cap==='notification-dispatch' && (row.operation===reminderOperation || row.operation===careOperation)))) {
+    throw new Rejected(409,'appointment_change_unavailable')
+  }
+  const ready=and(scope,query(`EXISTS(SELECT 1 FROM local_system_job_grants g
     JOIN local_system_job_cycles c ON ${cycleKey}
     JOIN local_system_cycle_work w ON ${workKey}
     WHERE g.business_id=? AND g.branch_id=? AND g.capability=? AND c.cycle=? AND c.state='dead_letter'
-      AND ${baseOptedIn(cap)} AND ${eligible}
+      AND ${baseOptedIn(cap)} AND c.operation=? AND ${originalWorkDue(row.operation)}
       AND NOT EXISTS(SELECT 1 FROM local_system_job_replays r
-        WHERE r.business_id=c.business_id AND r.branch_id=c.branch_id AND r.capability=c.capability AND r.cycle=c.cycle))`,...key,cycle))
+        WHERE r.business_id=c.business_id AND r.branch_id=c.branch_id AND r.capability=c.capability AND r.cycle=c.cycle))`,
+  ...key,cycle,row.operation))
   const committed=await guardedWrite(store,{type:'automation.recurring.replay',actor:session.userId,business},ready,gate=>[
     query(`INSERT INTO local_system_job_replays SELECT ?,?,?,?,?,${DB_NOW},NULL WHERE ${gate.text}`,
       ...key,cycle,session.userId,...gate.values),

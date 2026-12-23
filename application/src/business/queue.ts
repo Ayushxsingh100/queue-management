@@ -1,5 +1,6 @@
 import { bookingDay } from './availability'
 import { guestScope } from './booking'
+import { independentQueueProof } from './guest-provenance'
 import { id, integer, nullableId, schedule, text, invalid } from './operations-input'
 import { workspaceGuard, workspaceReadGuard } from './profile'
 import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
@@ -375,7 +376,8 @@ export async function walkInCatalog(store:Store,business:string) {
 type Join={laneId:string;serviceId:string;staffId:string|null;appointmentId:string|null;customerName:string;keyDigest:string}
 export type QueueNotifier = (businessId:string,lanes:readonly string[],forceRevalidate?:boolean)=>void
 
-async function join(store:Store,business:string,data:Join,requestKey:string,scope:Query, actors: string|null,notify?:QueueNotifier,candidateCheckIn=false) {
+async function join(store:Store,business:string,data:Join,requestKey:string,scope:Query, actors: string|null,notify?:QueueNotifier,candidateCheckIn=false,
+  visitAuthority=query('1')) {
   if(!/^[a-zA-Z0-9-]{16,64}$/.test(requestKey)) return invalid()
   const lane=await laneById(store,business,data.laneId,scope)
   const stamp=Date.now(), day=bookingDay(lane.timeZone,stamp)
@@ -397,7 +399,7 @@ async function join(store:Store,business:string,data:Join,requestKey:string,scop
       AND gf.family_kind='appointment' AND gf.family_visit_id=a.id
       AND (gf.fully_revoked=1 OR (?=0 AND gf.legacy_proof_revoked=1)))))`,
     business,data.appointmentId,lane.branchId,data.serviceId,data.staffId,data.keyDigest,data.customerName,
-    lane.arrivalMinutes*minute,lane.arrivalMinutes*minute,actors?1:0,candidateCheckIn?1:0) : query('1'))
+    lane.arrivalMinutes*minute,lane.arrivalMinutes*minute,actors?1:0,candidateCheckIn?1:0) : query('1'),visitAuthority)
   const inserted=query('EXISTS(SELECT 1 FROM queue_entries WHERE business_id=? AND id=?)',business,entry)
   try {
     await store.batch([
@@ -420,8 +422,8 @@ async function join(store:Store,business:string,data:Join,requestKey:string,scop
   } catch(error) { if(isConstraint(error,'queue_') || isConstraint(error,'appointment_') || isConstraint(error,'UNIQUE constraint failed')) throw conflict(); throw error }
   const row=await store.first<{id:string;token:number;day:string;status:string;fingerprint:string}>(query(`
     SELECT e.id,e.token,e.local_day AS day,e.status,r.fingerprint FROM queue_receipts r JOIN queue_entries e
-      ON e.business_id=r.business_id AND e.id=r.entry_id WHERE r.business_id=? AND r.request_key=? AND ${scope.text}`,
-    business,requestKey,...scope.values))
+      ON e.business_id=r.business_id AND e.id=r.entry_id WHERE r.business_id=? AND r.request_key=? AND ${scope.text} AND ${visitAuthority.text}`,
+    business,requestKey,...scope.values,...visitAuthority.values))
   if(!row || row.fingerprint!==fingerprint) throw conflict()
   notify?.(business,[lane.id])
   return {id:row.id,token:row.token,day:row.day,status:row.status}
@@ -450,10 +452,12 @@ export async function checkIn(store:Store,input:Record<string,unknown>,key:strin
     FROM appointments a WHERE ${locator.text}`,...locator.values))
   if(!row) throw inaccessible()
   const authority=owner ? operationalGuard(owner.session,row.businessId,'appointment.check-in',{branch:query('?',row.branchId)},true) : activeBusiness(row.businessId)
+  const currentVisit=query(`EXISTS(SELECT 1 FROM appointments a WHERE a.business_id=? AND a.branch_id=? AND ${locator.text})`,
+    row.businessId,row.branchId,...locator.values)
   if(row.passId) {
     const pass=await store.first<{id:string;token:number;day:string;status:string}>(query(`
-      SELECT id,token,local_day AS day,status FROM queue_entries WHERE business_id=? AND id=? AND ${authority.text}`,
-      row.businessId,row.passId,...authority.values))
+      SELECT id,token,local_day AS day,status FROM queue_entries WHERE business_id=? AND id=? AND ${authority.text} AND ${currentVisit.text}`,
+      row.businessId,row.passId,...authority.values,...currentVisit.values))
     if(!pass) throw inaccessible()
     return pass
   }
@@ -465,7 +469,7 @@ export async function checkIn(store:Store,input:Record<string,unknown>,key:strin
   const laneId=nullableId(input.laneId) ?? lanes[0]?.id
   if(!laneId) throw conflict()
   return join(store,row.businessId,{laneId,serviceId:row.serviceId,staffId:row.staffId,appointmentId,
-    customerName:row.name,keyDigest:row.secret},key,authority,owner?.session.userId ?? null,notify,Boolean(verifiedScope))
+    customerName:row.name,keyDigest:row.secret},key,authority,owner?.session.userId ?? null,notify,Boolean(verifiedScope),currentVisit)
 }
 
 const laneTransitions: Readonly<Record<string, readonly [string,string]>> = {
@@ -736,6 +740,7 @@ async function changeVisitor(store:Store,business:string,lane:Lane,scope:Query,s
 export async function guestAccess(entryId:string,key:string|undefined) {
   if(!validSecret(key)) throw inaccessible()
   return query('e.id=? AND e.guest_digest=? AND e.joined_at>'+DB_NOW+'-604800000 AND '+
+    independentQueueProof+' AND NOT EXISTS(SELECT 1 FROM restore_quarantine) AND '+
     "EXISTS(SELECT 1 FROM businesses t WHERE t.id=e.business_id AND t.status='active') AND "+
     'EXISTS(SELECT 1 FROM operation_branches b WHERE b.business_id=e.business_id AND b.id=e.branch_id AND b.active=1) AND '+
     `NOT EXISTS(SELECT 1 FROM guest_credential_states gs WHERE gs.business_id=e.business_id

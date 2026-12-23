@@ -2,8 +2,10 @@ import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identi
 import { Rejected } from '../identity/protocol'
 import { query, type Query, type Store } from '../persistence/d1/store'
 import { guestScope } from './booking'
+import { directAppointmentProof } from './guest-provenance'
 import { operationalGuard } from './operational-permissions'
 import { flag, id, integer, invalid } from './operations-input'
+import { eligibleReviewDestination, reviewDestination } from './review-destinations'
 
 const live=query(`NOT EXISTS(SELECT 1 FROM restore_quarantine) AND EXISTS(SELECT 1 FROM operation_branches b
   WHERE b.business_id=a.business_id AND b.id=a.branch_id AND b.active=1)`)
@@ -19,7 +21,7 @@ export const careDispatchSource=`${followups}
   JOIN communication_preferences c ON c.business_id=a.business_id AND c.kind='appointment' AND c.visit_id=a.id
   WHERE f.business_id=g.business_id AND f.branch_id=g.branch_id AND f.state='authorized'
     AND f.due_at<=${DB_NOW} AND f.expires_at>${DB_NOW} AND c.enabled=1 AND a.status='completed'
-    AND NOT EXISTS(SELECT 1 FROM scheduling_dependent_bookings d WHERE d.business_id=a.business_id AND d.appointment_id=a.id)
+    AND ${directAppointmentProof}
     AND NOT EXISTS(SELECT 1 FROM guest_credential_families d WHERE d.business_id=a.business_id
       AND d.family_kind='appointment' AND d.family_visit_id=a.id AND d.fully_revoked=1)
     AND EXISTS(SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id AND u.status='active'
@@ -34,8 +36,7 @@ const currentStaff=(session:Session,business:string,visit:string,write=false)=>a
   operationalGuard(session,business,write?'queue.configure':'appointment.read',{branch:query('a.branch_id')},write))
 
 async function currentGuest(visit:string,key:string|undefined) {
-  return and(await guestScope(visit,key),live,eligible,consent,query(`NOT EXISTS(SELECT 1 FROM scheduling_dependent_bookings d
-    WHERE d.business_id=a.business_id AND d.appointment_id=a.id)`))
+  return and(await guestScope(visit,key),live,eligible,consent)
 }
 
 function readFollowups(store:Store,scope:Query,staff:boolean) {
@@ -88,11 +89,12 @@ export async function changeStaffCare(store:Store,business:string,visit:string,s
 }
 
 const reviewEnabled=query(`EXISTS(SELECT 1 FROM branch_review_policy p WHERE p.business_id=a.business_id
-  AND p.branch_id=a.branch_id AND p.enabled=1) AND a.ends_at>${DB_NOW}-2592000000`)
+  AND p.branch_id=a.branch_id AND p.enabled=1) AND a.ends_at>${DB_NOW}-2592000000
+  AND NOT EXISTS(SELECT 1 FROM branch_review_destinations d WHERE d.business_id=a.business_id AND d.branch_id=a.branch_id)`)
 
 export async function customerCare(store:Store,visit:string,key:string|undefined) {
   const scope=await currentGuest(visit,key)
-  const [followup,invite,rebook]=await Promise.all([readFollowups(store,scope,false),store.first<{optedOut:number}>(query(
+  const [followup,invite,rebook,destination]=await Promise.all([readFollowups(store,scope,false),store.first<{optedOut:number}>(query(
     `SELECT coalesce(r.opted_out,0) AS optedOut FROM appointments a LEFT JOIN appointment_review_choices r
       ON r.business_id=a.business_id AND r.appointment_id=a.id WHERE ${scope.text} AND ${reviewEnabled.text}`,...scope.values)),
     store.first<{slug:string;branch:string;service:string}>(query(
@@ -100,15 +102,25 @@ export async function customerCare(store:Store,visit:string,key:string|undefined
         JOIN businesses b ON b.id=a.business_id JOIN business_profiles p ON p.business_id=a.business_id
         WHERE ${scope.text} AND p.published=1 AND coalesce(json_extract(p.profile_json,'$.operatingStatus'),'open')='open'
         AND EXISTS(SELECT 1 FROM appointment_eligibility e
-          WHERE e.business_id=a.business_id AND e.branch_id=a.branch_id AND e.service_id=a.service_id)`,...scope.values))])
-  return {followup,reviewAvailable:Boolean(invite && !invite.optedOut),rebook:rebook??null}
+          WHERE e.business_id=a.business_id AND e.branch_id=a.branch_id AND e.service_id=a.service_id)`,...scope.values)),
+    eligibleReviewDestination(store,scope)])
+  return {followup,reviewAvailable:Boolean(destination || (invite && !invite.optedOut)),
+    reviewDestinationRevision:destination?.revision,rebook:rebook??null}
 }
 
 export async function respondCustomerCare(store:Store,visit:string,key:string|undefined,data:Record<string,unknown>) {
   const scope=await currentGuest(visit,key)
+  if(data.operation==='review-open') {
+    const revision=integer(data.revision,1,Number.MAX_SAFE_INTEGER)
+    const destination=await eligibleReviewDestination(store,scope)
+    if(!destination || destination.revision!==revision) throw conflict()
+    return {destination:reviewDestination(destination.destination)}
+  }
   if(data.operation==='review-opt-out') {
     const changed=await store.first(query(`INSERT INTO appointment_review_choices
-      SELECT a.business_id,a.id,1,${DB_NOW} FROM appointments a WHERE ${scope.text} AND ${reviewEnabled.text}
+      SELECT a.business_id,a.id,1,${DB_NOW} FROM appointments a WHERE ${scope.text} AND
+      ((${reviewEnabled.text}) OR (a.ends_at>${DB_NOW}-2592000000 AND EXISTS(SELECT 1 FROM branch_review_destinations d
+        WHERE d.business_id=a.business_id AND d.branch_id=a.branch_id AND d.enabled=1)))
       ON CONFLICT DO NOTHING RETURNING appointment_id`,...scope.values))
     if(!changed) throw conflict()
     return {saved:true}

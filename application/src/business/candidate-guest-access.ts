@@ -5,6 +5,7 @@ import { changeCommunicationPreference, guestCommunications } from './communicat
 import { operationalGuard } from './operational-permissions'
 import { id, integer, text } from './operations-input'
 import { checkIn, guestAccess, queuePass, type QueueNotifier } from './queue'
+import { directAppointmentProof, independentQueueProof, type VerifiedAppointmentProof } from './guest-provenance'
 import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
 import { digest, randomSecret, Rejected, validSecret } from '../identity/protocol'
 import { query, type Query, type Store } from '../persistence/d1/store'
@@ -209,16 +210,21 @@ export async function issueCandidateExchange(
     WHERE ${familyJoinSql(row)} AND (gf.fully_revoked=1${usingLegacy ? ' OR gf.legacy_proof_revoked=1' : ''}))`
   const genExpr = `coalesce((SELECT gs.generation FROM guest_credential_states gs WHERE gs.business_id=${row}.business_id AND gs.kind=? AND gs.visit_id=${row}.id),1)`
   const secGenExpr = `coalesce((SELECT gf.security_generation FROM guest_credential_families gf WHERE ${familyJoinSql(row)}),1)`
+  const provenance=usingLegacy ? query('0') : query(`EXISTS(SELECT 1 FROM candidate_guest_access g
+    WHERE g.business_id=${row}.business_id AND g.kind=? AND g.visit_id=${row}.id AND g.session_digest=? AND g.beneficiary_verified=1)`,
+    kind,await digest(sessionToken!))
   const result = await store.batch([query(`INSERT INTO candidate_guest_pending_exchanges(
-      business_id,kind,visit_id,exchange_digest,exchange_expires,issued_reason,actor_id,claim_id,claimed_at,created_at,credential_generation,family_security_generation
+      business_id,kind,visit_id,exchange_digest,exchange_expires,issued_reason,actor_id,claim_id,claimed_at,created_at,
+      credential_generation,family_security_generation,beneficiary_verified
     )
-    SELECT ${row}.business_id,?,${row}.id,?,${DB_NOW}+300000,'exchange',NULL,NULL,NULL,${DB_NOW},${genExpr},${secGenExpr}
+    SELECT ${row}.business_id,?,${row}.id,?,${DB_NOW}+300000,'exchange',NULL,NULL,NULL,${DB_NOW},${genExpr},${secGenExpr},${provenance.text}
     FROM ${table} WHERE ${access.text} AND NOT EXISTS(SELECT 1 FROM restore_quarantine) AND ${linkedNotRevoked} AND ${familyNotRevoked}
       AND EXISTS(SELECT 1 FROM operation_branches b WHERE b.business_id=${row}.business_id AND b.id=${row}.branch_id AND b.active=1)
     ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET exchange_digest=excluded.exchange_digest,
       exchange_expires=excluded.exchange_expires,issued_reason='exchange',actor_id=NULL,claim_id=NULL,claimed_at=NULL,
-      created_at=excluded.created_at,credential_generation=excluded.credential_generation,family_security_generation=excluded.family_security_generation`,
-  kind, await digest(exchange), kind, ...access.values)])
+      created_at=excluded.created_at,credential_generation=excluded.credential_generation,family_security_generation=excluded.family_security_generation,
+      beneficiary_verified=excluded.beneficiary_verified`,
+  kind, await digest(exchange), kind, ...provenance.values,...access.values)])
   if (result[0]?.meta.changes !== 1) throw unavailable()
   return exchange
 }
@@ -233,6 +239,8 @@ export async function consumeCandidateExchange(store: Store, kind: GuestVisit, v
     LEFT JOIN appointments a ON a.business_id=p.business_id AND a.id=p.visit_id AND ?= 'appointment'
     LEFT JOIN queue_entries e ON e.business_id=p.business_id AND e.id=p.visit_id AND ?= 'queue' AND e.joined_at>${DB_NOW}-604800000
     WHERE t.id=p.business_id AND t.status='active' AND b.id=coalesce(a.branch_id,e.branch_id)
+      AND (p.beneficiary_verified=1 OR (a.id IS NOT NULL AND ${directAppointmentProof})
+        OR (e.id IS NOT NULL AND ${independentQueueProof}))
       AND NOT EXISTS(SELECT 1 FROM guest_credential_states gs WHERE gs.business_id=p.business_id
         AND ((gs.kind=p.kind AND gs.visit_id=p.visit_id)
           OR (p.kind='appointment' AND gs.kind='queue' AND EXISTS(SELECT 1 FROM queue_entries qe WHERE qe.business_id=p.business_id AND qe.appointment_id=p.visit_id AND qe.id=gs.visit_id))
@@ -248,12 +256,13 @@ export async function consumeCandidateExchange(store: Store, kind: GuestVisit, v
       AND NOT EXISTS(SELECT 1 FROM restore_quarantine) AND ${validTenant}`,
     claimId, kind, visit, exchangeDigest, kind, kind),
     query(`INSERT INTO candidate_guest_access(
-        business_id,kind,visit_id,appointment_id,entry_id,exchange_digest,exchange_expires,session_digest,session_expires,credential_generation,family_security_generation
+        business_id,kind,visit_id,appointment_id,entry_id,exchange_digest,exchange_expires,session_digest,session_expires,
+        credential_generation,family_security_generation,beneficiary_verified
       )
       SELECT p.business_id,p.kind,p.visit_id,
         CASE WHEN p.kind='appointment' THEN p.visit_id END,
         CASE WHEN p.kind='queue' THEN p.visit_id END,
-        p.exchange_digest,0,?,${DB_NOW}+43200000,p.credential_generation,p.family_security_generation
+        p.exchange_digest,0,?,${DB_NOW}+43200000,p.credential_generation,p.family_security_generation,p.beneficiary_verified
       FROM candidate_guest_pending_exchanges p
       WHERE p.kind=? AND p.visit_id=? AND p.claim_id=?
       ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET
@@ -262,7 +271,7 @@ export async function consumeCandidateExchange(store: Store, kind: GuestVisit, v
         session_digest=excluded.session_digest,
         session_expires=excluded.session_expires,
         credential_generation=excluded.credential_generation,
-        family_security_generation=excluded.family_security_generation`,
+        family_security_generation=excluded.family_security_generation,beneficiary_verified=excluded.beneficiary_verified`,
     sessionDigest, kind, visit, claimId),
     query(`UPDATE guest_recovery_events SET status='consumed'
       WHERE (business_id,kind,visit_id) IN (
@@ -309,11 +318,17 @@ async function sessionScope(kind: GuestVisit, visit: string, token: string | und
     JOIN operation_branches b ON b.business_id=g.business_id AND b.id=${alias}.branch_id AND b.active=1
     WHERE g.business_id=${alias}.business_id AND g.visit_id=${alias}.id AND g.kind=?
       AND g.session_digest=? AND g.session_expires>${DB_NOW}
+      AND (g.beneficiary_verified=1 OR ${kind==='appointment' ? directAppointmentProof : independentQueueProof})
       AND NOT EXISTS(SELECT 1 FROM guest_credential_states gs WHERE gs.business_id=${alias}.business_id
         AND (gs.fully_revoked=1 OR (gs.kind=g.kind AND gs.visit_id=g.visit_id AND gs.generation>g.credential_generation))
         AND (${linkedCredentialFilter(alias)}))
       AND NOT EXISTS(SELECT 1 FROM guest_credential_families gf WHERE ${familyJoinSql(alias)}
         AND (gf.fully_revoked=1 OR gf.security_generation>g.family_security_generation)))`, visit, kind, await digest(token))
+}
+
+export async function verifiedAppointmentProof(visit:string,token:string|undefined):Promise<VerifiedAppointmentProof> {
+  const scope=await sessionScope('appointment',visit,token)
+  return {scope,requesterDigest:await digest(token!)}
 }
 
 export async function candidateGuestPass(store: Store, kind: GuestVisit, visit: string, token: string | undefined) {
@@ -341,9 +356,12 @@ async function candidateActionInput(data:Record<string,unknown>) {
 }
 
 export async function issueCandidateAppointmentAction(store:Store,visit:string,token:string|undefined,input:Record<string,unknown>) {
-  const scope=await sessionScope('appointment',visit,token)
+  return issueGuestAppointmentAction(store,await sessionScope('appointment',visit,token),'candidate-appointment:'+token,input)
+}
+
+export async function issueGuestAppointmentAction(store:Store,scope:Query,actorKey:string,input:Record<string,unknown>) {
   const {operation,revision,fingerprint}=await candidateActionInput(input)
-  const audience=await digest('candidate-appointment:'+token)
+  const audience=await digest(actorKey)
   const action=randomSecret()
   const proof=await digest(action)
   const result=await store.first(query(`INSERT INTO appointment_action_intents
@@ -359,11 +377,11 @@ export async function issueCandidateAppointmentAction(store:Store,visit:string,t
   return {action}
 }
 
-async function executeCandidateAppointmentAction(store:Store,scope:Query,token:string|undefined,input:Record<string,unknown>) {
+export async function executeGuestAppointmentAction(store:Store,scope:Query,actorKey:string,input:Record<string,unknown>) {
   if(!validSecret(input.action)) throw unavailable()
   const {operation,revision,response,fingerprint,data}=await candidateActionInput(input)
   const proof=await digest(input.action)
-  const audience=await digest('candidate-appointment:'+token)
+  const audience=await digest(actorKey)
   const current=`i.business_id=a.business_id AND i.appointment_id=a.id AND i.digest=? AND i.audience=?
     AND i.operation=? AND i.fingerprint=? AND i.revision=? AND i.expires_at>${DB_NOW}`
   const values=[proof,audience,operation,fingerprint,revision] as const
@@ -438,7 +456,7 @@ export async function changeCandidateAppointment(
 ) {
   const scope = await sessionScope('appointment', visit, token)
   if (data.operation==='cancel' || data.operation==='reschedule' || data.operation==='attendance') {
-    return executeCandidateAppointmentAction(store,scope,token,data)
+    return executeGuestAppointmentAction(store,scope,'candidate-appointment:'+token,data)
   }
   if (data.operation === 'check-in') {
     return checkIn(store, { appointmentId: visit }, idempotencyKey, undefined, undefined, notify, scope)
@@ -510,17 +528,19 @@ export async function issueStaffGuestRecovery(
         recoveryMode,
       }),
       query(`INSERT INTO candidate_guest_pending_exchanges(
-          business_id,kind,visit_id,exchange_digest,exchange_expires,issued_reason,actor_id,claim_id,claimed_at,created_at,credential_generation,family_security_generation
+          business_id,kind,visit_id,exchange_digest,exchange_expires,issued_reason,actor_id,claim_id,claimed_at,created_at,
+          credential_generation,family_security_generation,beneficiary_verified
         )
         SELECT ?,?,?,?,${DB_NOW}+300000,'staff-recovery',?,NULL,NULL,${DB_NOW},
           coalesce((SELECT gs.generation FROM guest_credential_states gs WHERE gs.business_id=? AND gs.kind=? AND gs.visit_id=?),?),
-          ?
+          ?,?
         WHERE ${approved.text}
         ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET exchange_digest=excluded.exchange_digest,
           exchange_expires=excluded.exchange_expires,issued_reason='staff-recovery',actor_id=excluded.actor_id,
           claim_id=NULL,claimed_at=NULL,created_at=excluded.created_at,
-          credential_generation=excluded.credential_generation,family_security_generation=excluded.family_security_generation`,
-      business, kind, visitId, exchangeDigest, session.userId, business, kind, visitId, nextGen, nextSecGen, ...approved.values),
+          credential_generation=excluded.credential_generation,family_security_generation=excluded.family_security_generation,
+          beneficiary_verified=excluded.beneficiary_verified`,
+      business, kind, visitId, exchangeDigest, session.userId, business, kind, visitId, nextGen, nextSecGen, Number(method==='in-person-id'),...approved.values),
       query(`INSERT INTO guest_recovery_events(
           business_id,id,kind,visit_id,actor_id,verification_method,recovery_mode,verification_note,status,expires_at,created_at
         )
@@ -649,17 +669,19 @@ export async function restoreStaffGuestAccess(
         recoveryMode: 'restored',
       }),
       query(`INSERT INTO candidate_guest_pending_exchanges(
-          business_id,kind,visit_id,exchange_digest,exchange_expires,issued_reason,actor_id,claim_id,claimed_at,created_at,credential_generation,family_security_generation
+          business_id,kind,visit_id,exchange_digest,exchange_expires,issued_reason,actor_id,claim_id,claimed_at,created_at,
+          credential_generation,family_security_generation,beneficiary_verified
         )
         SELECT ?,?,?,?,${DB_NOW}+300000,'staff-recovery',?,NULL,NULL,${DB_NOW},
           coalesce((SELECT gs.generation FROM guest_credential_states gs WHERE gs.business_id=? AND gs.kind=? AND gs.visit_id=?),?),
-          ?
+          ?,?
         WHERE ${approved.text}
         ON CONFLICT(business_id,kind,visit_id) DO UPDATE SET exchange_digest=excluded.exchange_digest,
           exchange_expires=excluded.exchange_expires,issued_reason='staff-recovery',actor_id=excluded.actor_id,
           claim_id=NULL,claimed_at=NULL,created_at=excluded.created_at,
-          credential_generation=excluded.credential_generation,family_security_generation=excluded.family_security_generation`,
-      business, kind, visitId, exchangeDigest, session.userId, business, kind, visitId, nextGen, nextSecGen, ...approved.values),
+          credential_generation=excluded.credential_generation,family_security_generation=excluded.family_security_generation,
+          beneficiary_verified=excluded.beneficiary_verified`,
+      business, kind, visitId, exchangeDigest, session.userId, business, kind, visitId, nextGen, nextSecGen, Number(method==='in-person-id'),...approved.values),
       query(`INSERT INTO guest_recovery_events(
           business_id,id,kind,visit_id,actor_id,verification_method,recovery_mode,verification_note,status,expires_at,created_at
         )

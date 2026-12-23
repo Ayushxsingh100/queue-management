@@ -29,7 +29,10 @@ export async function changeCustomerMerge(store: Store, business: string, sessio
   requireFresh(session)
   const { operation }=input
   if (input.confirmed!==true || (operation!=='merge' && operation!=='reverse')) return invalid()
-  const permission=workspaceGuard(session,business,'manager')
+  const reviewed=input.branchId!==undefined
+  if(!reviewed && (input.sourceVersion!==undefined || input.targetVersion!==undefined)) return invalid()
+  if(operation==='reverse' && reviewed) return invalid()
+  const permission=and(workspaceGuard(session,business,'manager'),query('NOT EXISTS(SELECT 1 FROM restore_quarantine)'))
   const auditId=crypto.randomUUID()
   const gate=afterEvent(auditId)
   let outcome: Awaited<ReturnType<Store['batch']>>
@@ -39,7 +42,7 @@ export async function changeCustomerMerge(store: Store, business: string, sessio
       if (customerId===target) return invalid()
       const base=query('2=(SELECT count(*) FROM crm_customers WHERE business_id=? AND archived=0 AND id IN (?,?))',
         business,customerId,target)
-      const branch=input.branchId===undefined ? undefined : id(input.branchId)
+      const branch=reviewed ? id(input.branchId) : undefined
       const profiles=branch ? and(base,query(`EXISTS(SELECT 1 FROM crm_customers t JOIN crm_customers c
         ON c.business_id=t.business_id WHERE t.business_id=? AND t.id=? AND c.id=? AND t.version=? AND c.version=?
           AND ${branchBound('t')} AND ${branchBound('c')} AND ${contactKey('c.contact')}=${contactKey('t.contact')}

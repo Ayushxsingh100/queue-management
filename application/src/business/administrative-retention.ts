@@ -1,4 +1,4 @@
-import { and, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
+import { afterEvent, and, audit, DB_NOW, guardedWrite, requireFresh, type Session } from '../identity/authority'
 import { Rejected } from '../identity/protocol'
 import { query, type Store } from '../persistence/d1/store'
 import { flag, integer } from './operations-input'
@@ -9,6 +9,24 @@ export async function retentionPreview(store:Store,business:string,branch:string
     operationalGuard(session,business,'queue.configure',{branch:query('?',branch)},true))
   const key=[business,branch] as const
   const denied=()=>new Rejected(404,'retention_unavailable')
+  if(input?.operation==='cleanup') {
+    requireFresh(session)
+    const gate=and(scope,query(`EXISTS(SELECT 1 FROM administrative_retention_policy p
+      WHERE p.business_id=? AND p.branch_id=? AND p.held=0)`,...key))
+    const event=crypto.randomUUID(),approved=afterEvent(event)
+    const result=await store.batch([
+      audit(event,'administrative.retention.drafts-cleaned',session.userId,business,null,gate),
+      query(`DELETE FROM assistant_conversation_drafts WHERE (business_id,id) IN (
+        SELECT d.business_id,d.id FROM assistant_conversation_drafts d JOIN administrative_retention_policy p
+          ON p.business_id=d.business_id AND p.branch_id=d.branch_id AND p.held=0
+        WHERE d.business_id=? AND d.branch_id=? AND d.state NOT IN ('review','confirmed','committed')
+          AND d.expires_at<=${DB_NOW}-p.minimum_days*86400000
+          AND NOT EXISTS(SELECT 1 FROM assistant_conversation_handoffs h WHERE h.business_id=d.business_id AND h.conversation_id=d.id)
+        ORDER BY d.expires_at,d.id LIMIT 16) AND ${approved.text}`,...key,...approved.values),
+    ])
+    if(!result[0]?.meta.changes) throw denied()
+    return {removed:result[1]?.meta.changes??0}
+  }
   if(input) {
     requireFresh(session)
     const days=integer(input.days,1,365),held=flag(input.held)
@@ -23,9 +41,27 @@ export async function retentionPreview(store:Store,business:string,branch:string
     FROM (SELECT 1) LEFT JOIN administrative_retention_policy p ON p.business_id=? AND p.branch_id=?
     WHERE ${scope.text}`,...key,...scope.values))
   if(!policy) throw denied()
-  const expired=await store.list(query(`SELECT expires_at FROM assistant_visit_reviews
-    WHERE business_id=? AND branch_id=? AND consumed_at IS NULL AND expires_at<=? AND ${scope.text}
-    ORDER BY expires_at LIMIT 16`,...key,policy.cutoff,...scope.values))
-  return {days:policy.days,held:Boolean(policy.held),expiredCount:expired.length,eligibleCount:policy.held?0:expired.length,
-    limit:16}
+  const bounded=(source:string,values:readonly (string|number)[]=key)=>store.first<{n:number}>(query(
+    `SELECT count(*) AS n FROM (SELECT 1 FROM ${source} AND ${scope.text} LIMIT 16)`,...values,...scope.values))
+  const [visitReviews,bookingReviews,conversations,intents,handoffs,prebooking,duplicates]=await Promise.all([
+    bounded('assistant_visit_reviews WHERE business_id=? AND branch_id=? AND consumed_at IS NULL AND expires_at<=?', [...key,policy.cutoff]),
+    bounded('assistant_booking_reviews WHERE business_id=? AND branch_id=? AND expires_at<=?', [...key,policy.cutoff]),
+    bounded(`assistant_conversation_drafts d WHERE d.business_id=? AND d.branch_id=? AND d.expires_at<=?
+      AND d.state NOT IN ('review','confirmed','committed') AND NOT EXISTS(SELECT 1 FROM assistant_conversation_handoffs h
+      WHERE h.business_id=d.business_id AND h.conversation_id=d.id)`,[...key,policy.cutoff]),
+    bounded(`visit_document_intents i JOIN appointments a ON a.business_id=i.business_id AND a.id=i.appointment_id
+      WHERE i.business_id=? AND a.branch_id=? AND i.expires_at<=?`,[...key,policy.cutoff]),
+    bounded(`assistant_reception_requests WHERE business_id=? AND branch_id=? AND state IN ('pending','acknowledged') AND expires_at<=${DB_NOW}`),
+    bounded(`assistant_conversation_handoffs WHERE business_id=? AND branch_id=? AND state IN ('pending','acknowledged') AND expires_at<=${DB_NOW}`),
+    bounded(`crm_customers c WHERE c.business_id=? AND c.archived=0 AND length(trim(c.contact))>=7
+      AND EXISTS(SELECT 1 FROM crm_visit_links l JOIN crm_operational_visits v USING(business_id,kind,visit_id)
+        WHERE l.business_id=c.business_id AND l.customer_id=c.id AND v.branch_id=?)
+      AND EXISTS(SELECT 1 FROM crm_customers other WHERE other.business_id=c.business_id AND other.id>c.id
+        AND other.contact=c.contact AND other.archived=0 AND NOT EXISTS(SELECT 1 FROM crm_active_merges m
+          WHERE m.business_id=c.business_id AND m.source_id IN(c.id,other.id)))`),
+  ])
+  return {days:policy.days,held:Boolean(policy.held),expiredCount:visitReviews?.n??0,eligibleCount:policy.held?0:(visitReviews?.n??0),
+    limit:16,bookingReviews:bookingReviews?.n??0,expiredIntents:intents?.n??0,
+    expiredHandoffs:(handoffs?.n??0)+(prebooking?.n??0),eligibleDrafts:policy.held?0:(conversations?.n??0),
+    expiredDrafts:conversations?.n??0,unresolvedDuplicates:duplicates?.n??0,holdPending:Boolean(policy.held && conversations?.n)}
 }

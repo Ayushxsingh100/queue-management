@@ -3,6 +3,7 @@ import { pendingNoShows } from './appointment-jobs'
 import { waitlistRank } from './booking'
 import { availableWaitlistVacancy, waitlistEntryEligible } from './waitlist-matching'
 import { careDispatchSource, careOperation, careWorkKey } from './local-care'
+import { documentDispatchSource, documentOperation, documentWorkKey } from './document-reminder-work'
 
 export const dispatchBranch = (branch:string) => `((o.kind='appointment' AND EXISTS(SELECT 1 FROM appointments a
   WHERE a.business_id=o.business_id AND a.id=o.visit_id AND a.branch_id=${branch}))
@@ -76,6 +77,7 @@ const work = {
       WHERE r.business_id=g.business_id AND r.branch_id=g.branch_id AND r.done=0`,
   },
   [careOperation]: {key:careWorkKey, source:careDispatchSource, maximum:12, order:'f.due_at,f.appointment_id,f.id'},
+  [documentOperation]: {key:documentWorkKey,source:documentDispatchSource,maximum:12,order:'h.recorded_at,h.appointment_id,h.document_id'},
 }
 
 type WorkOperation=keyof typeof work | 'waitlist-replace'

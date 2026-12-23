@@ -211,7 +211,7 @@ export async function changeCustomerVisit(store:Store,business:string,session:Se
       ' ON CONFLICT(business_id,kind,visit_id) DO NOTHING',...linkKey,customerId,
       kind==='appointment'?visit:null,kind==='walk-in'?visit:null,...approved.values)
   } else {
-    if(kind==='appointment') gateParts.push(query('NOT EXISTS(SELECT 1 FROM scheduling_dependent_bookings'
+    if(kind==='appointment') gateParts.push(query('NOT EXISTS(SELECT 1 FROM dependent_appointment_provenance'
       +' WHERE business_id=? AND appointment_id=? AND beneficiary_id IS NOT NULL)',business,visit))
     command=approved=>query('DELETE FROM crm_visit_links WHERE business_id=? AND kind=? AND visit_id=? AND customer_id=? AND '+approved.text,
       ...linkKey,customerId,...approved.values)

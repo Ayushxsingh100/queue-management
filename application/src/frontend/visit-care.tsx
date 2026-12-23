@@ -3,7 +3,7 @@ import { Button } from './components'
 import { call, describeError, write } from './identity-client'
 
 type Followup={id:string;revision:number;state:string;dueAt:number}
-type Care={followup:Followup[];reviewAvailable?:boolean;rebook?:{slug:string;branch:string;service:string}|null}
+type Care={followup:Followup[];reviewAvailable?:boolean;reviewDestinationRevision?:number;rebook?:{slug:string;branch:string;service:string}|null}
 
 export function VisitCare({path,timeZone,secret}:{path:string;timeZone:string;secret?:string}) {
   const [data,setData]=useState<Care>()
@@ -14,6 +14,11 @@ export function VisitCare({path,timeZone,secret}:{path:string;timeZone:string;se
   async function run(operation?:Record<string,unknown>) {
     setBusy(true);setMessage('')
     try{
+      if(operation?.operation==='review-open') {
+        const {destination}=await write<{destination:string}>(path,operation,'POST',headers)
+        window.location.assign(destination)
+        return
+      }
       if(operation) await write(path,operation,'POST',headers)
       if(secret) setData(await call<Care>(path,{headers}))
       else setData({followup:await call<Followup[]>(path)})
@@ -51,8 +56,10 @@ export function VisitCare({path,timeZone,secret}:{path:string;timeZone:string;se
         {!secret && ['draft','authorized','due'].includes(plan.state) && <Button disabled={busy} onClick={()=>void run({...plan,operation:'revoke'})}>Revoke follow-up</Button>}
       </div>)}
       {data.rebook && <a href={'/profile/'+encodeURIComponent(data.rebook.slug)+'?'+new URLSearchParams({
-        mode:'booking',branch:data.rebook.branch,service:data.rebook.service})}>Check availability for a new visit</a>}
-      {data.reviewAvailable && <div className="booking-notice"><p>You can share an honest review of this visit. External review publishing is unavailable here.</p>
+        mode:'booking',branch:data.rebook.branch,service:data.rebook.service,rebook:'1'})}>Check availability for a new visit</a>}
+      {data.reviewAvailable && <div className="booking-notice"><p>You can share an honest review of this visit.</p>
+        {data.reviewDestinationRevision && <Button disabled={busy} onClick={()=>void run({
+          operation:'review-open',revision:data.reviewDestinationRevision})}>Open approved review page</Button>}
         <Button disabled={busy} onClick={()=>void run({operation:'review-opt-out'})}>Hide review invitation</Button></div>}
     </div>}
   </details>

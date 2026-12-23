@@ -178,6 +178,7 @@ export function inferAdmissionAction(
   if (upperMethod === 'POST' && /^\/guest-access\/(appointment|queue)\/[^/]+\/(issue|exchange)$/.test(normalizedPath)) return 'track'
 
   if (upperMethod === 'GET' && /^\/public\/[^/]+\/booking\/slots$/.test(normalizedPath)) return 'slots'
+  if (upperMethod === 'POST' && /^\/public\/[^/]+\/booking\/conversation(?:\/[^/]+)?$/.test(normalizedPath)) return 'slots'
   if (upperMethod === 'POST' && /^\/public\/[^/]+\/booking\/(appointments|series)$/.test(normalizedPath)) return 'reserve'
   if (upperMethod === 'POST' && /^\/public\/[^/]+\/booking\/waitlist$/.test(normalizedPath)) return 'waitlist'
   if (upperMethod === 'POST' && /^\/public\/[^/]+\/walk-in$/.test(normalizedPath)) return 'walk-in'

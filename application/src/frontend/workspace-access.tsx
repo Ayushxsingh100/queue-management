@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { KeyRound, ShieldCheck, ShieldOff } from 'lucide-react'
 import { Button, ConfirmDialog, Input, Message, ProductMark, SkeletonRows, Status } from './components'
 import { call, describeError, registerPasskey, signInWithPasskey, supportsPasskeys, write } from './identity-client'
+import { FamilyAppointments } from './family-appointments'
 
 export function AuthScreen() {
   const [mode, setMode] = useState<'signin' | 'signup' | 'recover'>('signin')
@@ -121,6 +122,7 @@ export function AccountScreen({ onSignOut }: { onSignOut: () => void }) {
 
   return (
     <div className="grid gap-4">
+      <FamilyAppointments />
       <section className="panel grid gap-4">
         <div className="sv-section-head" style={{ marginBottom: 0 }}>
           <div>

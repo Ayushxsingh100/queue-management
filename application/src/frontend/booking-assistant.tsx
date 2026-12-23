@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react'
 import { businessDate, matchBookingNames, messageLimit, parseBookingRequest, recommendServices, type Preference } from '../domain/booking-assistant'
 import { Button } from './components'
 import { AssistantVoice } from './assistant-voice'
+import { call, describeError, write } from './identity-client'
 
 export interface AssistantBranch { id: string; name: string; timeZone: string; address?: string; hours?: { weekday: number; startMinute: number; endMinute: number }[] }
 export interface AssistantService { id: string; name: string; description?: string; categoryName?: string | null; branchIds: string[]; durationMinutes: number; priceMinor?: number; currency?: string; mode?: string; aliases?: string[] }
@@ -13,11 +14,21 @@ export interface AssistantSelection {
 interface Props {
   branches: AssistantBranch[]; services: AssistantService[]; staff: AssistantStaff[]; zone: string
   submit: (selection: AssistantSelection) => void; busy: boolean; queueLink: string
+  conversationPath:string
+  onConversation:(value:SavedConversation|undefined)=>void
+}
+export type SavedConversation={id:string;branchId:string;revision:number;key:string}
+type Draft={id:string;branchId:string;revision:number;locale:string;state:string;selection:{intent?:string;date?:string;serviceId?:string;dateIssue?:string};
+  handoff?:{id:string;state:string}|null}
+const prompts={
+  en:{save:'Save conversation',resume:'Resume saved conversation',assist:'Send to reception',consent:'Share this request with reception'},
+  hi:{save:'बातचीत सहेजें',resume:'सहेजी गई बातचीत खोलें',assist:'रिसेप्शन को भेजें',consent:'यह अनुरोध रिसेप्शन से साझा करें'},
+  hinglish:{save:'Conversation save karein',resume:'Saved conversation kholein',assist:'Reception ko bhejein',consent:'Is request ko reception se share karein'},
 }
 const dayLabels = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 const clock = (minutes: number) => String(Math.floor(minutes / 60)).padStart(2, '0') + ':' + String(minutes % 60).padStart(2, '0')
 
-export function BookingAssistant({ branches, services, staff, zone, submit, busy, queueLink }: Props) {
+export function BookingAssistant({ branches, services, staff, zone, submit, busy, queueLink,conversationPath,onConversation }: Props) {
   const [message, setMessage] = useState('')
   const [request, setRequest] = useState<ReturnType<typeof parseBookingRequest>>()
   const [branch, setBranch] = useState('')
@@ -31,10 +42,57 @@ export function BookingAssistant({ branches, services, staff, zone, submit, busy
   const [managementLink, setManagementLink] = useState('')
   const [linkError, setLinkError] = useState('')
   const [recommendations, setRecommendations] = useState<ReturnType<typeof recommendServices>>()
+  const [saved,setSaved]=useState<SavedConversation>()
+  const [draft,setDraft]=useState<Draft>()
+  const [locale,setLocale]=useState<keyof typeof prompts>('en')
+  const [consent,setConsent]=useState(false)
+  const [dialogueBusy,setDialogueBusy]=useState(false)
+  const [dialogueNotice,setDialogueNotice]=useState('')
+  const storageKey='samayvo:conversation:'+conversationPath
   const selectedBranch = branches.find(item => item.id === branch)
   const matching = services.filter(item => !branch || item.branchIds.includes(branch))
   const employees = staff.filter(item => item.branchIds.includes(branch) && item.serviceIds.includes(service))
   const inBooking = request?.intent === 'booking' || request?.intent === 'availability'
+
+  async function conversation(operation:'save'|'resume'|'handoff'|'withdraw-handoff') {
+    setDialogueBusy(true);setDialogueNotice('')
+    try {
+      let handle=saved
+      if(operation==='resume') {
+        const remembered=sessionStorage.getItem(storageKey)
+        if(!remembered) {setDialogueNotice('No saved conversation is available in this tab.');return}
+        handle=JSON.parse(remembered) as SavedConversation
+      }
+      if(operation==='save') {
+        const selectedBranch=branch || (branches.length===1?branches[0]?.id:'')
+        if(!selectedBranch) {setDialogueNotice('Choose a branch before saving.');return}
+        if(handle?.branchId!==selectedBranch) {
+          const key=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')
+          const created=await write<Draft>(conversationPath,{branchId:selectedBranch,locale},'POST',{'X-Conversation-Key':key})
+          handle={id:created.id,branchId:created.branchId,revision:created.revision,key}
+        }
+      }
+      if(!handle) return
+      const headers={'X-Conversation-Key':handle.key},path=conversationPath+'/'+encodeURIComponent(handle.id)
+      const result=operation==='resume' ? await call<Draft>(path,{headers}) : await write<Draft>(path,{
+        operation:operation==='save'?'message':operation,revision:handle.revision,
+        ...(operation==='save'?{message}:operation==='handoff'?{consent}:{requestId:draft?.handoff?.id}),
+      },'POST',headers)
+      const next={...handle,revision:result.revision}
+      setDraft(result);setSaved(next);onConversation(next)
+      sessionStorage.setItem(storageKey,JSON.stringify(next))
+      if(operation==='resume') {
+        setBranch(result.branchId);setService(result.selection.serviceId??'');setDate(result.selection.date??'')
+        setEmployee('any')
+        setLocale(result.locale as keyof typeof prompts)
+        if(result.selection.intent==='booking'||result.selection.intent==='availability')
+          setRequest({intent:result.selection.intent,message:'',extracted:{}})
+      }
+      setDialogueNotice(result.handoff?.state ? 'Reception request '+result.handoff.state+'.' :
+        result.selection.dateIssue ? 'Choose an exact date to continue.' : 'Conversation '+result.state+'.')
+    } catch(error){setDialogueNotice(describeError(error))}
+    finally{setDialogueBusy(false)}
+  }
 
   function interpret(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -93,7 +151,7 @@ export function BookingAssistant({ branches, services, staff, zone, submit, busy
             <textarea
               className="ui-input"
               value={message}
-              maxLength={messageLimit}
+              maxLength={500}
               rows={2}
               required
               placeholder="Book a haircut with Rahul tomorrow at 11 AM"
@@ -102,6 +160,20 @@ export function BookingAssistant({ branches, services, staff, zone, submit, busy
           </label>
           <div><Button type="submit" variant="primary">Interpret request</Button></div>
         </form>
+        <div className="booking-form">
+          <label>Conversation language <select className="ui-input" value={locale} onChange={event=>setLocale(event.target.value as keyof typeof prompts)}>
+            <option value="en">English</option><option value="hi">हिन्दी</option><option value="hinglish">Hinglish</option>
+          </select></label>
+          <div className="booking-actions">
+            <Button disabled={dialogueBusy||!message.trim()} onClick={()=>void conversation('save')}>{prompts[locale].save}</Button>
+            <Button disabled={dialogueBusy} onClick={()=>void conversation('resume')}>{prompts[locale].resume}</Button>
+          </div>
+          {saved && <label><input type="checkbox" checked={consent} onChange={event=>setConsent(event.target.checked)} /> {prompts[locale].consent}</label>}
+          {saved && (draft?.handoff && ['pending','acknowledged'].includes(draft.handoff.state)
+            ? <Button disabled={dialogueBusy} onClick={()=>void conversation('withdraw-handoff')}>Withdraw reception request</Button>
+            : <Button disabled={dialogueBusy||!consent} onClick={()=>void conversation('handoff')}>{prompts[locale].assist}</Button>)}
+          {dialogueNotice && <p role="status">{dialogueNotice}</p>}
+        </div>
         <AssistantVoice onTranscript={value => setMessage(value.slice(0, messageLimit))} />
         {request?.issue && (
           <p role="status" className="booking-notice">

@@ -237,3 +237,15 @@ export function findAvailability(request: AvailabilityRequest): InstantRange[] {
   }
   return slots
 }
+export function branchTimeCandidates(value:string,timeZone:string) {
+  const local=Date.parse(value+'Z')
+  if(!Number.isFinite(local)) return []
+  const format=new Intl.DateTimeFormat('sv-SE',{
+    timeZone,hourCycle:'h23',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',
+  })
+  const civil=(time:number)=>format.format(time).replace(' ','T')
+  return [...new Set([-86400000,0,86400000].map(delta=>{
+    const sample=local+delta
+    return local-(Date.parse(civil(sample)+'Z')-sample)
+  }))].filter(time=>civil(time)===value).sort((a,b)=>a-b)
+}

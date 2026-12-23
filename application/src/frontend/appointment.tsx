@@ -11,7 +11,8 @@ import { FamilyInvitationResponse } from './customer-authority'
 import { GuestPayment } from './payment'
 import { AppointmentJobs } from './appointment-jobs'
 import { AdvancedScheduling } from './advanced-scheduling'
-import { BookingAssistant, type AssistantBranch, type AssistantService, type AssistantStaff, type AssistantSelection } from './booking-assistant'
+import { BookingAssistant, type AssistantBranch, type AssistantService, type AssistantStaff, type AssistantSelection, type SavedConversation } from './booking-assistant'
+import { branchTimeCandidates } from '../domain/availability'
 import { timePreferenceDistance } from '../domain/booking-assistant'
 import './appointments.css'
 
@@ -116,8 +117,8 @@ function guestHref(id: string, key: string) {
   return '/appointment/' + encodeURIComponent(id) + '#key=' + encodeURIComponent(key)
 }
 
-interface BookingSelection { branch?: string; service?: string }
-export function BookingForm({ slug, branch, service }: BookingSelection & { slug: string }) {
+interface BookingSelection { branch?: string; service?: string; rebooking?: boolean }
+export function BookingForm({ slug, branch, service,rebooking }: BookingSelection & { slug: string }) {
   return (
     <BookForm
       key={slug}
@@ -125,12 +126,13 @@ export function BookingForm({ slug, branch, service }: BookingSelection & { slug
       guest
       branch={branch}
       service={service}
+      rebooking={rebooking}
       assistantQueueLink={'/profile/' + encodeURIComponent(slug) + '?mode=walk-in'}
     />
   )
 }
 
-function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, branch: initialBranch, service: initialService }:
+function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, rebooking,branch: initialBranch, service: initialService }:
   BookingSelection & { endpoint: string; guest: boolean; onBooked?: () => void; assistantQueueLink?: string; allowGroup?: boolean }) {
   const [catalog, setCatalog] = useState<Catalog>()
   const [branchId, setBranch] = useState('')
@@ -159,7 +161,9 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
   const [dependentGrant, setDependentGrant] = useState('')
   const [overrideReason, setOverrideReason] = useState('')
   const [dependents, setDependents] = useState<{id:string;name:string}[]>([])
-  const beneficiary = repeatMode ? undefined : dependents.find(item=>item.id===dependentGrant)
+  const [familyOptions,setFamilyOptions]=useState<{id:string;name:string}[]>([])
+  const [conversation,setConversation]=useState<SavedConversation>()
+  const beneficiary = repeatMode ? undefined : (guest?familyOptions:dependents).find(item=>item.id===dependentGrant)
   const [alternatives, setAlternatives] = useState<{id:string;name:string;timeZone:string;slots:Slot[]}[]>()
   const [nextBranch, setNextBranch] = useState<string>()
   const [currentWindow, setCurrentWindow] = useState<URLSearchParams>()
@@ -168,7 +172,8 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
   const [reviewing, setReviewing] = useState(false)
   const [secureReview,setSecureReview]=useState(false)
   const [serverReviewed,setServerReviewed]=useState(false)
-  const pending = useRef<{ fingerprint: string; key: string; guestKey?: string; review?:string; confirmation?:string }>(undefined)
+  const pending = useRef<{ fingerprint: string; key: string; guestKey?: string; review?:string; confirmation?:string;
+    conversation?:SavedConversation }>(undefined)
   const confirmationRef = useRef<HTMLDivElement>(null)
   const statusRef = useRef<HTMLParagraphElement>(null)
   const branch = catalog?.branches.find(item => item.id === branchId)
@@ -307,7 +312,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
       branchId, serviceId, staffId: selectedSlot.staffId, start: selectedSlot.start,
       ...(automatic && !repeatMode ? {allocationMode:'auto'} : {}),
       ...(!repeatMode && !guest && groupCapacity ? {groupCapacity:Number(groupCapacity)} : {}),
-      ...(!guest && beneficiary ? {dependentGrantId:beneficiary.id} : {}),
+      ...(beneficiary ? {dependentGrantId:beneficiary.id} : {}),
       ...(!repeatMode && !guest && overrideReason.trim() ? {overrideReason:overrideReason.trim()} : {}),
       customerName: beneficiary?.name ?? customerName.trim(),
       contact: beneficiary ? '' : contact.trim(),
@@ -321,7 +326,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
     }
     const repeat = repeatMode
     const customDatesRaw = customDates.trim()
-    const fingerprint = JSON.stringify([payload, repeat, repeatCount, customDatesRaw, secureReview])
+    const fingerprint = JSON.stringify([payload, repeat, repeatCount, customDatesRaw, secureReview,conversation?.id])
     if (pending.current?.fingerprint !== fingerprint) {
       pending.current = { fingerprint, key: crypto.randomUUID(), guestKey: randomKey() }
     }
@@ -360,6 +365,26 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
         return
       }
       const booking={...payload,guestKey:submission.guestKey}
+      const conversationPath=endpoint+'/conversation'
+      const saved=guest && conversation?.branchId===branchId ? conversation : undefined
+      if(guest && (saved || beneficiary || rebooking) && !submission.confirmation) {
+        let draft=saved
+        if(!draft) {
+          const proof=randomKey()
+          if(!proof) throw new Error('Unable to create a secure review')
+          const created=await write<{id:string;revision:number}>(conversationPath,{branchId,locale:'en'},'POST',{'X-Conversation-Key':proof})
+          const selected=await write<{revision:number}>(conversationPath+'/'+created.id,
+            {operation:'message',revision:created.revision,message:'Book an appointment'},'POST',{'X-Conversation-Key':proof})
+          draft={id:created.id,revision:selected.revision,key:proof,branchId}
+        }
+        const reviewed=await write<{revision:number;confirmation:string}>(conversationPath+'/'+draft.id,
+          {operation:'review-booking',revision:draft.revision,booking},'POST',{'X-Conversation-Key':draft.key})
+        submission.conversation={...draft,revision:reviewed.revision};submission.confirmation=reviewed.confirmation
+        if(saved) setConversation(submission.conversation)
+        setServerReviewed(true);setReviewing(true)
+        setStatus('The server checked this selection. Confirm the displayed booking to reserve it.')
+        return
+      }
       if(!guest && secureReview && !submission.review) {
         const reviewed=await write<{review:string;confirmation:string}>(endpoint+'/booking/assistant-review',{booking})
         submission.review=reviewed.review;submission.confirmation=reviewed.confirmation
@@ -367,7 +392,9 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
         setStatus('The server checked this selection. Confirm the displayed booking to reserve it.')
         return
       }
-      const result = !guest && secureReview
+      const result = submission.conversation ? await write<{ id?: string; appointment?: Appointment; status?: string }>(conversationPath+'/'+submission.conversation.id,
+        {operation:'confirm-booking',revision:submission.conversation.revision,booking,confirmation:submission.confirmation},
+        'POST',{'X-Conversation-Key':submission.conversation.key},'reserve') : !guest && secureReview
         ? await write<{ id?: string; appointment?: Appointment; status?: string }>(endpoint+'/booking/assistant-confirm',
           {booking,review:submission.review,confirmation:submission.confirmation})
         : await write<{ id?: string; appointment?: Appointment; status?: string }>(endpoint + '/appointments',
@@ -377,11 +404,12 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
       if (!id) throw new Error('Missing appointment confirmation')
       setConfirmation({
         id,
-        key: submission.guestKey,
+        key: beneficiary ? undefined : submission.guestKey,
         status: result.status ?? appointment?.status,
         summary: `${service.name} · ${branch.name} · ${formattedDate(selectedSlot.start, branch.timeZone)}`,
       })
       pending.current = undefined
+      if(submission.conversation) setConversation(undefined)
       setServerReviewed(false)
       resetSlots()
       onBooked?.()
@@ -502,7 +530,9 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
               </div>
               {confirmation.summary && <p className="text-sm">{confirmation.summary}</p>}
               <p className="muted text-xs">
-                {isPending
+                {!confirmation.key
+                  ? 'Use your account or ask reception to manage this family booking.'
+                  : isPending
                   ? 'Your request is awaiting staff approval. No appointment slot is finalised until approved.'
                   : 'Keep your private link safe to view details, check in, export a calendar file, or reschedule.'}
               </p>
@@ -550,6 +580,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
           zone={catalog.branches[0]?.businessZone ?? catalog.branches[0]?.timeZone ?? 'UTC'}
           busy={busy}
           queueLink={assistantQueueLink}
+          conversationPath={endpoint+'/conversation'} onConversation={setConversation}
           submit={selection => void loadSlots(selection)}
         />
       )}
@@ -693,11 +724,20 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
               {dependents.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
           </Field>}
+          {guest && selectedSlot && !repeatMode && !reviewing && <div className="booking-grid">
+            <Button disabled={busy} onClick={()=>void call<{id:string;name:string}[]>(endpoint+'/family/'+encodeURIComponent(branchId))
+              .then(items=>{setFamilyOptions(items);if(!items.length)setStatus('There are no active family booking grants for this branch.')})
+              .catch((error:unknown)=>setStatus(bookingError(error)))}>Load authorized family profiles</Button>
+            {familyOptions.length>0 && <Field label="Authorized family beneficiary"><select className="ui-input" value={dependentGrant}
+              onChange={event=>setDependentGrant(event.target.value)}>
+              <option value="">Book for yourself</option>{familyOptions.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
+            </select></Field>}
+          </div>}
           {!guest && selectedSlot && !repeatMode && !reviewing && !automatic && !groupCapacity && !overrideReason && <label className="booking-field">
             <input type="checkbox" checked={secureReview} onChange={event=>{setSecureReview(event.target.checked);setServerReviewed(false)}} />
             Use a server-checked booking review
           </label>}
-          {reviewing && secureReview && serverReviewed && <p role="status">Ready for confirmation</p>}
+          {reviewing && serverReviewed && <p role="status">Ready for confirmation</p>}
           {nextCursor && !reviewing && <Button type="button" disabled={busy} onClick={()=>void moreSlots()}>Load more times</Button>}
 
           {!reviewing && (
@@ -776,7 +816,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, b
             </div>
           )}
 
-          {step3Active && selectedSlot && (
+          {step3Active && selectedSlot && !rebooking && (
             <details open={Boolean(repeatMode)}>
               <summary>Recurring or multi-session booking</summary>
               <div className="booking-grid mt-2">
@@ -929,20 +969,6 @@ function AppointmentDetail({ appointment, hideStatus = false }: { appointment: A
 
 function canCancel(appointment: Appointment) {
   return ['pending', 'confirmed'].includes(appointment.status)
-}
-
-function branchTimeCandidates(value: string, timeZone: string) {
-  const local = Date.parse(value + 'Z')
-  if (!Number.isFinite(local)) return []
-  const format = new Intl.DateTimeFormat('sv-SE', {
-    timeZone, hourCycle: 'h23',
-    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
-  })
-  const civil = (time: number) => format.format(time).replace(' ', 'T')
-  return [...new Set([-dayRange, 0, dayRange].map(delta => {
-    const sample = local + delta
-    return local - (Date.parse(civil(sample) + 'Z') - sample)
-  }))].filter(time => civil(time) === value).sort((a, b) => a - b)
 }
 
 function StaffVisitAssistant({path,appointment,onChanged}:{path:string;appointment:Appointment;onChanged:()=>void}) {
@@ -1180,7 +1206,7 @@ export function GuestAppointment({ id }: { id: string }) {
       {detail?.status === 'confirmed' && key && <AppointmentCheckInQr privateLink={guestHref(id, key)} />}
       {detail && key && <VisitNotifications path={path + '/communications'} secret={key} header="X-Booking-Key" />}
       {detail && key && <VisitDocuments key={id} path={path+'/documents'} secret={key} />}
-      {detail && key && <FamilyInvitationResponse path={path+'/family'} secret={key} />}
+      {detail && key && <FamilyInvitationResponse path={path+'/family'} customerPath={path+'/family-customer'} secret={key} />}
       {detail && key && <GuestHandoff path={path+'/handoff'} secret={key} />}
       {detail?.status==='completed' && key && <VisitCare path={path+'/care'} timeZone={detail.timeZone??'UTC'} secret={key} />}
       {detail && key && <GuestPayment key={id + ':' + key} path={path + '/payment'} secret={key} header="X-Booking-Key" />}

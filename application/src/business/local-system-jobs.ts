@@ -10,6 +10,7 @@ import { Rejected } from '../identity/protocol'
 import { operationalGuard } from './operational-permissions'
 import { integer, text } from './operations-input'
 import { careDispatchSource, careOperation, careWorkKey } from './local-care'
+import { documentDispatchSource, documentOperation, documentWorkKey } from './document-reminder-work'
 import { query, type Store } from '../persistence/d1/store'
 import { cycleKey, dispatchBranch, fanoutRecipients, isIsolatedOperation, originalWorkDue, reminderOperation, selectNewWork, workKey } from './recurring-work'
 
@@ -97,10 +98,15 @@ const baseOptedIn = (capability?: SystemJobCapability) =>
 const pendingReplay=`EXISTS(SELECT 1 FROM local_system_job_replays r WHERE r.business_id=c.business_id
   AND r.branch_id=c.branch_id AND r.capability=c.capability AND r.cycle=c.cycle AND r.consumed_at IS NULL)`
 
-function isolatedClaim(cap:Exclude<Parameters<typeof selectNewWork>[0],typeof reminderOperation|typeof careOperation>,lease:string,skipEmpty:boolean) {
+function isolatedClaim(cap:Exclude<Parameters<typeof selectNewWork>[0],typeof reminderOperation|typeof careOperation|typeof documentOperation>,lease:string,skipEmpty:boolean) {
   const alternate=cap==='notification-dispatch'
   const chosenOperation=alternate
-    ? `CASE WHEN json_array_length(care)>0 AND (generation%3=2 OR (json_array_length(fresh)=0 AND json_array_length(reminders)=0))
+    ? `CASE WHEN json_array_length(documents)>0 AND (generation%4=3 OR
+        (json_array_length(fresh)=0 AND json_array_length(reminders)=0 AND json_array_length(care)=0))
+        THEN '${documentOperation}'
+      WHEN json_array_length(care)>0 AND (
+        (json_array_length(documents)>0 AND generation%4=2) OR (json_array_length(documents)=0 AND generation%3=2)
+        OR (json_array_length(fresh)=0 AND json_array_length(reminders)=0))
         THEN '${careOperation}'
       WHEN json_array_length(reminders)>0 AND (generation%2=0 OR json_array_length(fresh)=0)
         THEN '${reminderOperation}' ELSE '${cap}' END`
@@ -115,18 +121,20 @@ function isolatedClaim(cap:Exclude<Parameters<typeof selectNewWork>[0],typeof re
       ${selectNewWork(cap)} AS fresh,
       ${alternate ? selectNewWork(reminderOperation) : "'[]'"} AS reminders,
       ${alternate ? selectNewWork(careOperation) : "'[]'"} AS care,
+      ${alternate ? selectNewWork(documentOperation) : "'[]'"} AS documents,
       coalesce((SELECT t.last_claimed FROM appointment_automation_turns t WHERE t.business_id=g.business_id),0) AS last_claimed
     FROM local_system_job_grants g WHERE g.capability=? AND ${baseOptedIn(cap)} AND g.next_at<=${DB_NOW}
       AND (g.lease_until IS NULL OR g.lease_until<=${DB_NOW})
   ), picked AS MATERIALIZED (
     SELECT *,${chosenOperation} AS next_operation FROM candidates
-    WHERE ?=0 OR resume IS NOT NULL OR json_array_length(fresh)>0 OR json_array_length(reminders)>0 OR json_array_length(care)>0
+    WHERE ?=0 OR resume IS NOT NULL OR json_array_length(fresh)>0 OR json_array_length(reminders)>0
+      OR json_array_length(care)>0 OR json_array_length(documents)>0
     ORDER BY last_claimed,next_at,business_id,branch_id LIMIT 1
   ), work AS MATERIALIZED (
     SELECT p.business_id,p.branch_id,p.capability,p.resume,
       coalesce(c.operation,p.next_operation) AS operation,
       nullif(coalesce(w.work,CASE p.next_operation WHEN '${reminderOperation}' THEN p.reminders
-        WHEN '${careOperation}' THEN p.care ELSE p.fresh END),'[]') AS members,
+        WHEN '${careOperation}' THEN p.care WHEN '${documentOperation}' THEN p.documents ELSE p.fresh END),'[]') AS members,
       coalesce(c.state='dead_letter',0) AS replay,
       coalesce(c.state='dead_letter' OR c.previous_cycle IS NOT NULL,0) AS linked_replay,
       CASE WHEN c.state IN ('leased','retry_due') THEN min(c.deadline,${DB_NOW}+30000) ELSE ${DB_NOW}+30000 END AS until
@@ -295,6 +303,12 @@ export async function finishLocalJob(store: Store, claim: Claim, outcome: 'compl
         SELECT f.business_id,f.appointment_id,f.id,f.revision,${DB_NOW} ${source}
           AND ${member(careWorkKey)} AND ${fence} AND ${proof} AND ${baseOptedIn(cap)}
         ON CONFLICT DO NOTHING`,members,...fenceValues,...identity))
+    } else if (cap==='notification-dispatch' && claim.operation===documentOperation) {
+      const source=documentDispatchSource.replace(/^FROM /,'FROM local_system_job_grants g CROSS JOIN ')
+      workQueries.push(query(`INSERT INTO visit_document_reminder_deliveries
+        SELECT h.business_id,h.appointment_id,h.document_id,h.revision,${DB_NOW} ${source}
+          AND ${member(documentWorkKey)} AND ${fence} AND ${proof} AND ${baseOptedIn(cap)}
+        ON CONFLICT DO NOTHING`,members,...fenceValues,...identity))
     } else if (cap === 'notification-dispatch' || cap === 'customer-followup') {
       const isReconciliation=claim.operation===reminderOperation
       if(isReconciliation) workQueries.push(...reconcileClaimedReminders(claim.business_id,claim.branch_id,members,
@@ -432,7 +446,8 @@ export async function replayRecurringJob(store:Store,business:string,branch:stri
   const row=await store.first<{operation:string}>(query(`SELECT operation FROM local_system_job_cycles
     WHERE business_id=? AND branch_id=? AND capability=? AND cycle=? AND ${scope.text}`,...key,cycle,...scope.values))
   if(!row || !isIsolatedOperation(row.operation) ||
-    (row.operation!==cap && !(cap==='notification-dispatch' && (row.operation===reminderOperation || row.operation===careOperation)))) {
+    (row.operation!==cap && !(cap==='notification-dispatch' &&
+      (row.operation===reminderOperation || row.operation===careOperation || row.operation===documentOperation)))) {
     throw new Rejected(409,'appointment_change_unavailable')
   }
   const ready=and(scope,query(`EXISTS(SELECT 1 FROM local_system_job_grants g

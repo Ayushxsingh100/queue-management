@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Button } from './components'
 import { call, describeError, write } from './identity-client'
 
-type DocumentRow={id:string;state:string;revision:number;category?:string;reference?:string;reminder:number}
+type DocumentRow={id:string;state:string;revision:number;category?:string;reference?:string;reminder:number;updateAvailable:number}
 type Intent={id:string;documentId:string;state:string}
 type Collection={documents:DocumentRow[];intents:Intent[]}
 
@@ -40,9 +40,11 @@ export function VisitDocuments({path,secret}:{path:string;secret?:string}) {
           return <li key={doc.id}>
             <p>{doc.state.replaceAll('-',' ')}{doc.category ? ' · '+doc.category : ''}</p>
             {doc.reference && <p className="text-sm break-all">Reference {doc.reference}</p>}
-            {doc.reminder===1 && <p>A document is ready for collection.</p>}
+            {secret && doc.updateAvailable===1 && <p>An update is available for your visit.</p>}
+            {!secret && doc.reminder===1 && <p>Collection reminder recorded.</p>}
             {secret ? <>
-              {doc.state==='available' && !intent && <Button disabled={busy} onClick={()=>void act({documentId:doc.id,revision:doc.revision},true)}>Request external access review</Button>}
+              {doc.state==='available' && (!intent || ['expired','revoked','denied'].includes(intent.state)) &&
+                <Button disabled={busy} onClick={()=>void act({documentId:doc.id,revision:doc.revision},true)}>Request external access review</Button>}
               {intent && <p>Access review {intent.state}. Content access is unavailable.</p>}
             </> : <div className="booking-actions">
               {doc.state==='expected' && <Button disabled={busy} onClick={command('available')}>Mark available</Button>}

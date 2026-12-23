@@ -40,13 +40,18 @@ import { confirmVisitReview, createVisitReview, interpretVisitRequest } from '..
 import { confirmBookingReview, createBookingReview } from '../business/assistant-booking-review'
 import { changeStaffCare, customerCare, respondCustomerCare, staffFollowups } from '../business/local-care'
 import { retentionPreview } from '../business/administrative-retention'
+import { branchReviewDestination } from '../business/review-destinations'
+import { integer } from '../business/operations-input'
+import { assistantConversation, conversationHandoffInbox } from '../business/assistant-conversation'
+import { acceptCustomerFamilyGrant, customerFamilyAppointments, customerFamilyOptions, customerFamilyReview, familyCustomerInvitations } from '../business/customer-family'
 import { branchHandoffs, guestHandoff } from '../business/reception-handoffs'
 import { appointmentGuard } from '../business/operational-permissions'
 import { admit, localAdmission, type AdmissionAction, type AdmissionVerifier } from './public-admission'
 import { acceptOffer, enrolWaitlist, offerCancelledSlot, privateOffers, reconcileCancelledSlot, setWaitlistPriority, waitlistDesk, withdrawWaitlist } from '../business/waitlist'
 import { changeOperations, decideStaffLeave, listOperations, requestStaffLeave, saveServiceCalendar, setStaffAvailabilityStatus } from '../business/operations'
 import { candidateAppointmentCommunications, candidateGuestPass, candidateLinkedQueue, changeCandidateAppointment, consumeCandidateExchange, issueCandidateAppointmentAction, issueCandidateExchange,
-  issueStaffGuestRecovery, listGuestRecoveryEvents, restoreStaffGuestAccess, revokeCandidateGuest, revokeStaffGuestRecovery, type GuestVisit } from '../business/candidate-guest-access'
+  issueStaffGuestRecovery, listGuestRecoveryEvents, restoreStaffGuestAccess, revokeCandidateGuest, revokeStaffGuestRecovery,
+  verifiedAppointmentProof, type GuestVisit } from '../business/candidate-guest-access'
 import { query, Store } from '../persistence/d1/store'
 import { type DiagnosticSink } from '../observability/events'
 import { identifierKey, isResourceId, securityHeaders } from './security'
@@ -115,6 +120,7 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     if (!candidate && store.usage.statements) {
       const rows = store.usage
       c.res.headers.set('X-Local-D1-Usage', [rows.statements,rows.metadataStatements,rows.rowsRead,rows.rowsWritten].join(','))
+      c.res.headers.set('X-Local-D1-Binding-Calls',String(rows.bindingCalls))
     }
   })
 
@@ -163,6 +169,25 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     app.put('/guest-access/appointment/:id/communications',async c=>{
       const id=identifier(c.req.param('id'))
       return c.json(await candidateAppointmentCommunications(store,id,getCookie(c,guestCookie('appointment',id)),await input(c)))
+    })
+    app.get('/guest-access/appointment/:id/documents',async c=>{
+      const id=identifier(c.req.param('id'))
+      return c.json(await customerDocuments(store,id,undefined,await verifiedAppointmentProof(id,getCookie(c,guestCookie('appointment',id)))))
+    })
+    app.post('/guest-access/appointment/:id/documents/access',async c=>{
+      const id=identifier(c.req.param('id'))
+      return c.json(await requestDocumentIntent(store,id,undefined,await input(c),
+        await verifiedAppointmentProof(id,getCookie(c,guestCookie('appointment',id)))),202)
+    })
+    app.get('/guest-access/appointment/:id/handoff',async c=>{
+      const id=identifier(c.req.param('id'))
+      return c.json(await guestHandoff(store,id,undefined,undefined,
+        await verifiedAppointmentProof(id,getCookie(c,guestCookie('appointment',id)))))
+    })
+    app.post('/guest-access/appointment/:id/handoff',async c=>{
+      const id=identifier(c.req.param('id'))
+      return c.json(await guestHandoff(store,id,undefined,await input(c),
+        await verifiedAppointmentProof(id,getCookie(c,guestCookie('appointment',id)))))
     })
     app.post(pass, async c => {
       const kind = visit(c), id = identifier(c.req.param('id'))
@@ -365,6 +390,24 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     c.json(await catalog(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))))))
   app.get('/public/:slug/b/:branch/booking/catalog', async c =>
     c.json(await catalog(store,await publishedBusiness(store,publicSlug(c.req.param('slug'))),identifier(c.req.param('branch')))))
+  const conversationPath='/public/:slug/booking/conversation'
+  app.post(conversationPath,async c=>{
+    await admitPublic('slots',c)
+    const business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
+    await abuseBudget(store,'assistant-conversation',business,120)
+    return c.json(await assistantConversation(store,business,c.req.header('X-Conversation-Key'),
+      await getSession(c),await input(c)),201)
+  })
+  app.get(conversationPath+'/:draft',async c=>c.json(await assistantConversation(store,
+    await publishedBusiness(store,publicSlug(c.req.param('slug'))),c.req.header('X-Conversation-Key'),
+    await getSession(c),{},identifier(c.req.param('draft')))))
+  app.post(conversationPath+'/:draft',async c=>{
+    const data=await input(c),business=await publishedBusiness(store,publicSlug(c.req.param('slug')))
+    await admitPublic(data.operation==='confirm-booking'?'reserve':'slots',c)
+    if(data.operation==='confirm-booking') await abuseBudget(store,'public-booking',business,80)
+    return c.json(await assistantConversation(store,business,c.req.header('X-Conversation-Key'),
+      await getSession(c),data,identifier(c.req.param('draft'))))
+  })
   app.get('/workspaces/:id/assistant-configuration',async c=>
     c.json(await readAssistantConfiguration(store,await requireSession(c),identifier(c.req.param('id')))))
   app.post('/workspaces/:id/assistant-configuration',async c=>{
@@ -400,6 +443,13 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     await abuseBudget(store,'public-booking',business,80)
     return c.json(await createBooking(store,business,data,key),201)
   })
+  app.get('/public/:slug/booking/family/:branch',async c=>c.json(await customerFamilyOptions(store,
+    await publishedBusiness(store,publicSlug(c.req.param('slug'))),identifier(c.req.param('branch')),await requireSession(c))))
+  app.get('/account/family-appointments',async c=>c.json(await customerFamilyAppointments(store,await requireSession(c))))
+  app.post('/account/family-appointments/:id/review',async c=>c.json(await customerFamilyReview(store,
+    identifier(c.req.param('id')),await requireSession(c,true),await input(c),false),201))
+  app.post('/account/family-appointments/:id/confirm',async c=>c.json(await customerFamilyReview(store,
+    identifier(c.req.param('id')),await requireSession(c,true),await input(c),true)))
   app.post('/public/:slug/booking/series', async c => {
     await admitPublic('reserve',c)
     const key=c.req.header('Idempotency-Key') ?? '',data=await input(c)
@@ -432,6 +482,8 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
   app.post('/guest/appointments/:id/documents/access',async c=>c.json(await requestDocumentIntent(store,
     identifier(c.req.param('id')),c.req.header('X-Booking-Key'),await input(c)),202))
   app.post('/guest/appointments/:id/family',async c=>c.json(await respondFamilyInvitation(store,
+    identifier(c.req.param('id')),c.req.header('X-Booking-Key'),await input(c))))
+  app.post('/guest/appointments/:id/family-customer',async c=>c.json(await acceptCustomerFamilyGrant(store,
     identifier(c.req.param('id')),c.req.header('X-Booking-Key'),await input(c))))
   app.get('/guest/appointments/:id/handoff',async c=>c.json(await guestHandoff(store,identifier(c.req.param('id')),c.req.header('X-Booking-Key'))))
   app.post('/guest/appointments/:id/handoff',async c=>c.json(await guestHandoff(store,identifier(c.req.param('id')),
@@ -640,8 +692,22 @@ export function createIdentityApi(db: D1Database, config: LocalIdentityConfig | 
     identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c))))
   app.post('/workspaces/:id/retention/:branch',async c=>c.json(await retentionPreview(store,
     identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c),await input(c))))
-  app.get('/workspaces/:id/handoffs/:branch',async c=>c.json(await branchHandoffs(store,
+  app.get('/workspaces/:id/review-destination/:branch',async c=>c.json(await branchReviewDestination(store,
     identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c))))
+  app.put('/workspaces/:id/review-destination/:branch',async c=>c.json(await branchReviewDestination(store,
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c),await input(c))))
+  app.get('/workspaces/:id/handoffs/:branch',async c=>c.json(await branchHandoffs(store,
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c),undefined,
+    integer(Number(c.req.query('before')??Number.MAX_SAFE_INTEGER),1,Number.MAX_SAFE_INTEGER))))
+  app.get('/workspaces/:id/family-customers/:branch',async c=>c.json(await familyCustomerInvitations(store,
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c))))
+  app.post('/workspaces/:id/family-customers/:branch',async c=>c.json(await familyCustomerInvitations(store,
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c,true),await input(c))))
+  app.get('/workspaces/:id/conversation-handoffs/:branch',async c=>c.json(await conversationHandoffInbox(store,
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c),undefined,
+    integer(Number(c.req.query('before')??Number.MAX_SAFE_INTEGER),1,Number.MAX_SAFE_INTEGER))))
+  app.post('/workspaces/:id/conversation-handoffs/:branch',async c=>c.json(await conversationHandoffInbox(store,
+    identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c,true),await input(c))))
   app.post('/workspaces/:id/handoffs/:branch',async c=>c.json(await branchHandoffs(store,
     identifier(c.req.param('id')),identifier(c.req.param('branch')),await requireSession(c),await input(c))))
   app.get('/workspaces/:id/reports',async c=>c.json(await operationalReport(store,identifier(c.req.param('id')),

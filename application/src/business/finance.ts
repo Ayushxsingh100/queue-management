@@ -1,4 +1,5 @@
 import { and, DB_NOW, requireFresh, type Session } from '../identity/authority'
+import { directAppointmentProof, independentQueueProof } from './guest-provenance'
 import { digest, Rejected, validSecret } from '../identity/protocol'
 import { query, type Query, type Store, type Value } from '../persistence/d1/store'
 import { choice, delegatedCapabilities, financeGuard, gateStatement, integer, moneyLimit, reason,
@@ -145,6 +146,7 @@ function obligationCommand(action: ObligationAction, data: Record<string,unknown
 
 function guestAccess(visit: 'appointment' | 'walk-in', visitId: string, tokenDigest: string) {
   const table = visit==='appointment' ? 'appointments' : 'queue_entries'
+  const proof=visit==='appointment' ? directAppointmentProof.replaceAll('a.','v.') : independentQueueProof.replaceAll('e.','v.')
   const column = visit==='appointment' ? 'appointment_id' : 'queue_id'
   const revocationFilter = visit === 'appointment'
     ? `(gs.kind='appointment' AND gs.visit_id=v.id) OR EXISTS(SELECT 1 FROM queue_entries qe WHERE qe.business_id=v.business_id AND qe.appointment_id=v.id AND gs.kind='queue' AND gs.visit_id=qe.id)`
@@ -153,7 +155,8 @@ function guestAccess(visit: 'appointment' | 'walk-in', visitId: string, tokenDig
     ? `gf.family_kind='appointment' AND gf.family_visit_id=v.id`
     : `gf.family_kind=CASE WHEN v.appointment_id IS NOT NULL THEN 'appointment' ELSE 'queue' END AND gf.family_visit_id=coalesce(v.appointment_id,v.id)`
   return query(`o.business_id=(SELECT v.business_id FROM ${table} v JOIN businesses b ON b.id=v.business_id
-    WHERE b.status='active' AND v.id=? AND v.guest_digest=?
+    WHERE b.status='active' AND v.id=? AND v.guest_digest=? AND ${proof}
+      AND NOT EXISTS(SELECT 1 FROM restore_quarantine)
       AND NOT EXISTS(SELECT 1 FROM guest_credential_states gs
         WHERE gs.business_id=v.business_id AND (gs.legacy_proof_revoked=1 OR gs.fully_revoked=1) AND (${revocationFilter}))
       AND NOT EXISTS(SELECT 1 FROM guest_credential_families gf

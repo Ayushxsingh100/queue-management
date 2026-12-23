@@ -1,4 +1,6 @@
 import { bookingDay, bookingSlots } from './availability'
+import { directAppointmentProof } from './guest-provenance'
+import { familyCustomerBookingScope } from './customer-family-authority'
 import { attendanceStatus } from './appointment-workflows'
 import { id, integer, items, text, invalid } from './operations-input'
 import { appointmentGuard, operationalGuard } from './operational-permissions'
@@ -87,7 +89,7 @@ export async function catalog(store: Store, business: string, branchFilter?: str
       delete rest.overrides
       return {...rest,hours:JSON.parse(String(b.hours)),closures}
     }),
-    services: services.map(s=>({...s,hasPhoto:Boolean(s.hasPhoto),branchIds:JSON.parse(String(s.branchIds)),
+    services: services.map(s=>({...s,id:String(s.id),name:String(s.name),hasPhoto:Boolean(s.hasPhoto),branchIds:JSON.parse(String(s.branchIds)),
       questions:JSON.parse(String(s.questions)),aliases:JSON.parse(String(s.aliases))}))
       .filter(s => !cleanBranch || s.branchIds.includes(cleanBranch)),
     staff: staff.map(s=>({...s,hasPublicPhoto:Boolean(s.hasPublicPhoto),specialisations:JSON.parse(String(s.specialisations)),
@@ -224,29 +226,34 @@ export const waitlistRank = `max(min(2,CAST((${DB_NOW}-w.created_at)/86400000 AS
   w.created_at,w.id`
 
 export async function createBooking(store: Store, business: string, data: Record<string,unknown>, requestKey: string, session?: Session,
-  offer?:{ cancelledId:string; waitlistId:string; revision:number; expiresAt:number; attempt:string },review?:Query) {
+  offer?:{ cancelledId:string; waitlistId:string; revision:number; expiresAt:number; attempt:string },review?:Query,
+  customerDelegate=false,reviewReceipt?:(appointment:string)=>Query) {
   if (!/^[a-zA-Z0-9-]{16,64}$/.test(requestKey) || !validSecret(data.guestKey)) return invalid()
   const branchId=id(data.branchId), serviceId=id(data.serviceId)
   if (data.allocationMode !== undefined && data.allocationMode !== 'auto') return invalid()
   const automatic = data.allocationMode === 'auto' && !offer
   const selectedStaff=automatic ? 'automatic-provider' : id(data.staffId)
-  const baseAuthority = session ? operationalGuard(session,business,'appointment.create',{branch:query('?',branchId)},true) : publicOpenScope(business)
+  const baseAuthority = session && !customerDelegate
+    ? operationalGuard(session,business,'appointment.create',{branch:query('?',branchId)},true) : publicOpenScope(business)
   const start=integer(data.start,0,8_640_000_000_000_000)
   const dependent = data.dependentGrantId == null ? null : id(data.dependentGrantId)
   const group = data.groupCapacity == null ? null : integer(data.groupCapacity,1,50)
   const reason = data.overrideReason == null ? null : text(data.overrideReason,200,true)
   if ((dependent || group || reason) && (!session || offer) || (group && dependent) || (reason && automatic)) return invalid()
+  if(customerDelegate && (!session || !dependent || group || reason || offer)) return invalid()
   if (reason || group) requireFresh(session!)
   const manager=operationalGuardForScheduling(session,business,branchId)
   const authority=and(baseAuthority,
-    dependent && session ? dependentScope(business,branchId,session.userId,dependent) : query('1'),
+    dependent && session ? customerDelegate
+      ? familyCustomerBookingScope(business,branchId,dependent,session)
+      : dependentScope(business,branchId,session.userId,dependent) : query('1'),
     (group || reason) && session ? and(manager,sessionGuard(session,true)) : query('1'),
     group ? query('EXISTS(SELECT 1 FROM operation_services WHERE business_id=? AND id=? AND price_minor=0)'
       +' AND EXISTS(SELECT 1 FROM scheduling_branch_settings WHERE business_id=? AND branch_id=?)',business,serviceId,business,branchId) : query('1'))
   const name=dependent ? null : text(data.customerName,120,true)
   const contact=dependent ? '' : text(data.contact,200)
   const notes=text(data.notes,1000)
-  const beneficiary=query(`SELECT c.id,c.name FROM scheduling_dependent_grants g JOIN crm_customers c
+  const beneficiary=query(`SELECT c.id,c.name FROM ${customerDelegate?'customer_family_grants':'scheduling_dependent_grants'} g JOIN crm_customers c
     ON c.business_id=g.business_id AND c.id=g.beneficiary_id
     WHERE g.business_id=? AND g.branch_id=? AND g.id=? AND g.actor_id=?`,
     business,branchId,dependent,session?.userId??null)
@@ -255,7 +262,7 @@ export async function createBooking(store: Store, business: string, data: Record
   const secret=await digest(data.guestKey)
   const fingerprint=await digest(JSON.stringify([session?.userId ?? null,branchId,serviceId,selectedStaff,start,name,contact,notes,answers,secret,
     ...(offer ? [offer.cancelledId,offer.waitlistId] : []),
-    ...(dependent || group || reason ? [dependent,group,reason] : [])]))
+    ...(dependent || group || reason ? [dependent,group,reason] : []),...(customerDelegate?['customer-delegate']:[])]))
   const earlier = await replay(store,business,requestKey,fingerprint,authority)
   if (earlier) return earlier
   let selected: Awaited<ReturnType<typeof exactSlot>>
@@ -305,17 +312,20 @@ export async function createBooking(store: Store, business: string, data: Record
       schedulingAssert(inserted),
       ...(allocation ? [allocation.advance] : []),
       ...(group ? [query('INSERT INTO scheduling_groups VALUES(?,?,?)',business,appointment,group)] : []),
-      ...(dependent && session ? [query('INSERT INTO scheduling_dependent_bookings(business_id,appointment_id,grant_id,actor_id,beneficiary_id)'
-        +' SELECT ?,?,?,?,id FROM ('+beneficiary.text+')',business,appointment,dependent,session.userId,...beneficiary.values),
-        schedulingAssert(query('EXISTS(SELECT 1 FROM scheduling_dependent_bookings WHERE business_id=? AND appointment_id=?)',business,appointment)),
+      ...(dependent && session ? [customerDelegate ? query(`INSERT INTO customer_family_bookings
+        SELECT ?,?,?,?,?,id FROM (${beneficiary.text})`,business,appointment,branchId,dependent,session.userId,...beneficiary.values) :
+        query('INSERT INTO scheduling_dependent_bookings(business_id,appointment_id,grant_id,actor_id,beneficiary_id)'
+          +' SELECT ?,?,?,?,id FROM ('+beneficiary.text+')',business,appointment,dependent,session.userId,...beneficiary.values),
+        schedulingAssert(query('EXISTS(SELECT 1 FROM dependent_appointment_provenance WHERE business_id=? AND appointment_id=?)',business,appointment)),
         schedulingAudit('scheduling.dependent.booking',session,business,appointment)] : []),
       ...(reason && session ? [query('INSERT INTO scheduling_overrides VALUES(?,?,?,?)',business,appointment,session.userId,reason),
         schedulingAudit('scheduling.allocation.override',session,business,appointment)] : []),
       ...(offer ? [query('UPDATE booking_waitlist_offers SET accepted_id=? WHERE business_id=? AND cancelled_id=? AND waitlist_id=? AND '+inserted.text,
         appointment,business,offer.cancelledId,offer.waitlistId,...inserted.values)] : []),
       query(`INSERT INTO booking_receipts SELECT ?,?,?,? WHERE ${inserted.text}`,business,requestKey,fingerprint,appointment,...inserted.values),
+      ...(reviewReceipt ? [reviewReceipt(appointment),schedulingAssert(query('changes()=1'))] : []),
       query(`INSERT INTO appointment_events SELECT business_id,id,version,status,?,${DB_NOW}
-        FROM appointments WHERE business_id=? AND id=?`,session?.userId ?? null,business,appointment),
+        FROM appointments WHERE business_id=? AND id=?`,customerDelegate?null:session?.userId??null,business,appointment),
       ...(offer ? [query('DELETE FROM booking_vacancy_acceptance_gate WHERE business_id=? AND appointment_id=?',business,appointment)] : []),
     ])
   } catch (error) {
@@ -364,7 +374,8 @@ export async function listBookings(store: Store, business: string, session: Sess
 
 export async function guestScope(id: string, token: string | undefined) {
   if (!validSecret(token)) throw unavailable()
-  return query(`a.id=? AND a.guest_digest=? AND EXISTS(
+  return query(`a.id=? AND a.guest_digest=? AND ${directAppointmentProof}
+    AND NOT EXISTS(SELECT 1 FROM restore_quarantine) AND EXISTS(
     SELECT 1 FROM businesses t WHERE t.id=a.business_id AND t.status='active')
     AND NOT EXISTS(SELECT 1 FROM guest_credential_states gs
       WHERE gs.business_id=a.business_id AND (gs.legacy_proof_revoked=1 OR gs.fully_revoked=1)

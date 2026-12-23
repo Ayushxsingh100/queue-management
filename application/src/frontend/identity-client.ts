@@ -57,6 +57,13 @@ export const messages: Readonly<Record<string, string>> = {
   platform_admission_limit: 'New business onboarding is paused by the pilot policy.',
   scheduling_conflict: 'The requested resource, seat, or capacity is no longer available. Reload scheduling and try again.',
   scheduling_unavailable: 'This scheduling record is unavailable for your active branch and permissions.',
+  conversation_changed: 'The saved conversation changed or reached its turn limit. Resume it or start a new conversation.',
+  conversation_unavailable: 'This conversation expired or belongs to a different session.',
+  family_authority_changed: 'The invitation or family grant is no longer available.',
+  document_changed: 'The document request changed or has reached its renewal limit. Refresh collection status.',
+  handoff_changed: 'The assistance request changed. Refresh its status before trying again.',
+  invalid_review_destination: 'Use a direct Google review link or Google Maps business link.',
+  review_destination_changed: 'Another operator changed the review destination. Reload the configuration.',
 }
 
 export function describeError(error: unknown) {

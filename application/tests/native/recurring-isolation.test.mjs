@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -25,7 +25,8 @@ test('v53 isolates failing work, preserves exact replay and quarantines the popu
     const backup=spawnSync(process.execPath,['scripts/backup-restore.mjs',source,snapshot,restored],{encoding:'utf8'})
     assert.equal(backup.status,0,backup.stderr)
     const manifest=JSON.parse(backup.stdout)
-    assert.equal(manifest.targetVersion,60)
+    const migrationFiles=readdirSync('migrations').filter(name=>/^\d{4}_.+\.sql$/.test(name)).sort()
+    assert.equal(manifest.targetVersion,Number(migrationFiles.at(-1).slice(0,4)))
     assert.equal(manifest.quarantined,true)
     const target=new DatabaseSync(restored)
     try {
@@ -37,7 +38,7 @@ test('v53 isolates failing work, preserves exact replay and quarantines the popu
         'local_system_replay_resolutions']) {
         assert.deepEqual(target.prepare('SELECT * FROM '+table).all(),native.prepare('SELECT * FROM '+table).all(),table)
       }
-      t.diagnostic(JSON.stringify({schema:60,quarantined:true,immutableHistoryTables:8,backupBytes:manifest.backupBytes}))
+      t.diagnostic(JSON.stringify({schema:manifest.targetVersion,quarantined:true,immutableHistoryTables:8,backupBytes:manifest.backupBytes}))
     } finally {target.close()}
   } finally {
     native.close()

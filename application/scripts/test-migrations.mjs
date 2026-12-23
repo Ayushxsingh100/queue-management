@@ -252,7 +252,10 @@ try {
     '0050_workflow_vacancy_fences.sql','0051_verified_waitlist_history.sql','0052_bounded_scheduler_cycles.sql',
     '0053_recurring_work_identity.sql','0054_document_coordination.sql','0055_reviewed_crm.sql',
     '0056_assistant_visit_reviews.sql','0057_local_care.sql','0058_administrative_retention.sql','0059_reception_handoffs.sql',
-    '0060_assistant_booking_reviews.sql']) {
+    '0060_assistant_booking_reviews.sql','0061_guest_credential_provenance.sql','0062_repeatable_visit_requests.sql',
+    '0063_review_destinations_and_retention_indexes.sql','0064_document_reminder_delivery.sql',
+    '0065_customer_family_authority.sql','0066_assistant_conversation_drafts.sql','0067_request_binding_constraints.sql',
+    '0068_exchange_bound_visit_requests.sql']) {
     copyFileSync(join('migrations',file),join(migrations,file))
     console.log(run(['migrations','apply','DB']).trim())
     const expected=Number(file.slice(0,4))

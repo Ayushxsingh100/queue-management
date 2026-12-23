@@ -1,4 +1,5 @@
 import { isResourceId } from '../../api/security'
+import { directAppointmentProof, independentQueueProof } from '../../business/guest-provenance'
 import { DB_NOW } from '../../identity/authority'
 import { DAY, MINUTE, validSecret } from '../../identity/protocol'
 import { query, type Query, type Store } from '../../persistence/d1/store'
@@ -85,7 +86,7 @@ export async function revalidateSubscriptions(
           CASE WHEN lane.published=1 AND lane.display_enabled=1 THEN 'active' ELSE 'detached' END
         WHEN e.id IS NULL OR e.joined_at<=${DB_NOW}-? THEN 'detached'
         WHEN coalesce(json_extract(request.value,'$.authMode'),'legacy')='legacy' AND (
-          EXISTS(
+          NOT (${independentQueueProof}) OR EXISTS(
             SELECT 1 FROM guest_credential_states gs WHERE gs.business_id=lane.business_id
               AND (gs.legacy_proof_revoked=1 OR gs.fully_revoked=1)
               AND ((gs.kind='queue' AND gs.visit_id=e.id)
@@ -100,6 +101,8 @@ export async function revalidateSubscriptions(
         ) THEN 'detached'
         WHEN coalesce(json_extract(request.value,'$.authMode'),'legacy')='candidate' AND (
           g.session_digest IS NULL OR g.session_expires IS NULL OR g.session_expires<=${DB_NOW}
+          OR (g.beneficiary_verified=0 AND ((g.kind='appointment' AND NOT (${directAppointmentProof}))
+            OR (g.kind='queue' AND NOT (${independentQueueProof}))))
           OR EXISTS(SELECT 1 FROM guest_credential_states gs WHERE gs.business_id=g.business_id
             AND ((gs.kind=g.kind AND gs.visit_id=g.visit_id)
               OR (g.kind='appointment' AND gs.kind='queue' AND gs.visit_id=e.id)

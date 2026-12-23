@@ -2,9 +2,10 @@ import { useState } from 'react'
 import { branchTimeCandidates } from '../domain/availability'
 import { Button } from './components'
 import { call, describeError, write } from './identity-client'
+import { rebookingKey, type RebookingAuthority } from './visit-care'
 
 type Visit={id:string;branchId:string;slug:string;serviceId:string;service:string;zone:string;start:number;version:number;
-  status:string;mayCancel:number;mayReschedule:number}
+  status:string;mayCancel:number;mayReschedule:number;rebookGrant?:string}
 type Slot={start:number;staffId:string}
 type Review={visit:Visit;operation:'cancel'|'reschedule';slot?:Slot;action:string}
 const path='/account/family-appointments'
@@ -32,6 +33,14 @@ export function FamilyAppointments() {
     {visits?.length===0 && <p>No appointments under an active family grant.</p>}
     {visits?.map(visit=><div className="booking-form" key={visit.id}>
       <p>{visit.service} · {date(visit.start,visit.zone)} · {visit.status}</p>
+      {visit.rebookGrant && <Button disabled={busy} onClick={()=>{
+        if(!visit.rebookGrant) return
+        const authority:RebookingAuthority={historyVisit:visit.id,grant:visit.rebookGrant}
+        sessionStorage.setItem(rebookingKey(visit.slug),JSON.stringify(authority))
+        location.assign('/profile/'+encodeURIComponent(visit.slug)+'?'+new URLSearchParams({
+          mode:'booking',branch:visit.branchId,service:visit.serviceId,rebook:'verified',
+        }))
+      }}>Rebook for this family beneficiary</Button>}
       {['pending','confirmed'].includes(visit.status) && <>
         {visit.mayCancel===1 && <Button disabled={busy} onClick={()=>void act(()=>inspect(visit,'cancel'))}>Review family cancellation</Button>}
         {visit.mayReschedule===1 && <form className="booking-form" onSubmit={event=>{

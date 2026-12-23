@@ -5,7 +5,7 @@ import { ApiFailure, call, describeError, write } from './identity-client'
 import { AppointmentCheckInQr } from './queue-qr'
 import { VisitNotifications, waitlistEventLabels } from './communications'
 import { VisitDocuments } from './visit-documents'
-import { VisitCare } from './visit-care'
+import { rebookingKey, VisitCare, type RebookingAuthority } from './visit-care'
 import { GuestHandoff } from './reception-handoffs'
 import { FamilyInvitationResponse } from './customer-authority'
 import { GuestPayment } from './payment'
@@ -117,8 +117,8 @@ function guestHref(id: string, key: string) {
   return '/appointment/' + encodeURIComponent(id) + '#key=' + encodeURIComponent(key)
 }
 
-interface BookingSelection { branch?: string; service?: string; rebooking?: boolean }
-export function BookingForm({ slug, branch, service,rebooking }: BookingSelection & { slug: string }) {
+interface BookingSelection { branch?: string; service?: string; rebooking?: boolean; verifiedRebooking?: boolean }
+export function BookingForm({ slug, branch, service,rebooking,verifiedRebooking }: BookingSelection & { slug: string }) {
   return (
     <BookForm
       key={slug}
@@ -127,13 +127,16 @@ export function BookingForm({ slug, branch, service,rebooking }: BookingSelectio
       branch={branch}
       service={service}
       rebooking={rebooking}
+      verifiedRebooking={verifiedRebooking}
+      historyKey={rebookingKey(slug)}
       assistantQueueLink={'/profile/' + encodeURIComponent(slug) + '?mode=walk-in'}
     />
   )
 }
 
-function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, rebooking,branch: initialBranch, service: initialService }:
-  BookingSelection & { endpoint: string; guest: boolean; onBooked?: () => void; assistantQueueLink?: string; allowGroup?: boolean }) {
+function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, rebooking,verifiedRebooking,historyKey,
+  branch: initialBranch, service: initialService }:
+  BookingSelection & { endpoint: string; guest: boolean; onBooked?: () => void; assistantQueueLink?: string; allowGroup?: boolean;historyKey?:string }) {
   const [catalog, setCatalog] = useState<Catalog>()
   const [branchId, setBranch] = useState('')
   const [serviceId, setService] = useState('')
@@ -163,7 +166,16 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, r
   const [dependents, setDependents] = useState<{id:string;name:string}[]>([])
   const [familyOptions,setFamilyOptions]=useState<{id:string;name:string}[]>([])
   const [conversation,setConversation]=useState<SavedConversation>()
-  const beneficiary = repeatMode ? undefined : (guest?familyOptions:dependents).find(item=>item.id===dependentGrant)
+  const [history,setHistory]=useState<RebookingAuthority|undefined>(()=>{
+    if(!verifiedRebooking || !historyKey) return
+    try {
+      const stored=sessionStorage.getItem(historyKey)
+      if(stored) return JSON.parse(stored) as RebookingAuthority
+    } catch { return undefined }
+  })
+  const historicalGrant=history && 'grant' in history ? history.grant : undefined
+  const currentGrant=historicalGrant??dependentGrant
+  const beneficiary = repeatMode ? undefined : (guest?familyOptions:dependents).find(item=>item.id===currentGrant)
   const [alternatives, setAlternatives] = useState<{id:string;name:string;timeZone:string;slots:Slot[]}[]>()
   const [nextBranch, setNextBranch] = useState<string>()
   const [currentWindow, setCurrentWindow] = useState<URLSearchParams>()
@@ -237,6 +249,15 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, r
       .catch(()=>{ if(!controller.signal.aborted) setDependents([]) })
     return ()=>controller.abort()
   }, [guest,endpoint,branchId])
+
+  useEffect(()=>{
+    if(!historicalGrant || !branchId) return
+    const controller=new AbortController()
+    void call<{id:string;name:string}[]>(endpoint+'/family/'+encodeURIComponent(branchId),{signal:controller.signal})
+      .then(items=>{if(!controller.signal.aborted) setFamilyOptions(items)})
+      .catch(()=>{if(!controller.signal.aborted) setFamilyOptions([])})
+    return ()=>controller.abort()
+  },[historicalGrant,branchId,endpoint])
 
   function resetSlots() {
     setSlots(undefined); setSelected(''); setStatus('')
@@ -313,7 +334,11 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, r
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!selectedSlot || !service || !branch || busy) return
-    if (dependentGrant && !repeatMode && !beneficiary) {
+    if(verifiedRebooking && (!history || branchId!==initialBranch || serviceId!==initialService)) {
+      setStatus('Open the verified visit again to rebook this service and branch.')
+      return
+    }
+    if (currentGrant && !repeatMode && !beneficiary) {
       setStatus('The selected beneficiary is unavailable. Refresh the booking form.')
       return
     }
@@ -374,6 +399,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, r
         return
       }
       const booking={...payload,guestKey:submission.guestKey}
+      const historyInput=history?{historyVisit:history.historyVisit,historyProof:'historyProof' in history?history.historyProof:undefined}:{}
       const conversationPath=endpoint+'/conversation'
       const saved=guest && conversation?.branchId===branchId ? conversation : undefined
       if(guest && (saved || beneficiary || rebooking) && !submission.confirmation) {
@@ -387,7 +413,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, r
           draft={id:created.id,revision:selected.revision,key:proof,branchId}
         }
         const reviewed=await write<{revision:number;confirmation:string}>(conversationPath+'/'+draft.id,
-          {operation:'review-booking',revision:draft.revision,booking},'POST',{'X-Conversation-Key':draft.key})
+          {operation:'review-booking',revision:draft.revision,booking,...historyInput},'POST',{'X-Conversation-Key':draft.key})
         submission.conversation={...draft,revision:reviewed.revision};submission.confirmation=reviewed.confirmation
         if(saved) setConversation(submission.conversation)
         setServerReviewed(true);setReviewing(true)
@@ -402,7 +428,7 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, r
         return
       }
       const result = submission.conversation ? await write<{ id?: string; appointment?: Appointment; status?: string }>(conversationPath+'/'+submission.conversation.id,
-        {operation:'confirm-booking',revision:submission.conversation.revision,booking,confirmation:submission.confirmation},
+        {operation:'confirm-booking',revision:submission.conversation.revision,booking,confirmation:submission.confirmation,...historyInput},
         'POST',{'X-Conversation-Key':submission.conversation.key},'reserve') : !guest && secureReview
         ? await write<{ id?: string; appointment?: Appointment; status?: string }>(endpoint+'/booking/assistant-confirm',
           {booking,review:submission.review,confirmation:submission.confirmation})
@@ -418,6 +444,10 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, r
         summary: `${service.name} · ${branch.name} · ${formattedDate(selectedSlot.start, branch.timeZone)}`,
       })
       pending.current = undefined
+      if(history && historyKey) {
+        sessionStorage.removeItem(historyKey)
+        setHistory(undefined)
+      }
       if(submission.conversation) setConversation(undefined)
       setServerReviewed(false)
       resetSlots()
@@ -739,7 +769,10 @@ function BookForm({ endpoint, guest, onBooked, assistantQueueLink, allowGroup, r
               {dependents.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
           </Field>}
-          {guest && selectedSlot && !repeatMode && !reviewing && <div className="booking-grid">
+          {verifiedRebooking && selectedSlot && <p role="status">{historicalGrant
+            ? beneficiary?'Rebooking for '+beneficiary.name:'The family grant must be current to rebook.'
+            : history?'Rebooking from your verified visit.':'Open the link from your verified visit again.'}</p>}
+          {guest && selectedSlot && !repeatMode && !reviewing && !verifiedRebooking && <div className="booking-grid">
             <Button disabled={busy} onClick={()=>void call<{id:string;name:string}[]>(endpoint+'/family/'+encodeURIComponent(branchId))
               .then(items=>{setFamilyOptions(items);if(!items.length)setStatus('There are no active family booking grants for this branch.')})
               .catch((error:unknown)=>setStatus(bookingError(error)))}>Load authorized family profiles</Button>

@@ -2,7 +2,7 @@ import { and, DB_NOW, guardedWrite, requireFresh, sessionGuard, type Session } f
 import { digest, randomSecret, Rejected, validSecret } from '../identity/protocol'
 import { query, type Store } from '../persistence/d1/store'
 import { businessDate, interpretConversation, matchBookingNames, normaliseMessage, parseBookingRequest } from '../domain/booking-assistant'
-import { catalog, createBooking, exactSlot } from './booking'
+import { catalog, createBooking, exactSlot, guestScope } from './booking'
 import { familyCustomerBookingScope } from './customer-family-authority'
 import { id, integer, invalid, items, nullableId, object, text } from './operations-input'
 import { operationalGuard } from './operational-permissions'
@@ -26,6 +26,18 @@ function bookingFields(input:Record<string,unknown>,branchId:string) {
   return {branchId,serviceId:id(fields.serviceId),staffId:id(fields.staffId),start:integer(fields.start,1,8_640_000_000_000_000),
     guestKey:fields.guestKey,dependentGrantId,customerName:dependentGrantId?'':text(fields.customerName,120,true),
     contact:dependentGrantId?'':text(fields.contact,200),notes:text(fields.notes,1000),answers:items(fields.answers??[],10,value=>text(value,350))}
+}
+
+async function rebookingScope(input:Record<string,unknown>,business:string,fields:ReturnType<typeof bookingFields>) {
+  if(input.historyVisit===undefined) return {gate:query('1'),visit:null}
+  const visit=id(input.historyVisit)
+  const authority=fields.dependentGrantId
+    ? query(`EXISTS(SELECT 1 FROM customer_family_bookings f WHERE f.business_id=a.business_id
+      AND f.appointment_id=a.id AND f.grant_id=?)`,fields.dependentGrantId)
+    : await guestScope(visit,typeof input.historyProof==='string'?input.historyProof:undefined)
+  const gate=and(query(`a.id=? AND a.business_id=? AND a.branch_id=? AND a.service_id=? AND a.status='completed'`,
+    visit,business,fields.branchId,fields.serviceId),authority)
+  return {gate:query(`EXISTS(SELECT 1 FROM appointments a WHERE ${gate.text})`,...gate.values),visit}
 }
 
 export async function assistantConversation(store:Store,business:string,key:string|undefined,session:Session|undefined,
@@ -86,8 +98,10 @@ export async function assistantConversation(store:Store,business:string,key:stri
       (selectionState.staffId && selectionState.staffId!==fields.staffId)) throw conflict()
     const grant=fields.dependentGrantId
     if((grant && !session) || (row.state==='review' && (grant??undefined)!==currentGrant)) throw conflict()
+    const history=await rebookingScope(input,business,fields)
     const allowed=and(query(`EXISTS(SELECT 1 FROM assistant_conversation_drafts d WHERE ${guarded.text} AND ${reviewIntent})`,...guarded.values),
       grant && session ? familyCustomerBookingScope(business,row.branchId,grant,session) : query('1'),
+      history.gate,
       query(`EXISTS(SELECT 1 FROM business_profiles WHERE business_id=? AND published=1
         AND coalesce(json_extract(profile_json,'$.operatingStatus'),'open')='open')`,business))
     const {gate}=await exactSlot(store,business,row.branchId,fields.serviceId,fields.staffId,fields.start,allowed)
@@ -95,6 +109,7 @@ export async function assistantConversation(store:Store,business:string,key:stri
     const {serviceId,staffId,start}=fields
     const selection=JSON.stringify({intent:'booking',serviceId,staffId,start,grantId:grant??undefined,
       date:selectionState.date,proof:await digest(proof),fingerprint:await digest(JSON.stringify(fields)),
+      historyVisit:history.visit??undefined,
       reviewExpires:row.now+300000})
     const written=await store.first(query(`UPDATE assistant_conversation_drafts AS d SET structured=json_set(?,'$.scheduleRevision',
       coalesce((SELECT version FROM business_schedule_revision WHERE business_id=d.business_id),0)),
@@ -107,10 +122,12 @@ export async function assistantConversation(store:Store,business:string,key:stri
     if((row.state!=='review' && row.state!=='committed') || !validSecret(input.confirmation)) throw conflict()
     const fields=bookingFields(input,row.branchId),grant=fields.dependentGrantId
     if(grant && !session) throw conflict()
+    const history=await rebookingScope(input,business,fields)
     const proof=await digest(input.confirmation),fingerprint=await digest(JSON.stringify(fields))
-    const bound=and(current,grantScope,query(`(${reviewIntent} OR d.state='committed') AND d.state IN ('review','committed') AND d.revision IN (?,?)
+    const bound=and(current,grantScope,history.gate,query(`(${reviewIntent} OR d.state='committed') AND d.state IN ('review','committed') AND d.revision IN (?,?)
       AND json_extract(d.structured,'$.proof')=? AND json_extract(d.structured,'$.fingerprint')=?
-      AND json_extract(d.structured,'$.reviewExpires')>${DB_NOW}`,revision,revision+1,proof,fingerprint))
+      AND json_extract(d.structured,'$.historyVisit') IS ?
+      AND json_extract(d.structured,'$.reviewExpires')>${DB_NOW}`,revision,revision+1,proof,fingerprint,history.visit))
     if(!await store.first(query(`SELECT 1 FROM assistant_conversation_drafts d WHERE ${bound.text}`,...bound.values))) throw conflict()
     const fresh=and(bound,query(`d.state='review' AND d.revision=? AND json_extract(d.structured,'$.scheduleRevision')=
       coalesce((SELECT version FROM business_schedule_revision WHERE business_id=d.business_id),0)`,revision))

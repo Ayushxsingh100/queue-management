@@ -737,7 +737,7 @@ export function PhaseTwo({ brand }: { brand: string }) {
   const query = new URLSearchParams(location.search)
   const mode = embedded ? 'booking' : query.get('mode')
   const bookingTarget = { branch: branchPage?.[3] ?? query.get('branch') ?? undefined, service: query.get('service') ?? undefined,
-    rebooking:query.get('rebook')==='1' }
+    rebooking:query.get('rebook')==='1' || query.get('rebook')==='verified',verifiedRebooking:query.get('rebook')==='verified' }
   const { caps, refreshCaps } = useCapabilities()
   const available = caps?.identity
   const isEvaluation = caps?.mode === 'evaluation'

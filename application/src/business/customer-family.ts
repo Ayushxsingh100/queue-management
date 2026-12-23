@@ -87,7 +87,12 @@ export async function customerFamilyOptions(store:Store,business:string,branch:s
 export async function customerFamilyAppointments(store:Store,session:Session) {
   const scope=and(safe,sessionGuard(session))
   return store.list(query(`SELECT a.id,a.branch_id AS branchId,t.slug,a.service_id AS serviceId,s.name AS service,br.time_zone AS zone,
-    a.starts_at AS start,a.status,a.version,g.may_cancel AS mayCancel,g.may_reschedule AS mayReschedule
+    a.starts_at AS start,a.status,a.version,g.may_cancel AS mayCancel,g.may_reschedule AS mayReschedule,
+    CASE WHEN a.status='completed'
+      AND EXISTS(SELECT 1 FROM business_profiles p WHERE p.business_id=a.business_id AND p.published=1
+        AND coalesce(json_extract(p.profile_json,'$.operatingStatus'),'open')='open')
+      AND EXISTS(SELECT 1 FROM appointment_eligibility e WHERE e.business_id=a.business_id
+        AND e.branch_id=a.branch_id AND e.service_id=a.service_id) THEN g.id END AS rebookGrant
     ${grantCustomers} JOIN customer_family_bookings d ON d.business_id=g.business_id AND d.grant_id=g.id
     JOIN appointments a ON a.business_id=d.business_id AND a.id=d.appointment_id AND a.branch_id=g.branch_id
     JOIN businesses t ON t.id=a.business_id
